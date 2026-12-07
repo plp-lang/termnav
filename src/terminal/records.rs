@@ -14,8 +14,8 @@ use ratatui::{
 };
 
 use super::{
-    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTED_ROW_STYLE, interrupt_key,
-    move_selection, quit_key, render_scrolling_cell,
+    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTED_ROW_STYLE, help,
+    interrupt_key, move_selection, quit_key, render_scrolling_cell,
 };
 use crate::view_records::ViewRecords;
 
@@ -38,6 +38,7 @@ where
 {
     let heading = format!("Записи: {title}");
     let mut grid = records.map(Grid::new);
+    let mut popup: Option<help::Popup> = None;
     let mut scroll_target = None;
     let mut scroll_step = 0;
     let mut scroll_deadline = Instant::now();
@@ -55,14 +56,14 @@ where
                 let hint = match &mut grid {
                     Ok(grid) if grid.widths.is_empty() => {
                         frame.render_widget(Paragraph::new("Нет колонок"), body);
-                        "Esc — назад · q — выход"
+                        help::HINT
                     }
                     Ok(grid) => {
                         next_target = grid.render(frame, body, scroll_target, scroll_step);
                         if grid.records.rows.is_empty() {
-                            "Нет записей · ←/→ — колонка · Esc — назад · q — выход"
+                            "Нет записей · h — горячие клавиши"
                         } else {
-                            "↑/↓ — запись · ←/→ — колонка · Esc — назад · q — выход"
+                            help::HINT
                         }
                     }
                     Err(message) => {
@@ -70,10 +71,13 @@ where
                             Paragraph::new(*message).wrap(Wrap { trim: true }),
                             body,
                         );
-                        "Esc — назад · q — выход"
+                        help::HINT
                     }
                 };
                 frame.render_widget(Paragraph::new(hint), help);
+                if let Some(popup) = &mut popup {
+                    popup.render(frame);
+                }
             })
             .map_err(io::Error::other)?;
 
@@ -82,8 +86,9 @@ where
             scroll_step = 0;
             scroll_deadline = Instant::now() + NAME_SCROLL_DELAY;
         }
-        let timeout =
-            scroll_target.map(|_| scroll_deadline.saturating_duration_since(Instant::now()));
+        let timeout = scroll_target
+            .filter(|_| popup.is_none())
+            .map(|_| scroll_deadline.saturating_duration_since(Instant::now()));
         let Some(input) = read_event(timeout)? else {
             scroll_step += 1;
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
@@ -95,7 +100,20 @@ where
             }
             continue;
         };
-        if key.kind == KeyEventKind::Release {
+        if key.kind == KeyEventKind::Release
+            || (key.kind == KeyEventKind::Repeat && key.code == KeyCode::Esc)
+        {
+            continue;
+        }
+        if let Some(window) = &mut popup {
+            if window.handle_key(key)? {
+                popup = None;
+                scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
+            }
+            continue;
+        }
+        if help::Popup::opens(key) {
+            popup = Some(help::Popup::new(help::Page::Records));
             continue;
         }
         match key.code {

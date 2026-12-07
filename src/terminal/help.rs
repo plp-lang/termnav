@@ -1,0 +1,183 @@
+use std::io;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::Style,
+    text::{Line, Span},
+    widgets::{Block, Clear, Paragraph},
+};
+
+use super::interrupt_key;
+
+pub(super) const HINT: &str = "h — горячие клавиши";
+
+pub(super) enum Page {
+    Classes,
+    Views,
+    Records,
+}
+
+const MENU: &[&str] = &[
+    "F1 — Все справочники",
+    "F2 — Справочники без группы",
+    "F3–F12 — Выбрать группу на текущей странице",
+    "PgUp/PgDn — Переключить страницу групп",
+    "←/→ — Прокрутить меню групп",
+];
+const SEARCH: &[&str] = &[
+    "/ или . — Ввести поисковый запрос",
+    "Backspace — Удалить символ в запросе",
+    "Enter (в поиске) — Оставить фильтр",
+    "Esc (в поиске) — Сбросить фильтр",
+];
+const COMMON: &[&str] = &[
+    "h / р — Открыть справку",
+    "h / р или Esc — Закрыть справку",
+    "q / й — Выйти из приложения (после закрытия справки)",
+    "Ctrl+C / Ctrl+D (Ctrl+с / Ctrl+в) — Прервать работу",
+];
+
+impl Page {
+    fn shortcuts(&self) -> impl Iterator<Item = &'static str> {
+        let sections: &[&[&str]] = match self {
+            Self::Classes => &[
+                &[
+                    "↑/↓ — Выбрать класс",
+                    "Enter — Открыть список представлений",
+                ],
+                MENU,
+                SEARCH,
+                &["Esc — Сбросить фильтр"],
+            ],
+            Self::Views => &[
+                &["↑/↓ — Выбрать представление", "Enter — Открыть записи"],
+                SEARCH,
+                &["Esc — Вернуться к классам"],
+            ],
+            Self::Records => &[&[
+                "↑/↓ — Выбрать запись",
+                "←/→ — Выбрать колонку",
+                "Esc — Вернуться к списку представлений",
+            ]],
+        };
+        sections.iter().copied().chain([COMMON]).flatten().copied()
+    }
+}
+
+pub(super) struct Popup {
+    page: Page,
+    scroll: usize,
+}
+
+impl Popup {
+    pub(super) fn new(page: Page) -> Self {
+        Self { page, scroll: 0 }
+    }
+
+    pub(super) fn opens(key: KeyEvent) -> bool {
+        key.kind == KeyEventKind::Press
+            && matches!(
+                (key.code, key.modifiers),
+                (KeyCode::Char('h' | 'р'), KeyModifiers::NONE)
+                    | (
+                        KeyCode::Char('H' | 'Р'),
+                        KeyModifiers::NONE | KeyModifiers::SHIFT
+                    )
+            )
+    }
+
+    pub(super) fn handle_key(&mut self, key: KeyEvent) -> io::Result<bool> {
+        if key.kind == KeyEventKind::Release {
+            return Ok(false);
+        }
+        if interrupt_key(key.code, key.modifiers) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Ввод отменён"));
+        }
+        if Self::opens(key) || (key.kind == KeyEventKind::Press && key.code == KeyCode::Esc) {
+            return Ok(true);
+        }
+        match key.code {
+            KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    pub(super) fn render(&mut self, frame: &mut Frame<'_>) {
+        let area = frame.area();
+        if area.is_empty() {
+            return;
+        }
+
+        let width = area.width.min(64);
+        let bordered = area.height >= 3 && width >= 3;
+        let border = if bordered { 2 } else { 0 };
+        let lines = wrap_shortcuts(self.page.shortcuts(), width - border);
+        let height = (lines.len() as u16 + border).min(area.height);
+        let popup = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        );
+
+        frame.render_widget(Clear, popup);
+        let visible = usize::from(height - border);
+        let max_scroll = lines.len().saturating_sub(visible);
+        self.scroll = self.scroll.min(max_scroll);
+        let paragraph = Paragraph::new(
+            lines
+                .into_iter()
+                .skip(self.scroll)
+                .take(visible)
+                .collect::<Vec<_>>(),
+        );
+        if bordered {
+            let mut block = Block::bordered().title(" Горячие клавиши ");
+            if max_scroll > 0 {
+                block = block.title_bottom(" ↑/↓ — прокрутка ");
+            }
+            frame.render_widget(paragraph.block(block), popup);
+        } else {
+            frame.render_widget(paragraph, popup);
+        }
+    }
+}
+
+fn wrap_shortcuts(shortcuts: impl Iterator<Item = &'static str>, width: u16) -> Vec<Line<'static>> {
+    let width = usize::from(width);
+    let mut lines = Vec::new();
+    for shortcut in shortcuts {
+        if Span::raw(shortcut).width() <= width {
+            lines.push(Line::raw(shortcut));
+            continue;
+        }
+        let mut line = String::new();
+        let mut used = 0;
+        for word in shortcut.split_whitespace() {
+            let span = Span::raw(word);
+            if used > 0 && used + 1 + span.width() > width {
+                lines.push(Line::raw(std::mem::take(&mut line)));
+                used = 0;
+            }
+            if used > 0 {
+                line.push(' ');
+                used += 1;
+            }
+            for grapheme in span.styled_graphemes(Style::default()) {
+                let columns = Span::raw(grapheme.symbol).width();
+                if used > 0 && used + columns > width {
+                    lines.push(Line::raw(std::mem::take(&mut line)));
+                    used = 0;
+                }
+                line.push_str(grapheme.symbol);
+                used += columns;
+            }
+        }
+        lines.push(Line::raw(line));
+    }
+    lines
+}

@@ -25,6 +25,7 @@ use crate::{
     view_records,
 };
 
+mod help;
 mod records;
 
 pub(crate) fn is_interactive() -> bool {
@@ -296,17 +297,14 @@ impl<T> ClassMenu<'_, T> {
         lines
     }
 
-    fn search_prefix(&self, scrolling: bool) -> String {
+    fn search_prefix(&self) -> String {
         let mut prefix = String::new();
         if self.page_count() > 1 {
             prefix.push_str(&format!(
-                "PgUp/PgDn: {}/{} · ",
+                "Страница: {}/{} · ",
                 self.page + 1,
                 self.page_count()
             ));
-        }
-        if scrolling {
-            prefix.push_str("←/→ меню · ");
         }
         if let Some(index) = self
             .selected
@@ -356,6 +354,7 @@ where
     B::Error: Send + Sync + 'static,
 {
     let mut editing = false;
+    let mut popup: Option<help::Popup> = None;
     let mut table = None;
     let mut table_width = 0;
     let mut scroll_target = None;
@@ -363,7 +362,7 @@ where
     let mut scroll_deadline = Instant::now();
     loop {
         let mut next_target = None;
-        terminal.draw(|frame| {
+        let draw = terminal.draw(|frame| {
             let area = frame.area();
             // Preserve a header and at least one row when there is room for a menu.
             let show_help = list.menu.is_none() || area.height >= 5;
@@ -374,7 +373,7 @@ where
                 menu_lines = menu.lines(area.width);
                 let hidden_lines = menu_lines.len().saturating_sub(usize::from(available));
                 menu.line_offset = menu.line_offset.min(hidden_lines);
-                search_prefix = menu.search_prefix(hidden_lines > 0);
+                search_prefix = menu.search_prefix();
                 menu_lines = menu_lines
                     .into_iter()
                     .skip(menu.line_offset)
@@ -391,11 +390,10 @@ where
             if !menu_lines.is_empty() {
                 frame.render_widget(Paragraph::new(menu_lines), menu_area);
             }
-            let (heading, empty_message, hint) = match page {
+            let (heading, empty_message) = match page {
                 ListPage::Classes => (
                     format!("{search_prefix}Поиск: {}", list.query),
                     "Нет доступных классов",
-                    "↑/↓ — выбор · Enter — представления · / — поиск · Esc — сбросить · q — выход",
                 ),
                 ListPage::Views {
                     class_name,
@@ -403,7 +401,6 @@ where
                 } => (
                     format!("Представления: {class_name} · Поиск: {}", list.query),
                     empty_message,
-                    "↑/↓ — выбор · Enter — записи · / — поиск · Esc — назад · q — выход",
                 ),
             };
             frame.render_widget(Paragraph::new(heading), search);
@@ -431,7 +428,13 @@ where
                     if full_name.width() > usize::from(cell.width) {
                         next_target = Some((index, body.width));
                         if scroll_target == next_target && scroll_step > 0 {
-                            render_scrolling_cell(frame, cell, &full_name, scroll_step, SELECTED_ROW_STYLE);
+                            render_scrolling_cell(
+                                frame,
+                                cell,
+                                &full_name,
+                                scroll_step,
+                                SELECTED_ROW_STYLE,
+                            );
                         }
                     }
                 }
@@ -439,19 +442,23 @@ where
             let hint = if editing {
                 "Enter — оставить фильтр · Esc — сбросить"
             } else {
-                hint
+                help::HINT
             };
             frame.render_widget(Paragraph::new(hint), help);
-        })
-        .map_err(io::Error::other)?;
+            if let Some(popup) = &mut popup {
+                popup.render(frame);
+            }
+        });
+        draw.map_err(io::Error::other)?;
 
         if next_target != scroll_target {
             scroll_target = next_target;
             scroll_step = 0;
             scroll_deadline = Instant::now() + NAME_SCROLL_DELAY;
         }
-        let timeout =
-            scroll_target.map(|_| scroll_deadline.saturating_duration_since(Instant::now()));
+        let timeout = scroll_target
+            .filter(|_| popup.is_none())
+            .map(|_| scroll_deadline.saturating_duration_since(Instant::now()));
         let Some(input) = read_event(timeout)? else {
             scroll_step += 1;
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
@@ -463,7 +470,24 @@ where
             }
             continue;
         };
-        if key.kind == KeyEventKind::Release {
+        if key.kind == KeyEventKind::Release
+            || (key.kind == KeyEventKind::Repeat && key.code == KeyCode::Esc)
+        {
+            continue;
+        }
+        if let Some(window) = &mut popup {
+            if window.handle_key(key)? {
+                popup = None;
+                scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
+            }
+            continue;
+        }
+        if !editing && help::Popup::opens(key) {
+            let context = match page {
+                ListPage::Classes => help::Page::Classes,
+                ListPage::Views { .. } => help::Page::Views,
+            };
+            popup = Some(help::Popup::new(context));
             continue;
         }
         if key.modifiers == KeyModifiers::NONE
@@ -743,7 +767,7 @@ mod tests {
         .unwrap();
         let text = terminal_text(&terminal);
         assert!(
-            text.contains("PgUp/PgDn") && text.contains("Группа 11"),
+            text.contains("Страница: 1/2") && text.contains("Группа 11"),
             "{text}"
         );
     }
@@ -1200,6 +1224,123 @@ mod tests {
                     .ok_or(io::ErrorKind::UnexpectedEof.into())
             });
             assert!(matches!(action, Ok(ListAction::Quit)), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn help_shows_shortcuts_for_the_current_screen() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let views = ListPage::Views {
+            class_name: "CLIENT",
+            empty_message: "У класса нет представлений",
+        };
+        for (page, trigger) in [(ListPage::Classes, 'h'), (views, 'р')] {
+            let mut list = List::<Class>::new(Vec::new());
+            let result = browse(
+                &mut terminal,
+                &mut list,
+                page,
+                help_then_interrupt([KeyCode::Char(trigger)]),
+            );
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+            let text = terminal_text(&terminal);
+            assert!(text.contains("Горячие клавиши"), "{text}");
+            assert!(text.contains("Backspace"), "{text}");
+            assert_eq!(text.contains("F3–F12"), matches!(page, ListPage::Classes));
+            assert!(!text.contains("Выбрать колонку"), "{text}");
+        }
+
+        let empty = ViewRecords {
+            headers: vec!["ID".into()],
+            rows: Vec::new(),
+        };
+        for data in [Ok(&empty), Err("Ошибка API")] {
+            let result = records::browse(
+                &mut terminal,
+                "DETAIL",
+                data,
+                help_then_interrupt([KeyCode::Char('h')]),
+            );
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+            let text = terminal_text(&terminal);
+            assert!(text.contains("Горячие клавиши"), "{text}");
+            assert!(text.contains("Выбрать колонку"), "{text}");
+            assert!(!text.contains("Backspace"), "{text}");
+            assert!(!text.contains("F3–F12"), "{text}");
+        }
+    }
+
+    #[test]
+    fn dismissing_help_preserves_filter_and_selection() {
+        let rows = [
+            view("FIRST", "hр"),
+            view("SECOND", "hр"),
+            view("HIDDEN", "Прочее"),
+        ];
+        let mut list = List::new(rows.iter().collect());
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let mut events = [
+            KeyCode::Char('/'),
+            KeyCode::Char('h'),
+            KeyCode::Char('р'),
+            KeyCode::Enter,
+            KeyCode::Down,
+            KeyCode::Char('h'),
+            KeyCode::Up,
+            KeyCode::Esc,
+        ]
+        .into_iter()
+        .map(key_event)
+        .chain([Event::Key(event::KeyEvent::new_with_kind(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ))])
+        .chain([KeyCode::Char('р'), KeyCode::Char('h'), KeyCode::Enter].map(key_event));
+        let result = browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Views {
+                class_name: "CLIENT",
+                empty_message: "У класса нет представлений",
+            },
+            |_| Ok(events.next()),
+        )
+        .unwrap();
+        assert!(matches!(result, ListAction::Open(row) if row.short_name == "SECOND"));
+        assert_eq!(list.query, "hр");
+        assert_eq!(list.visible.len(), 2);
+        assert!(terminal_text(&terminal).contains("h — горячие клавиши"));
+    }
+
+    #[test]
+    fn help_scrolls_to_the_last_shortcut_in_a_short_terminal() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 5)).unwrap();
+        let mut list = List::<Class>::new(Vec::new());
+        let result = browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            help_then_interrupt([KeyCode::Char('h')].into_iter().chain([KeyCode::Down; 24])),
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+        let text = terminal_text(&terminal);
+        assert!(text.contains("Ctrl+D"), "{text}");
+    }
+
+    fn help_then_interrupt(
+        codes: impl IntoIterator<Item = KeyCode>,
+    ) -> impl FnMut(Option<Duration>) -> io::Result<Option<Event>> {
+        let interrupt = event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut events = codes
+            .into_iter()
+            .map(key_event)
+            .chain([Event::Key(interrupt)]);
+        move |_| {
+            events
+                .next()
+                .map(Some)
+                .ok_or(io::ErrorKind::UnexpectedEof.into())
         }
     }
 
