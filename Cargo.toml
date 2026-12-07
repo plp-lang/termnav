@@ -2,6 +2,7 @@
 name = "termnav"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 as2mca-api = "0.3"
