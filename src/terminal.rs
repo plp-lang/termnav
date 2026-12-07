@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     io::{self, IsTerminal, Write},
     time::Duration,
 };
@@ -15,6 +16,7 @@ use ratatui::{
     backend::{Backend, CrosstermBackend},
     layout::{Constraint, Layout},
     style::{Modifier, Style},
+    text::{Line, Span},
     widgets::{Paragraph, Row, Table, TableState},
 };
 
@@ -58,7 +60,7 @@ pub(crate) async fn show_classes(
     let result = async {
         execute!(output, EnterAlternateScreen)?;
         let mut terminal = Terminal::new(CrosstermBackend::new(&mut output))?;
-        let mut classes = List::new(all_classes.to_vec());
+        let mut classes = List::classes(all_classes);
         while let ListAction::Open(class) =
             browse(&mut terminal, &mut classes, ListPage::Classes, event::read)?
         {
@@ -117,6 +119,166 @@ struct List<'a, T> {
     visible: Vec<&'a T>,
     query: String,
     state: TableState,
+    menu: Option<ClassMenu<'a, T>>,
+}
+
+const CAPTIONS_PER_PAGE: usize = 10;
+const ALL_CLASSES_LABEL: &str = "Все справочники";
+
+struct ClassGroup<'a, T> {
+    caption: String,
+    rows: Vec<&'a T>,
+}
+
+struct ClassMenu<'a, T> {
+    // The first group is reserved for F2. Named groups follow it.
+    groups: Vec<ClassGroup<'a, T>>,
+    selected: Option<usize>,
+    page: usize,
+    line_offset: usize,
+}
+
+impl<'a> List<'a, Class> {
+    fn classes(all: &[&'a Class]) -> Self {
+        let mut groups = vec![ClassGroup {
+            caption: "Справочники".into(),
+            rows: Vec::new(),
+        }];
+        let mut indices = HashMap::new();
+        for &class in all {
+            let index = match class
+                .menu_caption
+                .as_deref()
+                .map(|caption| caption.replace('&', ""))
+                .filter(|s| !s.trim().is_empty())
+            {
+                None => 0,
+                Some(caption) => *indices.entry(caption).or_insert_with_key(|caption| {
+                    let index = groups.len();
+                    groups.push(ClassGroup {
+                        caption: caption.clone(),
+                        rows: Vec::new(),
+                    });
+                    index
+                }),
+            };
+            groups[index].rows.push(class);
+        }
+        let mut list = Self::new(all.to_vec());
+        list.menu = Some(ClassMenu {
+            groups,
+            selected: None,
+            page: 0,
+            line_offset: 0,
+        });
+        list
+    }
+}
+
+impl<T> ClassMenu<'_, T> {
+    fn page_count(&self) -> usize {
+        (self.groups.len() - 1).div_ceil(CAPTIONS_PER_PAGE).max(1)
+    }
+
+    fn group_range(&self) -> std::ops::Range<usize> {
+        let start = 1 + self.page * CAPTIONS_PER_PAGE;
+        start..(start + CAPTIONS_PER_PAGE).min(self.groups.len())
+    }
+
+    fn select(&mut self, key: u8) -> bool {
+        let group = match key {
+            1 => None,
+            2 => Some(0),
+            3..=12 => {
+                let Some(index) = self.group_range().nth(usize::from(key - 3)) else {
+                    return false;
+                };
+                Some(index)
+            }
+            _ => return false,
+        };
+        if group == self.selected {
+            return false;
+        }
+        self.selected = group;
+        true
+    }
+
+    fn lines(&self, width: u16) -> Vec<Line<'static>> {
+        let width = usize::from(width);
+        if width == 0 {
+            return Vec::new();
+        }
+        let entries = [
+            (1, None, ALL_CLASSES_LABEL),
+            (2, Some(0), self.groups[0].caption.as_str()),
+        ]
+        .into_iter()
+        .chain(
+            self.group_range()
+                .enumerate()
+                .map(|(slot, index)| (slot + 3, Some(index), self.groups[index].caption.as_str())),
+        );
+        let separator = Span::raw(" │ ");
+        let mut lines = Vec::new();
+        let mut line = Line::default();
+        for (key, index, caption) in entries {
+            let label = format!("F{key} {}", caption.replace(char::is_control, " "));
+            let style = if self.selected == index {
+                Style::new().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::new()
+            };
+            let label = Span::styled(label, style);
+            if !line.spans.is_empty() {
+                if line.width() + separator.width() + label.width() > width {
+                    lines.push(std::mem::take(&mut line));
+                } else {
+                    line.spans.push(separator.clone());
+                }
+            }
+            if label.width() > width {
+                let mut text = String::new();
+                let mut text_width = 0;
+                for grapheme in label.styled_graphemes(Style::default()) {
+                    let grapheme_width = Span::raw(grapheme.symbol).width();
+                    if text_width + grapheme_width > width && !text.is_empty() {
+                        lines.push(Line::from(Span::styled(std::mem::take(&mut text), style)));
+                        text_width = 0;
+                    }
+                    text.push_str(grapheme.symbol);
+                    text_width += grapheme_width;
+                }
+                line.spans.push(Span::styled(text, style));
+            } else {
+                line.spans.push(label);
+            }
+        }
+        lines.push(line);
+        lines
+    }
+
+    fn search_prefix(&self, scrolling: bool) -> String {
+        let mut prefix = String::new();
+        if self.page_count() > 1 {
+            prefix.push_str(&format!(
+                "PgUp/PgDn: {}/{} · ",
+                self.page + 1,
+                self.page_count()
+            ));
+        }
+        if scrolling {
+            prefix.push_str("←/→ меню · ");
+        }
+        if let Some(index) = self
+            .selected
+            .filter(|&index| index != 0 && !self.group_range().contains(&index))
+        {
+            let caption = self.groups[index].caption.replace(char::is_control, " ");
+            prefix.push_str(&format!("Группа: {caption} · "));
+        }
+        prefix
+    }
 }
 
 impl<'a, T: Named> List<'a, T> {
@@ -127,11 +289,21 @@ impl<'a, T: Named> List<'a, T> {
             all,
             query: String::new(),
             state,
+            menu: None,
         }
     }
 
+    fn active_rows(&self) -> &[&'a T] {
+        if let Some(menu) = &self.menu
+            && let Some(index) = menu.selected
+        {
+            return &menu.groups[index].rows;
+        }
+        &self.all
+    }
+
     fn refresh(&mut self) {
-        self.visible = names::matching(self.all.iter().copied(), &self.query).collect();
+        self.visible = names::matching(self.active_rows().iter().copied(), &self.query).collect();
         self.state = TableState::new().with_selected((!self.visible.is_empty()).then_some(0));
     }
 }
@@ -149,15 +321,36 @@ where
     let mut table = name_table(&list.visible);
     loop {
         terminal.draw(|frame| {
-            let [search, body, help] = Layout::vertical([
+            let area = frame.area();
+            // Preserve a header and at least one row when there is room for a menu.
+            let show_help = list.menu.is_none() || area.height >= 5;
+            let available = area.height.saturating_sub(3 + u16::from(show_help));
+            let mut menu_lines = Vec::new();
+            let mut search_prefix = String::new();
+            if let Some(menu) = &mut list.menu {
+                menu_lines = menu.lines(area.width);
+                let hidden_lines = menu_lines.len().saturating_sub(usize::from(available));
+                menu.line_offset = menu.line_offset.min(hidden_lines);
+                search_prefix = menu.search_prefix(hidden_lines > 0);
+                menu_lines = menu_lines
+                    .into_iter()
+                    .skip(menu.line_offset)
+                    .take(usize::from(available))
+                    .collect();
+            }
+            let [menu_area, search, body, help] = Layout::vertical([
+                Constraint::Length(menu_lines.len() as u16),
                 Constraint::Length(1),
                 Constraint::Fill(1),
-                Constraint::Length(1),
+                Constraint::Length(u16::from(show_help)),
             ])
-            .areas(frame.area());
+            .areas(area);
+            if !menu_lines.is_empty() {
+                frame.render_widget(Paragraph::new(menu_lines), menu_area);
+            }
             let (heading, empty_message, hint) = match page {
                 ListPage::Classes => (
-                    format!("Поиск: {}", list.query),
+                    format!("{search_prefix}Поиск: {}", list.query),
                     "Нет доступных классов",
                     "↑/↓ — выбор · Enter — представления · / — поиск · Esc — сбросить · q — выход",
                 ),
@@ -172,7 +365,7 @@ where
             };
             frame.render_widget(Paragraph::new(heading), search);
             if list.visible.is_empty() {
-                let message = if list.all.is_empty() {
+                let message = if list.active_rows().is_empty() {
                     empty_message
                 } else {
                     "Ничего не найдено"
@@ -195,6 +388,38 @@ where
         };
         if key.kind == KeyEventKind::Release {
             continue;
+        }
+        if key.modifiers == KeyModifiers::NONE
+            && let Some(menu) = &mut list.menu
+        {
+            match key.code {
+                KeyCode::PageUp => {
+                    menu.page = menu.page.saturating_sub(1);
+                    menu.line_offset = 0;
+                    continue;
+                }
+                KeyCode::PageDown => {
+                    menu.page = (menu.page + 1).min(menu.page_count() - 1);
+                    menu.line_offset = 0;
+                    continue;
+                }
+                KeyCode::Left => {
+                    menu.line_offset = menu.line_offset.saturating_sub(1);
+                    continue;
+                }
+                KeyCode::Right => {
+                    menu.line_offset += 1;
+                    continue;
+                }
+                KeyCode::F(number) => {
+                    if menu.select(number) {
+                        list.refresh();
+                        table = name_table(&list.visible);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
         }
         match (key.code, key.modifiers) {
             // Some terminals report uppercase input from Caps Lock as Shift.
@@ -296,6 +521,144 @@ mod tests {
     }
 
     #[test]
+    fn class_menu_selects_groups_by_function_key() {
+        let mut classes = [
+            class("FIRST", "Именованный"),
+            class("UNCATEGORIZED", "Без группы"),
+            class("BLANK", "Пустая группа"),
+            class("SECOND", "Именованный"),
+        ];
+        classes[0].menu_caption = Some("&Кли&енты".into());
+        classes[2].menu_caption = Some(" & ".into());
+        classes[3].menu_caption = Some("Клиенты".into());
+        let mut list = List::classes(&classes.each_ref());
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+
+        for (input, expected) in [
+            (vec![KeyCode::Enter], "FIRST"),
+            (vec![KeyCode::F(2), KeyCode::Enter], "UNCATEGORIZED"),
+            (vec![KeyCode::Down, KeyCode::Enter], "BLANK"),
+            (vec![KeyCode::F(3), KeyCode::Down, KeyCode::Enter], "SECOND"),
+            (vec![KeyCode::F(1), KeyCode::Enter], "FIRST"),
+        ] {
+            let mut input = input.into_iter();
+            let action = browse(&mut terminal, &mut list, ListPage::Classes, || {
+                Ok(Event::Key(event::KeyEvent::new(
+                    input.next().ok_or(io::ErrorKind::UnexpectedEof)?,
+                    KeyModifiers::NONE,
+                )))
+            })
+            .unwrap();
+            assert!(
+                matches!(action, ListAction::Open(row) if row.id == expected),
+                "{expected}"
+            );
+        }
+        let text = terminal_text(&terminal);
+        assert!(text.contains("F1 Все справочники"), "{text}");
+        assert!(text.contains("F2 Справочники"), "{text}");
+        assert!(text.contains("F3 Клиенты"), "{text}");
+    }
+
+    #[test]
+    fn class_menu_pages_keep_the_search_active() {
+        let mut classes: Vec<_> = (1..=11)
+            .map(|index| {
+                let mut row = class(&format!("DIFFERENT{index}"), "Прочее");
+                row.menu_caption = Some(format!("Группа {index}"));
+                row
+            })
+            .collect();
+        for id in ["MATCH_OUTSIDE", "MATCH_INSIDE"] {
+            let mut row = class(id, "Совпадение");
+            row.menu_caption = Some(if id == "MATCH_OUTSIDE" {
+                "Группа 1".into()
+            } else {
+                "Группа 11".into()
+            });
+            classes.push(row);
+        }
+        let mut list = List::classes(&classes.iter().collect::<Vec<_>>());
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        let action = browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            keys([
+                KeyCode::Char('/'),
+                KeyCode::Char('m'),
+                KeyCode::Enter,
+                KeyCode::PageDown,
+                KeyCode::F(3),
+                KeyCode::PageUp,
+                KeyCode::Enter,
+            ]),
+        )
+        .unwrap();
+        assert!(matches!(action, ListAction::Open(row) if row.id == "MATCH_INSIDE"));
+        let text = terminal_text(&terminal);
+        assert!(
+            text.contains("Поиск: m") && text.contains("Группа 11"),
+            "{text}"
+        );
+
+        list.query = "match".repeat(20);
+        browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            keys([KeyCode::Char('q')]),
+        )
+        .unwrap();
+        let text = terminal_text(&terminal);
+        assert!(
+            text.contains("PgUp/PgDn") && text.contains("Группа 11"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn class_menu_in_a_short_terminal_leaves_a_visible_class_row() {
+        let classes = [class("VISIBLE", "Справочник")];
+        let mut list = List::classes(&classes.each_ref());
+        let mut terminal = Terminal::new(TestBackend::new(80, 4)).unwrap();
+        let action = browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            keys([KeyCode::Enter]),
+        )
+        .unwrap();
+        assert!(matches!(action, ListAction::Open(row) if row.id == "VISIBLE"));
+        assert!(terminal_text(&terminal).contains("VISIBLE"));
+    }
+
+    #[test]
+    fn class_menu_scrolls_to_the_end_of_a_long_caption() {
+        let mut row = class("ROW", "Справочник");
+        row.menu_caption = Some(format!("{} END", "Long caption ".repeat(4)));
+        let mut list = List::classes(&[&row]);
+        let mut terminal = Terminal::new(TestBackend::new(25, 5)).unwrap();
+        browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            keys([
+                KeyCode::F(3),
+                KeyCode::Right,
+                KeyCode::Right,
+                KeyCode::Right,
+                KeyCode::Right,
+                KeyCode::Right,
+                KeyCode::Char('q'),
+            ]),
+        )
+        .unwrap();
+        let text = terminal_text(&terminal);
+        assert!(text.contains("END") && text.contains("ROW"), "{text}");
+    }
+
+    #[test]
     fn search_matches_either_name_in_the_combined_list() {
         let types = [class("ACCOUNT", "Счета")];
         let guides = [
@@ -352,18 +715,21 @@ mod tests {
 
     #[test]
     fn browsing_views_preserves_the_class_filter_and_selection() {
-        let classes = [
+        let mut classes = [
             class("ACCOUNT", "Справочник"),
             class("CLIENT", "Справочник"),
-            class("OTHER", "Прочее"),
+            class("OTHER", "Прочий справочник"),
         ];
-        let mut parent = List::new(classes.iter().collect());
-        let mut terminal = Terminal::new(TestBackend::new(100, 4)).unwrap();
+        classes[0].menu_caption = Some("Клиенты".into());
+        classes[1].menu_caption = Some("Клиенты".into());
+        let mut parent = List::classes(&classes.each_ref());
+        let mut terminal = Terminal::new(TestBackend::new(100, 5)).unwrap();
         let action = browse(
             &mut terminal,
             &mut parent,
             ListPage::Classes,
             keys([
+                KeyCode::F(3),
                 KeyCode::Char('/'),
                 KeyCode::Char('с'),
                 KeyCode::Char('п'),
@@ -399,6 +765,7 @@ mod tests {
         .unwrap();
         assert!(matches!(action, ListAction::Open(row) if row.id == "CLIENT"));
         assert!(terminal_text(&terminal).contains("Поиск: сп"));
+        assert_eq!(parent.visible.len(), 2);
         assert_eq!(parent.state.offset(), 1);
     }
 
