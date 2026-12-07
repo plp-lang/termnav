@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     io::{self, IsTerminal, Write},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use as2mca_api::{client::Client, responses::Class};
@@ -12,12 +12,12 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{
-    Terminal,
+    Frame, Terminal,
     backend::{Backend, CrosstermBackend},
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Row, Table, TableState},
+    widgets::{Clear, HighlightSpacing, Paragraph, Row, Table, TableState},
 };
 
 use crate::names::{self, Named};
@@ -28,6 +28,15 @@ pub(crate) fn is_interactive() -> bool {
 
 pub(crate) fn check_input() -> io::Result<()> {
     event::poll(Duration::ZERO).map(|_| ())
+}
+
+fn wait_event(timeout: Option<Duration>) -> io::Result<Option<Event>> {
+    if let Some(timeout) = timeout
+        && !event::poll(timeout)?
+    {
+        return Ok(None);
+    }
+    event::read().map(Some)
 }
 
 pub(crate) fn prompt(label: &str, secret: bool) -> io::Result<String> {
@@ -62,7 +71,7 @@ pub(crate) async fn show_classes(
         let mut terminal = Terminal::new(CrosstermBackend::new(&mut output))?;
         let mut classes = List::classes(all_classes);
         while let ListAction::Open(class) =
-            browse(&mut terminal, &mut classes, ListPage::Classes, event::read)?
+            browse(&mut terminal, &mut classes, ListPage::Classes, wait_event)?
         {
             let [class_name, _] = names::cells(class);
             terminal.draw(|frame| {
@@ -85,7 +94,7 @@ pub(crate) async fn show_classes(
                 empty_message: &message,
             };
             if matches!(
-                browse(&mut terminal, &mut views, page, event::read)?,
+                browse(&mut terminal, &mut views, page, wait_event)?,
                 ListAction::Quit
             ) {
                 break;
@@ -124,6 +133,11 @@ struct List<'a, T> {
 
 const CAPTIONS_PER_PAGE: usize = 10;
 const ALL_CLASSES_LABEL: &str = "Все справочники";
+const ROW_MARKER: &str = "> ";
+const COLUMN_SPACING: u16 = 1;
+const SELECTED_ROW_STYLE: Style = Style::new().add_modifier(Modifier::REVERSED);
+const NAME_SCROLL_DELAY: Duration = Duration::from_millis(600);
+const NAME_SCROLL_INTERVAL: Duration = Duration::from_millis(120);
 
 struct ClassGroup<'a, T> {
     caption: String,
@@ -312,14 +326,19 @@ fn browse<'a, T: Named, B: Backend>(
     terminal: &mut Terminal<B>,
     list: &mut List<'a, T>,
     page: ListPage<'_>,
-    mut read_event: impl FnMut() -> io::Result<Event>,
+    mut read_event: impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<ListAction<'a, T>>
 where
     B::Error: Send + Sync + 'static,
 {
     let mut editing = false;
-    let mut table = name_table(&list.visible);
+    let mut table = None;
+    let mut table_width = 0;
+    let mut scroll_target = None;
+    let mut scroll_step = 0;
+    let mut scroll_deadline = Instant::now();
     loop {
+        let mut next_target = None;
         terminal.draw(|frame| {
             let area = frame.area();
             // Preserve a header and at least one row when there is room for a menu.
@@ -372,7 +391,26 @@ where
                 };
                 frame.render_widget(Paragraph::new(message), body);
             } else {
-                frame.render_stateful_widget(&table, body, &mut list.state);
+                if table_width != body.width {
+                    table = None;
+                    table_width = body.width;
+                }
+                let widths = name_column_widths(body.width);
+                let table: &Table<'_> =
+                    table.get_or_insert_with(|| name_table(&list.visible, widths));
+                frame.render_stateful_widget(table, body, &mut list.state);
+                if let Some(index) = list.state.selected()
+                    && let Some(cell) = full_name_cell(body, widths[1], &list.state, index)
+                {
+                    let [_, full_name] = names::cells(list.visible[index]);
+                    let full_name = Span::raw(full_name);
+                    if full_name.width() > usize::from(cell.width) {
+                        next_target = Some((index, body.width));
+                        if scroll_target == next_target && scroll_step > 0 {
+                            render_scrolling_name(frame, cell, &full_name, scroll_step);
+                        }
+                    }
+                }
             }
             let hint = if editing {
                 "Enter — оставить фильтр · Esc — сбросить"
@@ -383,7 +421,22 @@ where
         })
         .map_err(io::Error::other)?;
 
-        let Event::Key(key) = read_event()? else {
+        if next_target != scroll_target {
+            scroll_target = next_target;
+            scroll_step = 0;
+            scroll_deadline = Instant::now() + NAME_SCROLL_DELAY;
+        }
+        let timeout =
+            scroll_target.map(|_| scroll_deadline.saturating_duration_since(Instant::now()));
+        let Some(input) = read_event(timeout)? else {
+            scroll_step += 1;
+            scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
+            continue;
+        };
+        let Event::Key(key) = input else {
+            if matches!(input, Event::Resize(..)) {
+                scroll_target = None;
+            }
             continue;
         };
         if key.kind == KeyEventKind::Release {
@@ -414,7 +467,8 @@ where
                 KeyCode::F(number) => {
                     if menu.select(number) {
                         list.refresh();
-                        table = name_table(&list.visible);
+                        table = None;
+                        scroll_target = None;
                     }
                     continue;
                 }
@@ -470,18 +524,50 @@ where
             }
         }
         list.refresh();
-        table = name_table(&list.visible);
+        table = None;
+        scroll_target = None;
     }
 }
 
-fn name_table<'a>(rows: &[&'a impl Named]) -> Table<'a> {
+fn name_column_widths(width: u16) -> [u16; 2] {
+    let available = width.saturating_sub(ROW_MARKER.len() as u16 + COLUMN_SPACING);
+    let [short_header, full_header] = names::HEADERS.map(|header| Span::raw(header).width() as u16);
+    let short = (available / 4).max(short_header.min(available.saturating_sub(full_header)));
+    [short, available - short]
+}
+
+fn name_table<'a>(rows: &[&'a impl Named], widths: [u16; 2]) -> Table<'a> {
     Table::new(
         rows.iter().map(|class| Row::new(names::cells(*class))),
-        [Constraint::Fill(2), Constraint::Fill(3)],
+        widths.map(Constraint::Length),
     )
     .header(Row::new(names::HEADERS).style(Style::new().add_modifier(Modifier::BOLD)))
-    .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-    .highlight_symbol("> ")
+    .row_highlight_style(SELECTED_ROW_STYLE)
+    .highlight_symbol(ROW_MARKER)
+    .highlight_spacing(HighlightSpacing::Always)
+    .column_spacing(COLUMN_SPACING)
+}
+
+fn full_name_cell(body: Rect, full: u16, state: &TableState, index: usize) -> Option<Rect> {
+    // The table has a one-line header and one line per data row.
+    let row = u16::try_from(index.checked_sub(state.offset())?).ok()?;
+    if full == 0 || row >= body.height.saturating_sub(1) {
+        return None;
+    }
+    Some(Rect::new(body.right() - full, body.y + 1 + row, full, 1))
+}
+
+fn render_scrolling_name(frame: &mut Frame<'_>, cell: Rect, name: &Span<'_>, step: usize) {
+    let cycle = Span::raw(format!("{}   ", name.content));
+    let graphemes = || cycle.styled_graphemes(Style::default());
+    let offset = graphemes()
+        .take(step % graphemes().count())
+        .map(|grapheme| grapheme.symbol.len())
+        .sum();
+    let (head, tail) = cycle.content.split_at(offset);
+    let line = Line::from(vec![Span::raw(tail), Span::raw(head)]);
+    frame.render_widget(Clear, cell);
+    frame.render_widget(Paragraph::new(line).style(SELECTED_ROW_STYLE), cell);
 }
 
 fn move_selection(state: &mut TableState, key: KeyCode, row_count: usize) {
@@ -542,11 +628,11 @@ mod tests {
             (vec![KeyCode::F(1), KeyCode::Enter], "FIRST"),
         ] {
             let mut input = input.into_iter();
-            let action = browse(&mut terminal, &mut list, ListPage::Classes, || {
-                Ok(Event::Key(event::KeyEvent::new(
+            let action = browse(&mut terminal, &mut list, ListPage::Classes, |_| {
+                Ok(Some(Event::Key(event::KeyEvent::new(
                     input.next().ok_or(io::ErrorKind::UnexpectedEof)?,
                     KeyModifiers::NONE,
-                )))
+                ))))
             })
             .unwrap();
             assert!(
@@ -680,6 +766,97 @@ mod tests {
     }
 
     #[test]
+    fn name_table_gives_more_room_to_the_full_name() {
+        let row = class("SHORT", "Полное описание");
+        let mut list = List::new(vec![&row]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 4)).unwrap();
+        browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            keys([KeyCode::Char('q')]),
+        )
+        .unwrap();
+
+        let text = terminal_text(&terminal);
+        let header: String = text.chars().skip(80).take(80).collect();
+        assert!(header.contains("Короткое имя"), "{header}");
+        let label = header.find("Полное имя").unwrap();
+        assert!(header[..label].chars().count() <= 24, "{header}");
+    }
+
+    #[test]
+    fn animation_ticks_scroll_only_the_selected_overflowing_name() {
+        let rows = [
+            class("FIRST", &format!("е\u{301}界{}", "А".repeat(32))),
+            class("SECOND", &format!("НАЧАЛО {}", "Б".repeat(32))),
+            class("THIRD", "Помещается"),
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(40, 6)).unwrap();
+        let mut list = List::new(rows.iter().collect());
+        let mut timeouts = Vec::new();
+        let mut input = [None, Some(KeyCode::Char('q'))].into_iter();
+        browse(&mut terminal, &mut list, ListPage::Classes, |timeout| {
+            timeouts.push(timeout);
+            Ok(input.next().unwrap().map(key_event))
+        })
+        .unwrap();
+
+        let text = terminal_text(&terminal);
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(15, 2)].symbol(), "界");
+        assert_eq!(buffer[(17, 2)].symbol(), "А");
+        assert!(!text.contains("е\u{301}"), "{text}");
+        assert!(text.contains("НАЧАЛО Б"), "{text}");
+        assert!(timeouts.iter().all(Option::is_some), "{timeouts:?}");
+
+        let mut input = [
+            None,
+            Some(KeyCode::Down),
+            Some(KeyCode::Down),
+            Some(KeyCode::Char('q')),
+        ]
+        .into_iter();
+        timeouts.clear();
+        browse(&mut terminal, &mut list, ListPage::Classes, |timeout| {
+            timeouts.push(timeout);
+            Ok(input.next().unwrap().map(key_event))
+        })
+        .unwrap();
+
+        let text = terminal_text(&terminal);
+        assert!(text.contains("е\u{301}界"), "{text}");
+        assert!(text.contains("НАЧАЛО Б"), "{text}");
+        assert!(text.contains("Помещается"), "{text}");
+        assert_eq!(timeouts.last(), Some(&None));
+        assert!(timeouts[2].unwrap() > timeouts[1].unwrap());
+    }
+
+    #[test]
+    fn scrolling_name_wraps_after_a_gap_in_a_scrolled_table() {
+        let rows = [
+            class("FIRST", "Короткое описание"),
+            class("SECOND", &format!("START{}END", "x".repeat(20))),
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(40, 4)).unwrap();
+        let mut list = List::new(rows.iter().collect());
+
+        let mut input = [Some(key_event(KeyCode::Down))]
+            .into_iter()
+            .chain(std::iter::repeat_n(None, 26))
+            .chain([Some(key_event(KeyCode::Char('q')))]);
+        browse(&mut terminal, &mut list, ListPage::Classes, |_| {
+            Ok(input.next().unwrap())
+        })
+        .unwrap();
+
+        let text = terminal_text(&terminal);
+        assert_eq!(list.state.offset(), 1);
+        assert!(text.contains("ND   START"), "{text}");
+        assert!(!text.contains("FIRST"), "{text}");
+    }
+
+    #[test]
     fn arrows_keep_the_selected_class_visible() {
         let classes = ["FIRST", "SECOND", "THIRD"].map(|id| class(id, "Справочник"));
         let rows = classes.each_ref();
@@ -691,7 +868,12 @@ mod tests {
         }
         terminal
             .draw(|frame| {
-                frame.render_stateful_widget(name_table(&rows), frame.area(), &mut state);
+                let area = frame.area();
+                frame.render_stateful_widget(
+                    name_table(&rows, name_column_widths(area.width)),
+                    area,
+                    &mut state,
+                );
             })
             .unwrap();
 
@@ -850,8 +1032,11 @@ mod tests {
                 state,
             );
             let mut input = [Event::Key(key)].into_iter();
-            let action = browse(&mut terminal, &mut list, ListPage::Classes, || {
-                input.next().ok_or(io::ErrorKind::UnexpectedEof.into())
+            let action = browse(&mut terminal, &mut list, ListPage::Classes, |_| {
+                input
+                    .next()
+                    .map(Some)
+                    .ok_or(io::ErrorKind::UnexpectedEof.into())
             });
             assert!(matches!(action, Ok(ListAction::Quit)), "{key:?}");
         }
@@ -894,10 +1079,11 @@ mod tests {
                 KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL),
             ]
             .into_iter();
-            let result = browse(&mut terminal, &mut list, ListPage::Classes, || {
+            let result = browse(&mut terminal, &mut list, ListPage::Classes, |_| {
                 input
                     .next()
                     .map(Event::Key)
+                    .map(Some)
                     .ok_or(io::ErrorKind::UnexpectedEof.into())
             });
             assert!(
@@ -907,14 +1093,15 @@ mod tests {
         }
     }
 
-    fn keys<const N: usize>(codes: [KeyCode; N]) -> impl FnMut() -> io::Result<Event> {
+    fn keys<const N: usize>(
+        codes: [KeyCode; N],
+    ) -> impl FnMut(Option<Duration>) -> io::Result<Option<Event>> {
         let mut codes = codes.into_iter();
-        move || {
-            Ok(Event::Key(event::KeyEvent::new(
-                codes.next().unwrap(),
-                KeyModifiers::NONE,
-            )))
-        }
+        move |_| Ok(Some(key_event(codes.next().unwrap())))
+    }
+
+    fn key_event(code: KeyCode) -> Event {
+        Event::Key(event::KeyEvent::new(code, KeyModifiers::NONE))
     }
 
     fn terminal_text(terminal: &Terminal<TestBackend>) -> String {
