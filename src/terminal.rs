@@ -197,11 +197,20 @@ where
             continue;
         }
         match (key.code, key.modifiers) {
-            (KeyCode::Char('q'), KeyModifiers::NONE) if !editing => return Ok(ListAction::Quit),
-            (KeyCode::Char('c' | 'd'), KeyModifiers::CONTROL) => {
+            // Some terminals report uppercase input from Caps Lock as Shift.
+            (KeyCode::Char('q' | 'й'), KeyModifiers::NONE)
+            | (KeyCode::Char('Q' | 'Й'), KeyModifiers::NONE | KeyModifiers::SHIFT)
+                if !editing =>
+            {
+                return Ok(ListAction::Quit);
+            }
+            (
+                KeyCode::Char('c' | 'C' | 'с' | 'С' | 'd' | 'D' | 'в' | 'В'),
+                KeyModifiers::CONTROL,
+            ) => {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Ввод отменён"));
             }
-            (KeyCode::Char('/'), KeyModifiers::NONE | KeyModifiers::SHIFT) if !editing => {
+            (KeyCode::Char('/' | '.'), KeyModifiers::NONE | KeyModifiers::SHIFT) if !editing => {
                 editing = true;
                 continue;
             }
@@ -451,6 +460,84 @@ mod tests {
         )
         .unwrap();
         assert!(terminal_text(&terminal).contains("Ничего не найдено"));
+    }
+
+    #[test]
+    fn quit_shortcut_accepts_both_layouts_and_caps_lock() {
+        use event::{KeyEvent, KeyEventState};
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 4)).unwrap();
+        let mut list = List::<Class>::new(Vec::new());
+        for (ch, modifiers, state) in [
+            ('q', KeyModifiers::NONE, KeyEventState::NONE),
+            ('й', KeyModifiers::NONE, KeyEventState::NONE),
+            ('Q', KeyModifiers::NONE, KeyEventState::NONE),
+            ('Й', KeyModifiers::NONE, KeyEventState::CAPS_LOCK),
+            ('Q', KeyModifiers::SHIFT, KeyEventState::NONE),
+            ('Й', KeyModifiers::SHIFT, KeyEventState::NONE),
+        ] {
+            let key = KeyEvent::new_with_kind_and_state(
+                KeyCode::Char(ch),
+                modifiers,
+                KeyEventKind::Press,
+                state,
+            );
+            let mut input = [Event::Key(key)].into_iter();
+            let action = browse(&mut terminal, &mut list, ListPage::Classes, || {
+                input.next().ok_or(io::ErrorKind::UnexpectedEof.into())
+            });
+            assert!(matches!(action, Ok(ListAction::Quit)), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn search_shortcut_accepts_both_layouts_and_preserves_typed_characters() {
+        let mut terminal = Terminal::new(TestBackend::new(100, 4)).unwrap();
+        let classes = [class("TEST", "Йq.")];
+        for trigger in ['/', '.'] {
+            let mut list = List::new(classes.iter().collect());
+            let action = browse(
+                &mut terminal,
+                &mut list,
+                ListPage::Classes,
+                keys([
+                    KeyCode::Char(trigger),
+                    KeyCode::Char('Й'),
+                    KeyCode::Char('q'),
+                    KeyCode::Char('.'),
+                    KeyCode::Enter,
+                    KeyCode::Enter,
+                ]),
+            )
+            .unwrap();
+            assert!(matches!(action, ListAction::Open(_)));
+            assert_eq!(list.query, "Йq.", "search trigger {trigger:?}");
+        }
+    }
+
+    #[test]
+    fn interrupt_shortcuts_accept_both_layouts_and_caps_lock_during_search() {
+        use event::KeyEvent;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 4)).unwrap();
+        for ch in ['c', 'C', 'с', 'С', 'd', 'D', 'в', 'В'] {
+            let mut list = List::<Class>::new(Vec::new());
+            let mut input = [
+                KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL),
+            ]
+            .into_iter();
+            let result = browse(&mut terminal, &mut list, ListPage::Classes, || {
+                input
+                    .next()
+                    .map(Event::Key)
+                    .ok_or(io::ErrorKind::UnexpectedEof.into())
+            });
+            assert!(
+                matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted),
+                "Ctrl+{ch}",
+            );
+        }
     }
 
     fn keys<const N: usize>(codes: [KeyCode; N]) -> impl FnMut() -> io::Result<Event> {
