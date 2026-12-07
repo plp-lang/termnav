@@ -34,18 +34,19 @@ enum Mode {
     /// Открыть интерактивный интерфейс
     Tui,
     /// Вывести список всех классов
-    Class {
+    Classes {
         /// Поиск по короткому и полному имени без учёта регистра
-        #[arg(long, value_name = "ТЕКСТ")]
+        #[arg(short, long, value_name = "ТЕКСТ")]
         search: Option<String>,
     },
     /// Вывести список представлений класса
-    View {
+    #[command(visible_alias = "views")]
+    Class {
         /// Короткое имя класса
         #[arg(value_name = "КЛАСС")]
         class_id: String,
         /// Поиск по короткому и полному имени представления без учёта регистра
-        #[arg(long, value_name = "ТЕКСТ")]
+        #[arg(short, long, value_name = "ТЕКСТ")]
         search: Option<String>,
     },
 }
@@ -142,13 +143,13 @@ async fn run_mode(mode: Option<Mode>, client: &Client, session_id: &str) -> Resu
             let (types, guides) = load_classes(client, session_id).await?;
             terminal::show_classes(&classes::merge(&types, &guides), client, session_id).await?;
         }
-        Some(Mode::Class { search }) => {
+        Some(Mode::Classes { search }) => {
             let (types, guides) = load_classes(client, session_id).await?;
             let rows = classes::merge(&types, &guides);
             let matches = names::matching(rows.into_iter(), search.as_deref().unwrap_or_default());
             names::write_list(io::stdout().lock(), matches).map_err(Error::WriteClasses)?;
         }
-        Some(Mode::View { class_id, search }) => {
+        Some(Mode::Class { class_id, search }) => {
             let views = client
                 .class_views_get(session_id, &class_id)
                 .await

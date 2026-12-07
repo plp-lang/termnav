@@ -46,38 +46,79 @@ fn credentials_from_env_reach_client_creation() {
 }
 
 #[test]
-fn class_command_is_available_without_arguments() {
-    let output = termnav().args(["class", "--help"]).output().unwrap();
+fn classes_command_has_no_class_argument() {
+    let output = termnav().args(["classes", "--help"]).output().unwrap();
 
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
         stdout
             .lines()
-            .any(|line| line.starts_with("Usage: ") && line.ends_with(" class [OPTIONS]")),
+            .any(|line| line.starts_with("Usage: ") && line.ends_with(" classes [OPTIONS]")),
         "{stdout}"
     );
 }
 
 #[test]
-fn class_command_accepts_a_search_argument() {
-    let output = termnav()
-        .args(["class", "--search", "Банковский счёт"])
-        .env("TERMNAV_USERNAME", "test")
-        .env("TERMNAV_PASSWORD", "test")
-        .env("TERMNAV_URL", "invalid-url")
-        .output()
-        .unwrap();
+fn listing_commands_accept_both_search_flags() {
+    for command in [
+        &["classes"][..],
+        &["class", "ACCOUNT"],
+        &["views", "ACCOUNT"],
+    ] {
+        for flag in ["-s", "--search"] {
+            let output = termnav()
+                .args(command)
+                .args([flag, "Банковский счёт"])
+                .env("TERMNAV_USERNAME", "test")
+                .env("TERMNAV_PASSWORD", "test")
+                .env("TERMNAV_URL", "invalid-url")
+                .output()
+                .unwrap();
 
-    let stderr = String::from_utf8(output.stderr).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                stderr.contains("Не удалось создать клиент 2MCA"),
+                "{command:?} {flag}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn views_is_advertised_as_an_alias_for_class() {
+    let output = termnav().arg("--help").output().unwrap();
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
-        stderr.contains("Не удалось создать клиент 2MCA"),
-        "{stderr}"
+        stdout.lines().any(|line| {
+            line.split_whitespace().next() == Some("class") && line.contains("[alias: views]")
+        }),
+        "{stdout}"
     );
 }
 
 #[test]
-fn view_command_searches_both_names_for_the_requested_class() {
+fn view_listing_requires_a_class_name() {
+    for command in ["class", "views"] {
+        let output = termnav().arg(command).output().unwrap();
+
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("<КЛАСС>"), "{stderr}");
+    }
+}
+
+#[test]
+fn singular_view_command_is_rejected() {
+    let output = termnav().args(["view", "ACCOUNT"]).output().unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn class_command_searches_both_view_names_for_the_requested_class() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let (finished, completion) = mpsc::channel();
@@ -137,7 +178,7 @@ fn view_command_searches_both_names_for_the_requested_class() {
     });
 
     let output = termnav()
-        .args(["view", "ACCOUNT", "--search", "сЧёТ"])
+        .args(["class", "ACCOUNT", "-s", "сЧёТ"])
         .env("TERMNAV_USERNAME", "test")
         .env("TERMNAV_PASSWORD", "test")
         .env("TERMNAV_URL", url)
