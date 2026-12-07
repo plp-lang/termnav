@@ -24,13 +24,15 @@ impl Named for View {
 }
 
 pub(crate) fn cells(row: &impl Named) -> [Cow<'_, str>; 2] {
-    row.names().map(|value| {
-        if value.contains(char::is_control) {
-            Cow::Owned(value.replace(char::is_control, " "))
-        } else {
-            Cow::Borrowed(value)
-        }
-    })
+    row.names().map(single_line)
+}
+
+pub(crate) fn single_line(value: &str) -> Cow<'_, str> {
+    if value.contains(char::is_control) {
+        Cow::Owned(value.replace(char::is_control, " "))
+    } else {
+        Cow::Borrowed(value)
+    }
 }
 
 pub(crate) fn matching<'a, T: Named + 'a>(

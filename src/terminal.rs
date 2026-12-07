@@ -20,7 +20,12 @@ use ratatui::{
     widgets::{Clear, HighlightSpacing, Paragraph, Row, Table, TableState},
 };
 
-use crate::names::{self, Named};
+use crate::{
+    names::{self, Named},
+    view_records,
+};
+
+mod records;
 
 pub(crate) fn is_interactive() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
@@ -63,6 +68,7 @@ pub(crate) async fn show_classes(
     all_classes: &[&Class],
     client: &Client,
     session_id: &str,
+    rows_limit: i64,
 ) -> io::Result<()> {
     let mut output = io::stderr();
     terminal::enable_raw_mode()?;
@@ -70,7 +76,7 @@ pub(crate) async fn show_classes(
         execute!(output, EnterAlternateScreen)?;
         let mut terminal = Terminal::new(CrosstermBackend::new(&mut output))?;
         let mut classes = List::classes(all_classes);
-        while let ListAction::Open(class) =
+        'classes: while let ListAction::Open(class) =
             browse(&mut terminal, &mut classes, ListPage::Classes, wait_event)?
         {
             let [class_name, _] = names::cells(class);
@@ -93,11 +99,29 @@ pub(crate) async fn show_classes(
                 class_name: &class_name,
                 empty_message: &message,
             };
-            if matches!(
-                browse(&mut terminal, &mut views, page, wait_event)?,
-                ListAction::Quit
-            ) {
-                break;
+            loop {
+                let view = match browse(&mut terminal, &mut views, page, wait_event)? {
+                    ListAction::Open(view) => view,
+                    ListAction::Back => break,
+                    ListAction::Quit => break 'classes,
+                };
+                let [_, view_name] = names::cells(view);
+                terminal.draw(|frame| {
+                    frame.render_widget(
+                        Paragraph::new(format!("Загрузка записей: {view_name}")),
+                        frame.area(),
+                    );
+                })?;
+                let data = view_records::load(client, session_id, &class.id, view, rows_limit)
+                    .await
+                    .map_err(|error| error.to_string().replace(char::is_control, " "));
+                let data = data.as_ref().map_err(String::as_str);
+                if matches!(
+                    records::browse(&mut terminal, &view_name, data, wait_event)?,
+                    records::Action::Quit
+                ) {
+                    break 'classes;
+                }
             }
         }
         Ok(())
@@ -379,7 +403,7 @@ where
                 } => (
                     format!("Представления: {class_name} · Поиск: {}", list.query),
                     empty_message,
-                    "↑/↓ — выбор · / — поиск · Esc — назад · q — выход",
+                    "↑/↓ — выбор · Enter — записи · / — поиск · Esc — назад · q — выход",
                 ),
             };
             frame.render_widget(Paragraph::new(heading), search);
@@ -407,7 +431,7 @@ where
                     if full_name.width() > usize::from(cell.width) {
                         next_target = Some((index, body.width));
                         if scroll_target == next_target && scroll_step > 0 {
-                            render_scrolling_name(frame, cell, &full_name, scroll_step);
+                            render_scrolling_cell(frame, cell, &full_name, scroll_step, SELECTED_ROW_STYLE);
                         }
                     }
                 }
@@ -476,17 +500,10 @@ where
             }
         }
         match (key.code, key.modifiers) {
-            // Some terminals report uppercase input from Caps Lock as Shift.
-            (KeyCode::Char('q' | 'й'), KeyModifiers::NONE)
-            | (KeyCode::Char('Q' | 'Й'), KeyModifiers::NONE | KeyModifiers::SHIFT)
-                if !editing =>
-            {
+            (code, modifiers) if !editing && quit_key(code, modifiers) => {
                 return Ok(ListAction::Quit);
             }
-            (
-                KeyCode::Char('c' | 'C' | 'с' | 'С' | 'd' | 'D' | 'в' | 'В'),
-                KeyModifiers::CONTROL,
-            ) => {
+            (code, modifiers) if interrupt_key(code, modifiers) => {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Ввод отменён"));
             }
             (KeyCode::Char('/' | '.'), KeyModifiers::NONE | KeyModifiers::SHIFT) if !editing => {
@@ -497,7 +514,7 @@ where
                 editing = false;
                 continue;
             }
-            (KeyCode::Enter, _) if matches!(page, ListPage::Classes) => {
+            (KeyCode::Enter, _) => {
                 if let Some(index) = list.state.selected() {
                     return Ok(ListAction::Open(list.visible[index]));
                 }
@@ -557,8 +574,14 @@ fn full_name_cell(body: Rect, full: u16, state: &TableState, index: usize) -> Op
     Some(Rect::new(body.right() - full, body.y + 1 + row, full, 1))
 }
 
-fn render_scrolling_name(frame: &mut Frame<'_>, cell: Rect, name: &Span<'_>, step: usize) {
-    let cycle = Span::raw(format!("{}   ", name.content));
+fn render_scrolling_cell(
+    frame: &mut Frame<'_>,
+    cell: Rect,
+    value: &Span<'_>,
+    step: usize,
+    style: Style,
+) {
+    let cycle = Span::raw(format!("{}   ", value.content));
     let graphemes = || cycle.styled_graphemes(Style::default());
     let offset = graphemes()
         .take(step % graphemes().count())
@@ -567,7 +590,29 @@ fn render_scrolling_name(frame: &mut Frame<'_>, cell: Rect, name: &Span<'_>, ste
     let (head, tail) = cycle.content.split_at(offset);
     let line = Line::from(vec![Span::raw(tail), Span::raw(head)]);
     frame.render_widget(Clear, cell);
-    frame.render_widget(Paragraph::new(line).style(SELECTED_ROW_STYLE), cell);
+    frame.render_widget(Paragraph::new(line).style(style), cell);
+}
+
+fn quit_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    // Some terminals report uppercase input from Caps Lock as Shift.
+    matches!(
+        (code, modifiers),
+        (KeyCode::Char('q' | 'й'), KeyModifiers::NONE)
+            | (
+                KeyCode::Char('Q' | 'Й'),
+                KeyModifiers::NONE | KeyModifiers::SHIFT
+            )
+    )
+}
+
+fn interrupt_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    matches!(
+        (code, modifiers),
+        (
+            KeyCode::Char('c' | 'C' | 'с' | 'С' | 'd' | 'D' | 'в' | 'В'),
+            KeyModifiers::CONTROL
+        )
+    )
 }
 
 fn move_selection(state: &mut TableState, key: KeyCode, row_count: usize) {
@@ -584,7 +629,7 @@ fn move_selection(state: &mut TableState, key: KeyCode, row_count: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::classes;
+    use crate::{classes, view_records::ViewRecords};
     use ratatui::backend::TestBackend;
 
     fn class(id: &str, name: &str) -> Class {
@@ -952,11 +997,122 @@ mod tests {
     }
 
     #[test]
-    fn views_search_shows_no_matches_and_escape_clears_it_before_going_back() {
-        let view = as2mca_api::responses::View {
+    fn opening_records_preserves_the_view_filter_and_selection() {
+        let first = view("DETAIL", "Обзор банка");
+        let second = view("OTHER", "Клиенты банка");
+        let hidden = view("SETTINGS", "Настройки");
+        let mut list = List::new(vec![&first, &second, &hidden]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 4)).unwrap();
+        let page = ListPage::Views {
+            class_name: "CLIENT",
+            empty_message: "У класса нет представлений",
+        };
+        let action = browse(
+            &mut terminal,
+            &mut list,
+            page,
+            keys([
+                KeyCode::Char('/'),
+                KeyCode::Char('б'),
+                KeyCode::Enter,
+                KeyCode::Down,
+                KeyCode::Enter,
+                KeyCode::Esc,
+            ]),
+        )
+        .unwrap();
+        assert!(matches!(action, ListAction::Open(row) if row.short_name == "OTHER"));
+        assert_eq!(list.state.offset(), 1);
+
+        let data = ViewRecords {
+            headers: vec!["ID".into()],
+            rows: Vec::new(),
+        };
+        for (result, message) in [
+            (Ok(&data), "Нет записей"),
+            (Err("Ошибка API"), "Ошибка API"),
+        ] {
+            assert!(matches!(
+                records::browse(&mut terminal, "OTHER", result, keys([KeyCode::Esc])).unwrap(),
+                records::Action::Back
+            ));
+            assert!(terminal_text(&terminal).contains(message));
+        }
+
+        let action = browse(&mut terminal, &mut list, page, keys([KeyCode::Enter])).unwrap();
+        assert!(matches!(action, ListAction::Open(row) if row.short_name == "OTHER"));
+        assert!(terminal_text(&terminal).contains("Поиск: б"));
+        assert_eq!(list.state.offset(), 1);
+    }
+
+    #[test]
+    fn record_arrows_scroll_to_the_selected_row_and_column() {
+        let data = ViewRecords {
+            headers: ["First", "Middle", "Last"].map(String::from).to_vec(),
+            rows: (0..6)
+                .map(|i| vec![format!("a-{i}"), format!("middle-{i}"), format!("last-{i}")])
+                .collect(),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(15, 5)).unwrap();
+        records::browse(&mut terminal, "DETAIL", Ok(&data), keys([KeyCode::Esc])).unwrap();
+        assert!(!terminal_text(&terminal).contains("Last"));
+
+        records::browse(
+            &mut terminal,
+            "DETAIL",
+            Ok(&data),
+            keys([
+                KeyCode::Right,
+                KeyCode::Right,
+                KeyCode::Down,
+                KeyCode::Down,
+                KeyCode::Down,
+                KeyCode::Down,
+                KeyCode::Down,
+                KeyCode::Up,
+                KeyCode::Left,
+                KeyCode::Right,
+                KeyCode::Esc,
+            ]),
+        )
+        .unwrap();
+        let text = terminal_text(&terminal);
+        assert!(text.contains("Last") && text.contains("last-4"), "{text}");
+        assert!(!text.contains("a-0"), "{text}");
+    }
+
+    #[test]
+    fn record_marquee_moves_only_the_focused_cell() {
+        let data = ViewRecords {
+            headers: vec!["First".into(), "Second".into()],
+            rows: vec![vec![
+                "A123456789012345678901234567890".into(),
+                "B123456789012345678901234567890".into(),
+            ]],
+        };
+        let mut terminal = Terminal::new(TestBackend::new(55, 5)).unwrap();
+        let mut events = [
+            Some(key_event(KeyCode::Right)),
+            None,
+            Some(key_event(KeyCode::Esc)),
+        ]
+        .into_iter();
+        records::browse(&mut terminal, "DETAIL", Ok(&data), |timeout| {
+            assert!(timeout.is_some());
+            Ok(events.next().unwrap())
+        })
+        .unwrap();
+        let text = terminal_text(&terminal);
+        assert!(text.contains("A12345678901234567890123"), "{text}");
+        assert!(!text.contains('B'), "{text}");
+        assert!(text.contains("123456789012345678901234"), "{text}");
+    }
+
+    fn view(short_name: &str, name: &str) -> as2mca_api::responses::View {
+        as2mca_api::responses::View {
             id: 1,
-            name: "Клиенты банка".into(),
-            short_name: "DETAIL".into(),
+            name: name.into(),
+            short_name: short_name.into(),
             is_default: false,
             properties: String::new(),
             distance: 0,
@@ -970,7 +1126,12 @@ mod tests {
             extension_id: None,
             filter_method_short_name: None,
             filter_method_properties: None,
-        };
+        }
+    }
+
+    #[test]
+    fn views_search_shows_no_matches_and_escape_clears_it_before_going_back() {
+        let view = view("DETAIL", "Клиенты банка");
         let mut list = List::new(vec![&view]);
         let mut terminal = Terminal::new(TestBackend::new(100, 5)).unwrap();
         let page = ListPage::Views {

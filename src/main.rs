@@ -1,6 +1,7 @@
 mod classes;
 mod names;
 mod terminal;
+mod view_records;
 
 use std::{io, process::ExitCode};
 
@@ -27,6 +28,10 @@ struct Args {
 
     #[arg(long, global = true, env = "TERMNAV_PASSWORD", hide_env_values = true)]
     password: Option<String>,
+
+    /// Максимальное число записей представления
+    #[arg(long, global = true, env = "TERMNAV_ROWS_LIMIT", default_value_t = 300)]
+    rows_limit: i64,
 }
 
 #[derive(Subcommand)]
@@ -38,6 +43,15 @@ enum Mode {
         /// Поиск по короткому и полному имени без учёта регистра
         #[arg(short, long, value_name = "ТЕКСТ")]
         search: Option<String>,
+    },
+    /// Вывести колонки и записи представления
+    View {
+        /// Короткое имя класса
+        #[arg(value_name = "КЛАСС")]
+        class_id: String,
+        /// Короткое имя представления
+        #[arg(value_name = "ПРЕДСТАВЛЕНИЕ")]
+        view_short_name: String,
     },
     /// Вывести список представлений класса
     #[command(visible_alias = "views")]
@@ -75,6 +89,12 @@ enum Error {
     LoadViews(#[source] ApiError),
     #[error("Не удалось вывести список представлений: {0}")]
     WriteViews(#[source] io::Error),
+    #[error("Представление {view} не найдено в классе {class}")]
+    ViewNotFound { class: String, view: String },
+    #[error(transparent)]
+    LoadViewRecords(#[from] view_records::Error),
+    #[error("Не удалось вывести записи представления: {0}")]
+    WriteViewRecords(#[source] io::Error),
     #[error("Не удалось закрыть сессию 2MCA: {0}")]
     CloseSession(#[source] ApiError),
 }
@@ -122,7 +142,7 @@ async fn run(args: Args) -> Result<(), Error> {
         .await
         .map_err(Error::OpenSession)?;
 
-    let result = run_mode(args.mode, &client, &session.session_id).await;
+    let result = run_mode(args.mode, &client, &session.session_id, args.rows_limit).await;
     let logout = client
         .session_deinit(&session.session_id)
         .await
@@ -137,11 +157,22 @@ async fn run(args: Args) -> Result<(), Error> {
     logout
 }
 
-async fn run_mode(mode: Option<Mode>, client: &Client, session_id: &str) -> Result<(), Error> {
+async fn run_mode(
+    mode: Option<Mode>,
+    client: &Client,
+    session_id: &str,
+    rows_limit: i64,
+) -> Result<(), Error> {
     match mode {
         Some(Mode::Tui) => {
             let (types, guides) = load_classes(client, session_id).await?;
-            terminal::show_classes(&classes::merge(&types, &guides), client, session_id).await?;
+            terminal::show_classes(
+                &classes::merge(&types, &guides),
+                client,
+                session_id,
+                rows_limit,
+            )
+            .await?;
         }
         Some(Mode::Classes { search }) => {
             let (types, guides) = load_classes(client, session_id).await?;
@@ -156,6 +187,25 @@ async fn run_mode(mode: Option<Mode>, client: &Client, session_id: &str) -> Resu
                 .map_err(Error::LoadViews)?;
             let matches = names::matching(views.iter(), search.as_deref().unwrap_or_default());
             names::write_list(io::stdout().lock(), matches).map_err(Error::WriteViews)?;
+        }
+        Some(Mode::View {
+            class_id,
+            view_short_name,
+        }) => {
+            let views = client
+                .class_views_get(session_id, &class_id)
+                .await
+                .map_err(Error::LoadViews)?;
+            let Some(view) = views.iter().find(|view| view.short_name == view_short_name) else {
+                return Err(Error::ViewNotFound {
+                    class: class_id,
+                    view: view_short_name,
+                });
+            };
+            view_records::load(client, session_id, &class_id, view, rows_limit)
+                .await?
+                .write_tsv(io::stdout().lock())
+                .map_err(Error::WriteViewRecords)?;
         }
         None => {}
     }

@@ -1,7 +1,7 @@
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     sync::mpsc,
     thread,
     time::Duration,
@@ -13,6 +13,7 @@ fn termnav() -> Command {
         .env_remove("TERMNAV_URL")
         .env_remove("TERMNAV_USERNAME")
         .env_remove("TERMNAV_PASSWORD")
+        .env_remove("TERMNAV_ROWS_LIMIT")
         .stdin(Stdio::null());
     command
 }
@@ -111,17 +112,108 @@ fn view_listing_requires_a_class_name() {
 }
 
 #[test]
-fn singular_view_command_is_rejected() {
+fn view_records_requires_a_view_name() {
     let output = termnav().args(["view", "ACCOUNT"]).output().unwrap();
 
     assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("<ПРЕДСТАВЛЕНИЕ>"));
 }
 
 #[test]
 fn class_command_searches_both_view_names_for_the_requested_class() {
+    let mut command = termnav();
+    command.args(["class", "ACCOUNT", "-s", "сЧёТ"]);
+    let output = run_with_api(
+        command,
+        vec![(
+            r#"<ClassViewsGet SessionID="sess" ClassID="ACCOUNT""#,
+            r#"<Response><Views>
+                <View ID="1" ShortName="СЧЁТ_ОБЩ" Name="Обзор" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>
+                <View ID="2" ShortName="DETAIL" Name="Банковские счёта" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>
+                <View ID="3" ShortName="OTHER" Name="Настройки" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>
+                </Views></Response>"#,
+        )],
+        true,
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Короткое имя\tПолное имя\nСЧЁТ_ОБЩ\tОбзор\nDETAIL\tБанковские счёта\n"
+    );
+}
+
+const VIEW_LOOKUP: (&str, &str) = (
+    r#"<ClassViewsGet SessionID="sess" ClassID="ACCOUNT""#,
+    r#"<Response><Views>
+    <View ID="42" ShortName="DETAIL" Name="Детали" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>
+    </Views></Response>"#,
+);
+
+#[test]
+fn view_records_align_fields_and_send_configured_limit() {
+    for (flag, env, expected_limit, data, expected_stdout) in [
+        (
+            Some("17"),
+            Some("19"),
+            "17",
+            r#"<ViewData><Row><Item ColumnName="ID" Value="42"/></Row>
+            <Row><Item ColumnName="ID" Value="43"/><Item ColumnName="NAME" Value="Анна"/></Row></ViewData>"#,
+            "Имя\tID\n\t42\nАнна\t43\n",
+        ),
+        (None, Some("19"), "19", "<ViewData/>", "Имя\tID\n"),
+        (None, None, "300", "<ViewData/>", "Имя\tID\n"),
+    ] {
+        let mut command = termnav();
+        command.args(["view", "ACCOUNT", "DETAIL"]);
+        if let Some(limit) = flag {
+            command.args(["--rows-limit", limit]);
+        }
+        if let Some(limit) = env {
+            command.env("TERMNAV_ROWS_LIMIT", limit);
+        }
+        let request = format!(
+            r#"<ViewDataGetCancelable SessionID="sess" ViewShortName="DETAIL" ClassID="ACCOUNT" Hint="FIRST_ROWS" AllowTimestampMilliseconds="true" RowsLimit="{expected_limit}""#
+        );
+        let data = format!("<Response>{data}</Response>");
+        let output = run_with_api(
+            command,
+            vec![
+                VIEW_LOOKUP,
+                (
+                    r#"<ViewColumnsGet SessionID="sess" ViewID="42""#,
+                    r#"<Response><Columns>
+                    <Column Name="ID" Width="12" Align="0" Position="2" Qual="" Alias="" Base="NUMBER" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
+                    <Column Name="NAME" Width="32" Align="0" Position="1" Qual="" Alias="Имя" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
+                    </Columns></Response>"#,
+                ),
+                (&request, &data),
+            ],
+            true,
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected_stdout);
+    }
+}
+
+#[test]
+fn view_records_report_unknown_short_name_without_requesting_records() {
+    let mut command = termnav();
+    command.args(["view", "ACCOUNT", "UNKNOWN"]);
+    let output = run_with_api(command, vec![VIEW_LOOKUP], false);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("UNKNOWN") && stderr.contains("ACCOUNT"),
+        "{stderr}"
+    );
+    assert!(output.stdout.is_empty());
+}
+
+fn run_with_api(mut command: Command, requests: Vec<(&str, &str)>, success: bool) -> Output {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let (finished, completion) = mpsc::channel();
+    let responses: Vec<_> = requests
+        .into_iter()
+        .map(|(request, response)| (request.to_owned(), response.to_owned()))
+        .collect();
     let server = thread::spawn(move || {
         let responses = [
             ("GET /authbasic ", ""),
@@ -129,19 +221,17 @@ fn class_command_searches_both_view_names_for_the_requested_class() {
                 "<SessionInit",
                 r#"<Response><Session ID="sess" DebugPipeName="pipe"/></Response>"#,
             ),
-            (
-                r#"<ClassViewsGet SessionID="sess" ClassID="ACCOUNT""#,
-                r#"<Response><Views>
-                <View ID="1" ShortName="СЧЁТ_ОБЩ" Name="Обзор" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>
-                <View ID="2" ShortName="DETAIL" Name="Банковские счёта" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>
-                <View ID="3" ShortName="OTHER" Name="Настройки" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>
-                </Views></Response>"#,
-            ),
-            (
+        ]
+        .into_iter()
+        .map(|(request, response)| (request.to_owned(), response.to_owned()))
+        .chain(responses)
+        .chain(
+            [(
                 r#"<Disconnect SessionID="sess""#,
                 "<Response><Done/></Response>",
-            ),
-        ];
+            )]
+            .map(|(request, response)| (request.to_owned(), response.to_owned())),
+        );
         for (expected_request, response) in responses {
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -166,7 +256,7 @@ fn class_command_searches_both_view_names_for_the_requested_class() {
             let mut body = vec![0; content_length];
             reader.read_exact(&mut body).unwrap();
             let request = request_line + &String::from_utf8(body).unwrap();
-            assert!(request.contains(expected_request), "{request}");
+            assert!(request.contains(&expected_request), "{request}");
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nConnection: close\r\nSet-Cookie: JSESSIONID=test; Path=/\r\nContent-Length: {}\r\n\r\n{response}",
@@ -177,8 +267,7 @@ fn class_command_searches_both_view_names_for_the_requested_class() {
         finished.send(()).unwrap();
     });
 
-    let output = termnav()
-        .args(["class", "ACCOUNT", "-s", "сЧёТ"])
+    let output = command
         .env("TERMNAV_USERNAME", "test")
         .env("TERMNAV_PASSWORD", "test")
         .env("TERMNAV_URL", url)
@@ -186,8 +275,9 @@ fn class_command_searches_both_view_names_for_the_requested_class() {
         .output()
         .unwrap();
 
-    assert!(
+    assert_eq!(
         output.status.success(),
+        success,
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -195,8 +285,5 @@ fn class_command_searches_both_view_names_for_the_requested_class() {
         .recv_timeout(Duration::from_secs(5))
         .expect("the fixture did not receive all requests, including Disconnect");
     server.join().unwrap();
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        "Короткое имя\tПолное имя\nСЧЁТ_ОБЩ\tОбзор\nDETAIL\tБанковские счёта\n"
-    );
+    output
 }

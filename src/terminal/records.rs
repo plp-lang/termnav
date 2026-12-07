@@ -1,0 +1,257 @@
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+
+use crossterm::event::{Event, KeyCode, KeyEventKind};
+use ratatui::{
+    Frame, Terminal,
+    backend::Backend,
+    layout::{Constraint, Layout, Rect},
+    style::{Modifier, Style},
+    text::Span,
+    widgets::{Paragraph, Row, Table, TableState, Wrap},
+};
+
+use super::{
+    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTED_ROW_STYLE, interrupt_key,
+    move_selection, quit_key, render_scrolling_cell,
+};
+use crate::view_records::ViewRecords;
+
+const MAX_COLUMN_WIDTH: usize = 24;
+const SELECTED_CELL_STYLE: Style = Style::new().add_modifier(Modifier::UNDERLINED);
+
+pub(super) enum Action {
+    Back,
+    Quit,
+}
+
+pub(super) fn browse<B: Backend>(
+    terminal: &mut Terminal<B>,
+    title: &str,
+    records: Result<&ViewRecords, &str>,
+    mut read_event: impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
+) -> io::Result<Action>
+where
+    B::Error: Send + Sync + 'static,
+{
+    let heading = format!("Записи: {title}");
+    let mut grid = records.map(Grid::new);
+    let mut scroll_target = None;
+    let mut scroll_step = 0;
+    let mut scroll_deadline = Instant::now();
+    loop {
+        let mut next_target = None;
+        terminal
+            .draw(|frame| {
+                let [title, body, help] = Layout::vertical([
+                    Constraint::Length(1),
+                    Constraint::Fill(1),
+                    Constraint::Length(1),
+                ])
+                .areas(frame.area());
+                frame.render_widget(Paragraph::new(heading.as_str()), title);
+                let hint = match &mut grid {
+                    Ok(grid) if grid.widths.is_empty() => {
+                        frame.render_widget(Paragraph::new("Нет колонок"), body);
+                        "Esc — назад · q — выход"
+                    }
+                    Ok(grid) => {
+                        next_target = grid.render(frame, body, scroll_target, scroll_step);
+                        if grid.records.rows.is_empty() {
+                            "Нет записей · ←/→ — колонка · Esc — назад · q — выход"
+                        } else {
+                            "↑/↓ — запись · ←/→ — колонка · Esc — назад · q — выход"
+                        }
+                    }
+                    Err(message) => {
+                        frame.render_widget(
+                            Paragraph::new(*message).wrap(Wrap { trim: true }),
+                            body,
+                        );
+                        "Esc — назад · q — выход"
+                    }
+                };
+                frame.render_widget(Paragraph::new(hint), help);
+            })
+            .map_err(io::Error::other)?;
+
+        if next_target != scroll_target {
+            scroll_target = next_target;
+            scroll_step = 0;
+            scroll_deadline = Instant::now() + NAME_SCROLL_DELAY;
+        }
+        let timeout =
+            scroll_target.map(|_| scroll_deadline.saturating_duration_since(Instant::now()));
+        let Some(input) = read_event(timeout)? else {
+            scroll_step += 1;
+            scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
+            continue;
+        };
+        let Event::Key(key) = input else {
+            if matches!(input, Event::Resize(..)) {
+                scroll_target = None;
+            }
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        match key.code {
+            KeyCode::Esc => return Ok(Action::Back),
+            code if quit_key(code, key.modifiers) => return Ok(Action::Quit),
+            code if interrupt_key(code, key.modifiers) => {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Ввод отменён"));
+            }
+            code => {
+                if let Ok(grid) = &mut grid {
+                    grid.move_selection(code);
+                }
+            }
+        }
+    }
+}
+
+type ScrollTarget = (usize, usize, u16);
+
+struct Grid<'a> {
+    records: &'a ViewRecords,
+    widths: Vec<u16>,
+    state: TableState,
+    first_column: usize,
+    column: usize,
+}
+
+impl<'a> Grid<'a> {
+    fn new(records: &'a ViewRecords) -> Self {
+        let mut widths: Vec<_> = records
+            .headers
+            .iter()
+            .map(|text| column_width(text))
+            .collect();
+        for row in &records.rows {
+            for (width, value) in widths.iter_mut().zip(row) {
+                *width = (*width).max(column_width(value));
+            }
+        }
+        Self {
+            records,
+            widths,
+            state: TableState::new().with_selected((!records.rows.is_empty()).then_some(0)),
+            first_column: 0,
+            column: 0,
+        }
+    }
+
+    fn move_selection(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Left => self.column = self.column.saturating_sub(1),
+            KeyCode::Right if self.column + 1 < self.widths.len() => self.column += 1,
+            _ => move_selection(&mut self.state, key, self.records.rows.len()),
+        }
+    }
+
+    fn visible_widths(&mut self, width: u16) -> Vec<u16> {
+        self.first_column = self.first_column.min(self.column);
+        let mut remaining = width;
+        // Make room for the focused column and as many preceding columns as fit.
+        for index in (self.first_column..=self.column).rev() {
+            let column_width = self.widths[index].min(width);
+            if column_width > remaining {
+                self.first_column = index + 1;
+                break;
+            }
+            remaining = remaining
+                .saturating_sub(column_width)
+                .saturating_sub(COLUMN_SPACING);
+        }
+
+        let mut remaining = width;
+        let mut visible = Vec::new();
+        for &column_width in &self.widths[self.first_column..] {
+            let column_width = column_width.min(width);
+            if column_width > remaining {
+                break;
+            }
+            visible.push(column_width);
+            remaining = remaining
+                .saturating_sub(column_width)
+                .saturating_sub(COLUMN_SPACING);
+        }
+        visible
+    }
+
+    fn render(
+        &mut self,
+        frame: &mut Frame<'_>,
+        body: Rect,
+        scroll_target: Option<ScrollTarget>,
+        scroll_step: usize,
+    ) -> Option<ScrollTarget> {
+        if body.is_empty() {
+            return None;
+        }
+        let widths = self.visible_widths(body.width);
+        let columns = self.first_column..self.first_column + widths.len();
+        let focus = self.column - self.first_column;
+        let visible_rows = usize::from(body.height.saturating_sub(1));
+        let row = self.state.selected();
+        let mut offset = self.state.offset();
+        if let Some(row) = row.filter(|_| visible_rows > 0) {
+            offset = offset.min(row).max((row + 1).saturating_sub(visible_rows));
+            *self.state.offset_mut() = offset;
+        }
+        let header = self.records.headers[columns.clone()]
+            .iter()
+            .map(String::as_str);
+        let rows = self
+            .records
+            .rows
+            .iter()
+            .skip(offset)
+            .take(visible_rows)
+            .map(|row| Row::new(row[columns.clone()].iter().map(String::as_str)));
+        let table = Table::new(rows, widths.iter().copied().map(Constraint::Length))
+            .header(Row::new(header).style(Style::new().add_modifier(Modifier::BOLD)))
+            .row_highlight_style(SELECTED_ROW_STYLE)
+            .cell_highlight_style(SELECTED_CELL_STYLE)
+            .column_spacing(COLUMN_SPACING);
+        let line = row
+            .and_then(|row| row.checked_sub(offset))
+            .filter(|line| *line < visible_rows);
+        let mut viewport = TableState::new()
+            .with_selected(line)
+            .with_selected_column(focus);
+        frame.render_stateful_widget(table, body, &mut viewport);
+
+        let row = row?;
+        let line = line? as u16;
+        let cell_width = widths[focus];
+        let value = Span::raw(self.records.rows[row][self.column].as_str());
+        if value.width() <= usize::from(cell_width) {
+            return None;
+        }
+        let target = (row, self.column, cell_width);
+        if scroll_target == Some(target) && scroll_step > 0 {
+            let x = body.x
+                + widths[..focus]
+                    .iter()
+                    .map(|width| width + COLUMN_SPACING)
+                    .sum::<u16>();
+            let cell = Rect::new(x, body.y + 1 + line, cell_width, 1);
+            render_scrolling_cell(
+                frame,
+                cell,
+                &value,
+                scroll_step,
+                SELECTED_ROW_STYLE.patch(SELECTED_CELL_STYLE),
+            );
+        }
+        Some(target)
+    }
+}
+
+fn column_width(value: &str) -> u16 {
+    Span::raw(value).width().clamp(1, MAX_COLUMN_WIDTH) as u16
+}
