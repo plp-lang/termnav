@@ -1,13 +1,10 @@
-use std::{
-    collections::HashMap,
-    io::{self, Write},
-};
+use std::io::{self, Write};
 
 use as2mca_api::{
     client::Client,
     error::Error as ApiError,
     requests::ViewDataGetCancelable,
-    responses::{Column, Row, View},
+    responses::{Column, Invisible, Row, View},
 };
 use thiserror::Error;
 
@@ -51,7 +48,9 @@ pub(crate) async fn load(
 }
 
 impl ViewRecords {
-    fn new(columns: Vec<Column>, rows: Vec<Row>) -> Self {
+    fn new(mut columns: Vec<Column>, rows: Vec<Row>) -> Self {
+        columns.retain(|column| column.is_invisible == Invisible::Visible);
+        columns.sort_by_key(|column| column.position);
         let headers: Vec<_> = columns
             .iter()
             .map(|column| single_line(&column.name).into_owned())
@@ -59,21 +58,20 @@ impl ViewRecords {
         let rows = rows
             .into_iter()
             .map(|row| {
-                let values: HashMap<_, _> = row
-                    .row_item
-                    .iter()
-                    .map(|item| (item.column_name.as_str(), item.value.as_str()))
-                    .collect();
-                columns
-                    .iter()
-                    .map(|column| {
-                        [&column.alias, &column.qual, &column.name]
-                            .into_iter()
-                            .filter(|key| !key.is_empty())
-                            .find_map(|key| values.get(key.as_str()))
-                            .map_or_else(String::new, |value| single_line(value).into_owned())
-                    })
-                    .collect()
+                let mut values = vec![String::new(); headers.len()];
+                for item in row.row_item {
+                    // C_n is the one-based ordinal among visible columns, not Position.
+                    let cell = item
+                        .column_name
+                        .strip_prefix("C_")
+                        .and_then(|ordinal| ordinal.parse::<usize>().ok())
+                        .and_then(|ordinal| ordinal.checked_sub(1))
+                        .and_then(|index| values.get_mut(index));
+                    if let Some(cell) = cell {
+                        *cell = single_line(&item.value).into_owned();
+                    }
+                }
+                values
             })
             .collect();
         Self { headers, rows }
