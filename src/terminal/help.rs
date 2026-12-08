@@ -1,6 +1,6 @@
 use std::io;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -12,6 +12,40 @@ use ratatui::{
 use super::interrupt_key;
 
 pub(super) const HINT: &str = "h — горячие клавиши";
+
+#[derive(Default)]
+pub(super) struct KeyRepeats {
+    help_down: bool,
+    escape_down: bool,
+}
+
+impl KeyRepeats {
+    // Crossterm's Windows backend reports repeated key-downs as fresh presses.
+    pub(super) fn normalize(&mut self, input: Event) -> Event {
+        let Event::Key(mut key) = input else {
+            if matches!(input, Event::FocusLost) {
+                *self = Self::default();
+            }
+            return input;
+        };
+        let down = match key.code {
+            KeyCode::Char('h' | 'H' | 'р' | 'Р') => &mut self.help_down,
+            KeyCode::Esc => &mut self.escape_down,
+            _ => return input,
+        };
+        match key.kind {
+            KeyEventKind::Press => {
+                if *down {
+                    key.kind = KeyEventKind::Repeat;
+                }
+                *down = true;
+            }
+            KeyEventKind::Release => *down = false,
+            KeyEventKind::Repeat => {}
+        }
+        Event::Key(key)
+    }
+}
 
 pub(super) enum Page {
     Classes,

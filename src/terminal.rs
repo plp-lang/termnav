@@ -76,10 +76,23 @@ pub(crate) async fn show_classes(
     let result = async {
         execute!(output, EnterAlternateScreen)?;
         let mut terminal = Terminal::new(CrosstermBackend::new(&mut output))?;
+        let mut key_repeats = help::KeyRepeats::default();
+        let mut read_event = |timeout| {
+            wait_event(timeout).map(|input| {
+                if cfg!(windows) {
+                    input.map(|input| key_repeats.normalize(input))
+                } else {
+                    input
+                }
+            })
+        };
         let mut classes = List::classes(all_classes);
-        'classes: while let ListAction::Open(class) =
-            browse(&mut terminal, &mut classes, ListPage::Classes, wait_event)?
-        {
+        'classes: while let ListAction::Open(class) = browse(
+            &mut terminal,
+            &mut classes,
+            ListPage::Classes,
+            &mut read_event,
+        )? {
             let [class_name, _] = names::cells(class);
             terminal.draw(|frame| {
                 frame.render_widget(
@@ -101,7 +114,7 @@ pub(crate) async fn show_classes(
                 empty_message: &message,
             };
             loop {
-                let view = match browse(&mut terminal, &mut views, page, wait_event)? {
+                let view = match browse(&mut terminal, &mut views, page, &mut read_event)? {
                     ListAction::Open(view) => view,
                     ListAction::Back => break,
                     ListAction::Quit => break 'classes,
@@ -118,7 +131,7 @@ pub(crate) async fn show_classes(
                     .map_err(|error| error.to_string().replace(char::is_control, " "));
                 let data = data.as_ref().map_err(String::as_str);
                 if matches!(
-                    records::browse(&mut terminal, &view_name, data, wait_event)?,
+                    records::browse(&mut terminal, &view_name, data, &mut read_event)?,
                     records::Action::Quit
                 ) {
                     break 'classes;
@@ -372,11 +385,14 @@ where
             if let Some(menu) = &mut list.menu {
                 menu_lines = menu.lines(area.width);
                 let hidden_lines = menu_lines.len().saturating_sub(usize::from(available));
-                menu.line_offset = menu.line_offset.min(hidden_lines);
+                let line_offset = menu.line_offset.min(hidden_lines);
+                if popup.is_none() {
+                    menu.line_offset = line_offset;
+                }
                 search_prefix = menu.search_prefix();
                 menu_lines = menu_lines
                     .into_iter()
-                    .skip(menu.line_offset)
+                    .skip(line_offset)
                     .take(usize::from(available))
                     .collect();
             }
@@ -419,6 +435,7 @@ where
                 let widths = name_column_widths(body.width);
                 let table: &Table<'_> =
                     table.get_or_insert_with(|| name_table(&list.visible, widths));
+                let offset = list.state.offset();
                 frame.render_stateful_widget(table, body, &mut list.state);
                 if let Some(index) = list.state.selected()
                     && let Some(cell) = full_name_cell(body, widths[1], &list.state, index)
@@ -437,6 +454,9 @@ where
                             );
                         }
                     }
+                }
+                if popup.is_some() {
+                    *list.state.offset_mut() = offset;
                 }
             }
             let hint = if editing {
@@ -1326,6 +1346,138 @@ mod tests {
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
         let text = terminal_text(&terminal);
         assert!(text.contains("Ctrl+D"), "{text}");
+    }
+
+    #[test]
+    fn help_ignores_repeated_key_downs_until_release() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let mut list = List::<Class>::new(Vec::new());
+        let mut key_repeats = help::KeyRepeats::default();
+        let mut events = [
+            key_event(KeyCode::Char('h')),
+            key_event(KeyCode::Char('h')),
+            Event::Key(event::KeyEvent::new_with_kind(
+                KeyCode::Char('h'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
+            key_event(KeyCode::Esc),
+            key_event(KeyCode::Esc),
+            key_event(KeyCode::Char('q')),
+        ]
+        .into_iter();
+        let result = browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Views {
+                class_name: "CLIENT",
+                empty_message: "У класса нет представлений",
+            },
+            |_| {
+                events
+                    .next()
+                    .map(|input| Some(key_repeats.normalize(input)))
+                    .ok_or(io::ErrorKind::UnexpectedEof.into())
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(result, ListAction::Quit));
+    }
+
+    #[test]
+    fn resizing_help_preserves_the_class_menu_offset() {
+        use std::{cell::Cell, rc::Rc};
+
+        use ratatui::{
+            backend::{ClearType, WindowSize},
+            buffer,
+            layout::{Position, Size},
+        };
+
+        struct ResizableBackend {
+            display: TestBackend,
+            size: Rc<Cell<Size>>,
+        }
+
+        impl Backend for ResizableBackend {
+            type Error = <TestBackend as Backend>::Error;
+
+            fn draw<'a, I>(&mut self, cells: I) -> Result<(), Self::Error>
+            where
+                I: Iterator<Item = (u16, u16, &'a buffer::Cell)>,
+            {
+                self.display.draw(cells)
+            }
+
+            fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+                self.display.hide_cursor()
+            }
+
+            fn show_cursor(&mut self) -> Result<(), Self::Error> {
+                self.display.show_cursor()
+            }
+
+            fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
+                self.display.get_cursor_position()
+            }
+
+            fn set_cursor_position<P: Into<Position>>(
+                &mut self,
+                position: P,
+            ) -> Result<(), Self::Error> {
+                self.display.set_cursor_position(position)
+            }
+
+            fn clear(&mut self) -> Result<(), Self::Error> {
+                self.display.clear()
+            }
+
+            fn clear_region(&mut self, region: ClearType) -> Result<(), Self::Error> {
+                self.display.clear_region(region)
+            }
+
+            fn size(&self) -> Result<Size, Self::Error> {
+                Ok(self.size.get())
+            }
+
+            fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
+                self.display.window_size()
+            }
+
+            fn flush(&mut self) -> Result<(), Self::Error> {
+                self.display.flush()
+            }
+        }
+
+        let mut row = class("ROW", "Справочник");
+        row.menu_caption = Some("Группа ".repeat(12));
+        let mut list = List::classes(&[&row]);
+        let size = Rc::new(Cell::new(Size::new(25, 5)));
+        let mut terminal = Terminal::new(ResizableBackend {
+            display: TestBackend::new(25, 20),
+            size: Rc::clone(&size),
+        })
+        .unwrap();
+        let mut events = [
+            key_event(KeyCode::Right),
+            key_event(KeyCode::Char('h')),
+            Event::Resize(25, 20),
+            Event::Resize(25, 5),
+            key_event(KeyCode::Esc),
+            key_event(KeyCode::Char('q')),
+        ]
+        .into_iter();
+        browse(&mut terminal, &mut list, ListPage::Classes, |_| {
+            let input = events.next().ok_or(io::ErrorKind::UnexpectedEof)?;
+            if let Event::Resize(width, height) = input {
+                size.set(Size::new(width, height));
+            }
+            Ok(Some(input))
+        })
+        .unwrap();
+
+        assert_eq!(list.menu.unwrap().line_offset, 1);
     }
 
     fn help_then_interrupt(

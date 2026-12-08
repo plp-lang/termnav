@@ -59,7 +59,12 @@ where
                         help::HINT
                     }
                     Ok(grid) => {
+                        let (offset, first_column) = (grid.state.offset(), grid.first_column);
                         next_target = grid.render(frame, body, scroll_target, scroll_step);
+                        if popup.is_some() {
+                            *grid.state.offset_mut() = offset;
+                            grid.first_column = first_column;
+                        }
                         if grid.records.rows.is_empty() {
                             "Нет записей · h — горячие клавиши"
                         } else {
