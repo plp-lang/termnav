@@ -147,8 +147,7 @@ impl Popup {
         Ok(false)
     }
 
-    pub(super) fn render(&mut self, frame: &mut Frame<'_>) {
-        let area = frame.area();
+    pub(super) fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
         if area.is_empty() {
             return;
         }

@@ -15,7 +15,7 @@ use ratatui::{
 
 use super::{
     COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTED_ROW_STYLE, help,
-    interrupt_key, move_selection, quit_key, refresh_key, render_scrolling_cell,
+    interrupt_key, move_selection, quit_key, refresh_key, render_footer, render_scrolling_cell,
 };
 use crate::view_records::ViewRecords;
 
@@ -42,6 +42,7 @@ pub(super) fn browse<B: Backend>(
     records: Result<&ViewRecords, &str>,
     status: Option<&str>,
     position: &mut Position,
+    connection: &str,
     mut read_event: impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Action>
 where
@@ -57,7 +58,7 @@ where
         let mut next_target = None;
         terminal
             .draw(|frame| {
-                let [title, body, help] = Layout::vertical([
+                let [title, body, footer] = Layout::vertical([
                     Constraint::Length(1),
                     Constraint::Fill(1),
                     Constraint::Length(1),
@@ -95,9 +96,13 @@ where
                 } else {
                     hint
                 };
-                frame.render_widget(Paragraph::new(hint), help);
+                render_footer(frame, footer, hint, connection);
                 if let Some(popup) = &mut popup {
-                    popup.render(frame);
+                    let mut popup_area = frame.area();
+                    if !connection.is_empty() {
+                        popup_area.height = popup_area.height.saturating_sub(footer.height);
+                    }
+                    popup.render(frame, popup_area);
                 }
             })
             .map_err(io::Error::other)?;

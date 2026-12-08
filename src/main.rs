@@ -149,7 +149,15 @@ async fn run(args: Args) -> Result<(), Error> {
         .await
         .map_err(Error::OpenSession)?;
 
-    let result = run_mode(args.mode, &client, &session.session_id, args.rows_limit).await;
+    let result = run_mode(
+        args.mode,
+        &client,
+        &session.session_id,
+        args.rows_limit,
+        &username,
+        &args.url,
+    )
+    .await;
     let logout = client
         .session_deinit(&session.session_id)
         .await
@@ -169,6 +177,8 @@ async fn run_mode(
     client: &Client,
     session_id: &str,
     rows_limit: i64,
+    username: &str,
+    url: &str,
 ) -> Result<(), Error> {
     match mode {
         Some(Mode::Tui {
@@ -181,6 +191,8 @@ async fn run_mode(
                 rows_limit,
                 class_short_name.as_deref(),
                 view_short_name.as_deref(),
+                username,
+                url,
             )
             .await?;
         }

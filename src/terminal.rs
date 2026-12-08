@@ -75,13 +75,21 @@ pub(crate) async fn show_classes(
     rows_limit: i64,
     mut class_short_name: Option<&str>,
     view_short_name: Option<&str>,
+    username: &str,
+    url: &str,
 ) -> io::Result<()> {
+    let session = Session {
+        client,
+        id: session_id,
+        rows_limit,
+        connection: format!("{username} · {url}").replace(char::is_control, " "),
+    };
     let mut output = io::stderr();
     terminal::enable_raw_mode()?;
     let result = async {
         execute!(output, EnterAlternateScreen)?;
         let mut terminal = Terminal::new(CrosstermBackend::new(&mut output))?;
-        show_loading(&mut terminal, "Загрузка классов")?;
+        show_loading(&mut terminal, "Загрузка классов", &session.connection)?;
         let mut key_repeats = help::KeyRepeats::default();
         let mut read_event = |timeout| {
             wait_event(timeout).map(|input| {
@@ -95,7 +103,7 @@ pub(crate) async fn show_classes(
         let (mut types, mut guides) = (Vec::new(), Vec::new());
         let mut position = ListPosition::default();
         loop {
-            let status = match load_classes(client, session_id).await {
+            let status = match load_classes(session.client, session.id).await {
                 Ok(fresh) => {
                     (types, guides) = fresh;
                     None
@@ -116,6 +124,7 @@ pub(crate) async fn show_classes(
                             &mut terminal,
                             &mut classes,
                             ListPage::Classes,
+                            &session.connection,
                             &mut read_event,
                         )?,
                         None,
@@ -126,10 +135,8 @@ pub(crate) async fn show_classes(
                         if matches!(
                             show_views(
                                 &mut terminal,
-                                client,
-                                session_id,
+                                &session,
                                 class,
-                                rows_limit,
                                 initial_view_name,
                                 &mut read_event
                             )
@@ -159,12 +166,17 @@ enum Navigation {
     Quit,
 }
 
+struct Session<'a> {
+    client: &'a Client,
+    id: &'a str,
+    rows_limit: i64,
+    connection: String,
+}
+
 async fn show_views<B: Backend>(
     terminal: &mut Terminal<B>,
-    client: &Client,
-    session_id: &str,
+    session: &Session<'_>,
     class: &Class,
-    rows_limit: i64,
     mut view_short_name: Option<&str>,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Navigation>
@@ -172,7 +184,11 @@ where
     B::Error: Send + Sync + 'static,
 {
     let [class_name, _] = names::cells(class);
-    show_loading(terminal, &format!("Загрузка представлений: {class_name}"))?;
+    show_loading(
+        terminal,
+        &format!("Загрузка представлений: {class_name}"),
+        &session.connection,
+    )?;
     let page = ListPage::Views {
         class_name: &class_name,
         empty_message: "У класса нет представлений",
@@ -180,7 +196,7 @@ where
     let mut data = Vec::new();
     let mut position = ListPosition::default();
     loop {
-        let status = match client.class_views_get(session_id, &class.id).await {
+        let status = match session.client.class_views_get(session.id, &class.id).await {
             Ok(fresh) => {
                 data = fresh;
                 None
@@ -199,15 +215,18 @@ where
         loop {
             let action = match initial_view.take() {
                 Some(view) => ListAction::Open(view),
-                None => browse(terminal, &mut views, page, &mut *read_event)?,
+                None => browse(
+                    terminal,
+                    &mut views,
+                    page,
+                    &session.connection,
+                    &mut *read_event,
+                )?,
             };
             match action {
                 ListAction::Open(view) => {
                     if matches!(
-                        show_records(
-                            terminal, client, session_id, &class.id, view, rows_limit, read_event
-                        )
-                        .await?,
+                        show_records(terminal, session, &class.id, view, read_event).await?,
                         Navigation::Quit
                     ) {
                         return Ok(Navigation::Quit);
@@ -226,22 +245,32 @@ where
 
 async fn show_records<B: Backend>(
     terminal: &mut Terminal<B>,
-    client: &Client,
-    session_id: &str,
+    session: &Session<'_>,
     class_id: &str,
     view: &View,
-    rows_limit: i64,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Navigation>
 where
     B::Error: Send + Sync + 'static,
 {
     let [_, view_name] = names::cells(view);
-    show_loading(terminal, &format!("Загрузка записей: {view_name}"))?;
+    show_loading(
+        terminal,
+        &format!("Загрузка записей: {view_name}"),
+        &session.connection,
+    )?;
     let mut data = None;
     let mut position = records::Position::default();
     loop {
-        let error = match view_records::load(client, session_id, class_id, view, rows_limit).await {
+        let error = match view_records::load(
+            session.client,
+            session.id,
+            class_id,
+            view,
+            session.rows_limit,
+        )
+        .await
+        {
             Ok(fresh) => {
                 data = Some(fresh);
                 None
@@ -255,6 +284,7 @@ where
             result,
             error.as_deref(),
             &mut position,
+            &session.connection,
             &mut *read_event,
         )? {
             records::Action::Refresh => {}
@@ -264,14 +294,68 @@ where
     }
 }
 
-fn show_loading<B: Backend>(terminal: &mut Terminal<B>, message: &str) -> io::Result<()>
+fn show_loading<B: Backend>(
+    terminal: &mut Terminal<B>,
+    message: &str,
+    connection: &str,
+) -> io::Result<()>
 where
     B::Error: Send + Sync + 'static,
 {
     terminal
-        .draw(|frame| frame.render_widget(Paragraph::new(message), frame.area()))
+        .draw(|frame| {
+            let [body, footer] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+            frame.render_widget(Paragraph::new(message), body);
+            render_footer(frame, footer, "", connection);
+        })
         .map(|_| ())
         .map_err(io::Error::other)
+}
+
+fn render_footer(frame: &mut Frame<'_>, area: Rect, hint: &str, connection: &str) {
+    if area.is_empty() {
+        return;
+    }
+    if connection.is_empty() {
+        frame.render_widget(Paragraph::new(hint), area);
+        return;
+    }
+
+    let width = usize::from(area.width);
+    let connection = Span::raw(connection);
+    let label_width = connection.width();
+    let hint_width = Span::raw(hint)
+        .width()
+        .min(Span::raw(help::HINT).width())
+        .min((width - 1) / 2);
+    let gap = usize::from(hint_width > 0);
+    let connection_width = label_width.min(width - hint_width - gap);
+    let [left, _, right] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(gap as u16),
+        Constraint::Length(connection_width as u16),
+    ])
+    .areas(area);
+    frame.render_widget(Paragraph::new(hint), left);
+
+    let line = if label_width > connection_width {
+        let mut remaining = connection_width - 1;
+        let mut clipped = String::new();
+        for grapheme in connection.styled_graphemes(Style::default()) {
+            let columns = Span::raw(grapheme.symbol).width();
+            if columns > remaining {
+                break;
+            }
+            clipped.push_str(grapheme.symbol);
+            remaining -= columns;
+        }
+        clipped.push('…');
+        Line::raw(clipped)
+    } else {
+        Line::from(connection)
+    };
+    frame.render_widget(line.right_aligned(), right);
 }
 
 #[derive(Clone, Copy)]
@@ -587,6 +671,7 @@ fn browse<'a, T: Named, B: Backend>(
     terminal: &mut Terminal<B>,
     list: &mut List<'a, T>,
     page: ListPage<'_>,
+    connection: &str,
     mut read_event: impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<ListAction<'a, T>>
 where
@@ -603,8 +688,11 @@ where
         let draw = terminal.draw(|frame| {
             let area = frame.area();
             // Preserve a header and at least one row when there is room for a menu.
-            let show_help = list.status.is_some() || list.menu.is_none() || area.height >= 5;
-            let available = area.height.saturating_sub(3 + u16::from(show_help));
+            let show_footer = !connection.is_empty()
+                || list.status.is_some()
+                || list.menu.is_none()
+                || area.height >= 5;
+            let available = area.height.saturating_sub(3 + u16::from(show_footer));
             let mut menu_lines = Vec::new();
             let mut search_prefix = String::new();
             if let Some(menu) = &mut list.menu {
@@ -621,11 +709,11 @@ where
                     .take(usize::from(available))
                     .collect();
             }
-            let [menu_area, search, body, help] = Layout::vertical([
+            let [menu_area, search, body, footer] = Layout::vertical([
                 Constraint::Length(menu_lines.len() as u16),
                 Constraint::Length(1),
                 Constraint::Fill(1),
-                Constraint::Length(u16::from(show_help)),
+                Constraint::Length(u16::from(show_footer)),
             ])
             .areas(area);
             if !menu_lines.is_empty() {
@@ -691,9 +779,13 @@ where
             } else {
                 help::HINT
             };
-            frame.render_widget(Paragraph::new(hint), help);
+            render_footer(frame, footer, hint, connection);
             if let Some(popup) = &mut popup {
-                popup.render(frame);
+                let mut popup_area = area;
+                if !connection.is_empty() {
+                    popup_area.height = popup_area.height.saturating_sub(footer.height);
+                }
+                popup.render(frame, popup_area);
             }
         });
         draw.map_err(io::Error::other)?;
@@ -950,6 +1042,62 @@ mod tests {
     }
 
     #[test]
+    fn classes_show_connection_at_the_right_edge_of_the_footer() {
+        let connection = "operator · https://bank.example/2mca/";
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        let mut list = List::classes(&[]);
+        browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            connection,
+            keys([KeyCode::Char('q')]),
+        )
+        .unwrap();
+
+        let output = terminal_text(&terminal);
+        let footer = output.chars().skip(80 * 7).collect::<String>();
+        assert!(footer.starts_with(help::HINT), "{footer:?}");
+        assert!(footer.ends_with(connection), "{footer:?}");
+    }
+
+    #[test]
+    fn narrow_records_footer_truncates_connection_without_overwriting_hint() {
+        let mut terminal = Terminal::new(TestBackend::new(20, 4)).unwrap();
+        records::browse(
+            &mut terminal,
+            "DETAIL",
+            Err("Ошибка загрузки"),
+            None,
+            &mut records::Position::default(),
+            "оператор · https://bank.example/2mca/",
+            keys([KeyCode::Esc]),
+        )
+        .unwrap();
+
+        let output = terminal_text(&terminal);
+        let footer = output.chars().skip(20 * 3).collect::<String>();
+        assert_eq!(footer, "h — горяч оператор …");
+    }
+
+    #[test]
+    fn classes_keep_connection_visible_in_a_one_line_terminal() {
+        let connection = "operator · https://bank.example/2mca/";
+        let mut terminal = Terminal::new(TestBackend::new(80, 1)).unwrap();
+        browse(
+            &mut terminal,
+            &mut List::classes(&[]),
+            ListPage::Classes,
+            connection,
+            keys([KeyCode::Char('q')]),
+        )
+        .unwrap();
+
+        let output = terminal_text(&terminal);
+        assert!(output.ends_with(connection), "{output:?}");
+    }
+
+    #[test]
     fn startup_list_selects_only_a_unique_short_name() {
         let other = class("OTHER", "Прочее");
         let accounts = class("СЧЁТ", "Банковские счета");
@@ -1017,7 +1165,7 @@ mod tests {
                 KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
             ]
             .into_iter();
-            let action = browse(&mut terminal, &mut list, ListPage::Classes, |_| {
+            let action = browse(&mut terminal, &mut list, ListPage::Classes, "", |_| {
                 Ok(input.next().map(Event::Key))
             })
             .unwrap();
@@ -1040,6 +1188,7 @@ mod tests {
             Err("Ошибка загрузки"),
             None,
             &mut records::Position::default(),
+            "",
             |_| Ok(input.next().map(Event::Key)),
         )
         .unwrap();
@@ -1074,6 +1223,7 @@ mod tests {
                 class_name: "CLIENT",
                 empty_message: "У класса нет представлений",
             },
+            "",
             |_| Ok(input.next().map(|event| key_repeats.normalize(event))),
         )
         .unwrap();
@@ -1158,6 +1308,7 @@ mod tests {
             Ok(&data),
             None,
             &mut position,
+            "",
             |_| Ok(input.next()),
         )
         .unwrap();
@@ -1176,6 +1327,7 @@ mod tests {
             Ok(&refreshed),
             None,
             &mut position,
+            "",
             keys([KeyCode::Esc]),
         )
         .unwrap();
@@ -1207,7 +1359,7 @@ mod tests {
             (vec![KeyCode::F(1), KeyCode::Enter], "FIRST"),
         ] {
             let mut input = input.into_iter();
-            let action = browse(&mut terminal, &mut list, ListPage::Classes, |_| {
+            let action = browse(&mut terminal, &mut list, ListPage::Classes, "", |_| {
                 Ok(Some(Event::Key(event::KeyEvent::new(
                     input.next().ok_or(io::ErrorKind::UnexpectedEof)?,
                     KeyModifiers::NONE,
@@ -1249,6 +1401,7 @@ mod tests {
             &mut terminal,
             &mut list,
             ListPage::Classes,
+            "",
             keys([
                 KeyCode::Char('/'),
                 KeyCode::Char('m'),
@@ -1272,6 +1425,7 @@ mod tests {
             &mut terminal,
             &mut list,
             ListPage::Classes,
+            "",
             keys([KeyCode::Char('q')]),
         )
         .unwrap();
@@ -1291,6 +1445,7 @@ mod tests {
             &mut terminal,
             &mut list,
             ListPage::Classes,
+            "",
             keys([KeyCode::Enter]),
         )
         .unwrap();
@@ -1308,6 +1463,7 @@ mod tests {
             &mut terminal,
             &mut list,
             ListPage::Classes,
+            "",
             keys([
                 KeyCode::F(3),
                 KeyCode::Right,
@@ -1353,6 +1509,7 @@ mod tests {
             &mut terminal,
             &mut list,
             ListPage::Classes,
+            "",
             keys([KeyCode::Char('q')]),
         )
         .unwrap();
@@ -1375,7 +1532,7 @@ mod tests {
         let mut list = List::new(rows.iter().collect());
         let mut timeouts = Vec::new();
         let mut input = [None, Some(KeyCode::Char('q'))].into_iter();
-        browse(&mut terminal, &mut list, ListPage::Classes, |timeout| {
+        browse(&mut terminal, &mut list, ListPage::Classes, "", |timeout| {
             timeouts.push(timeout);
             Ok(input.next().unwrap().map(key_event))
         })
@@ -1397,7 +1554,7 @@ mod tests {
         ]
         .into_iter();
         timeouts.clear();
-        browse(&mut terminal, &mut list, ListPage::Classes, |timeout| {
+        browse(&mut terminal, &mut list, ListPage::Classes, "", |timeout| {
             timeouts.push(timeout);
             Ok(input.next().unwrap().map(key_event))
         })
@@ -1424,7 +1581,7 @@ mod tests {
             .into_iter()
             .chain(std::iter::repeat_n(None, 26))
             .chain([Some(key_event(KeyCode::Char('q')))]);
-        browse(&mut terminal, &mut list, ListPage::Classes, |_| {
+        browse(&mut terminal, &mut list, ListPage::Classes, "", |_| {
             Ok(input.next().unwrap())
         })
         .unwrap();
@@ -1489,6 +1646,7 @@ mod tests {
             &mut terminal,
             &mut parent,
             ListPage::Classes,
+            "",
             keys([
                 KeyCode::F(3),
                 KeyCode::Char('/'),
@@ -1511,6 +1669,7 @@ mod tests {
                 class_name: "CLIENT",
                 empty_message: "У класса нет представлений",
             },
+            "",
             keys([KeyCode::Esc]),
         )
         .unwrap();
@@ -1521,6 +1680,7 @@ mod tests {
             &mut terminal,
             &mut parent,
             ListPage::Classes,
+            "",
             keys([KeyCode::Enter]),
         )
         .unwrap();
@@ -1545,6 +1705,7 @@ mod tests {
             &mut terminal,
             &mut list,
             page,
+            "",
             keys([
                 KeyCode::Char('/'),
                 KeyCode::Char('б'),
@@ -1573,6 +1734,7 @@ mod tests {
                     result,
                     None,
                     &mut records::Position::default(),
+                    "",
                     keys([KeyCode::Esc])
                 )
                 .unwrap(),
@@ -1581,7 +1743,7 @@ mod tests {
             assert!(terminal_text(&terminal).contains(message));
         }
 
-        let action = browse(&mut terminal, &mut list, page, keys([KeyCode::Enter])).unwrap();
+        let action = browse(&mut terminal, &mut list, page, "", keys([KeyCode::Enter])).unwrap();
         assert!(matches!(action, ListAction::Open(row) if row.short_name == "OTHER"));
         assert!(terminal_text(&terminal).contains("Поиск: б"));
         assert_eq!(list.state.offset(), 1);
@@ -1608,6 +1770,7 @@ mod tests {
             Ok(&data),
             None,
             &mut records::Position::default(),
+            "",
             keys([KeyCode::Esc]),
         )
         .unwrap();
@@ -1619,6 +1782,7 @@ mod tests {
             Ok(&data),
             None,
             &mut records::Position::default(),
+            "",
             keys([
                 KeyCode::Right,
                 KeyCode::Right,
@@ -1661,6 +1825,7 @@ mod tests {
             Ok(&data),
             None,
             &mut records::Position::default(),
+            "",
             |timeout| {
                 assert!(timeout.is_some());
                 Ok(events.next().unwrap())
@@ -1707,6 +1872,7 @@ mod tests {
             &mut terminal,
             &mut list,
             page,
+            "",
             keys([
                 KeyCode::Char('/'),
                 KeyCode::Char('x'),
@@ -1726,6 +1892,7 @@ mod tests {
             &mut terminal,
             &mut list,
             page,
+            "",
             keys([
                 KeyCode::Char('/'),
                 KeyCode::Char('x'),
@@ -1758,7 +1925,7 @@ mod tests {
                 state,
             );
             let mut input = [Event::Key(key)].into_iter();
-            let action = browse(&mut terminal, &mut list, ListPage::Classes, |_| {
+            let action = browse(&mut terminal, &mut list, ListPage::Classes, "", |_| {
                 input
                     .next()
                     .map(Some)
@@ -1781,6 +1948,7 @@ mod tests {
                 &mut terminal,
                 &mut list,
                 page,
+                "",
                 help_then_interrupt([KeyCode::Char(trigger)]),
             );
             assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
@@ -1803,6 +1971,7 @@ mod tests {
                 data,
                 None,
                 &mut records::Position::default(),
+                "",
                 help_then_interrupt([KeyCode::Char('h')]),
             );
             assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
@@ -1849,6 +2018,7 @@ mod tests {
                 class_name: "CLIENT",
                 empty_message: "У класса нет представлений",
             },
+            "",
             |_| Ok(events.next()),
         )
         .unwrap();
@@ -1866,6 +2036,7 @@ mod tests {
             &mut terminal,
             &mut list,
             ListPage::Classes,
+            "",
             help_then_interrupt([KeyCode::Char('h')].into_iter().chain([KeyCode::Down; 24])),
         );
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
@@ -1898,6 +2069,7 @@ mod tests {
                 class_name: "CLIENT",
                 empty_message: "У класса нет представлений",
             },
+            "",
             |_| {
                 events
                     .next()
@@ -1993,7 +2165,7 @@ mod tests {
             key_event(KeyCode::Char('q')),
         ]
         .into_iter();
-        browse(&mut terminal, &mut list, ListPage::Classes, |_| {
+        browse(&mut terminal, &mut list, ListPage::Classes, "", |_| {
             let input = events.next().ok_or(io::ErrorKind::UnexpectedEof)?;
             if let Event::Resize(width, height) = input {
                 size.set(Size::new(width, height));
@@ -2031,6 +2203,7 @@ mod tests {
                 &mut terminal,
                 &mut list,
                 ListPage::Classes,
+                "",
                 keys([
                     KeyCode::Char(trigger),
                     KeyCode::Char('Й'),
@@ -2058,7 +2231,7 @@ mod tests {
                 KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL),
             ]
             .into_iter();
-            let result = browse(&mut terminal, &mut list, ListPage::Classes, |_| {
+            let result = browse(&mut terminal, &mut list, ListPage::Classes, "", |_| {
                 input
                     .next()
                     .map(Event::Key)
