@@ -214,6 +214,8 @@ where
         let opening = position.is_none();
         if let Some(position) = position {
             views.restore(position);
+        } else if let Some(index) = data.iter().position(|view| view.is_default) {
+            views.state.select(Some(index));
         }
         views.status = status;
         let initial_query = view_short_name.take();
@@ -1116,6 +1118,34 @@ mod tests {
 
     #[tokio::test]
     async fn single_view_opens_records_and_esc_returns_to_classes() {
+        let (navigation, output) = open_views_and_escape([
+            r#"<Response><Views><View ID="42" ShortName="DETAIL" Name="Детали" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/></Views></Response>"#,
+            "<Response><Columns/></Response>",
+            "<Response><ViewData/></Response>",
+        ])
+        .await;
+
+        assert!(output.starts_with("Записи: Детали"), "{output:?}");
+        assert!(output.contains("Нет колонок"), "{output:?}");
+        assert!(matches!(navigation, Navigation::Back));
+    }
+
+    #[tokio::test]
+    async fn opening_views_highlights_the_default_view() {
+        let (_, output) = open_views_and_escape([concat!(
+            "<Response><Views>",
+            r#"<View ID="42" ShortName="DETAIL" Name="Детали" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>"#,
+            r#"<View ID="43" ShortName="MAIN" Name="Основное" IsDefault="1" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>"#,
+            "</Views></Response>",
+        )])
+        .await;
+
+        assert!(output.contains("> MAIN"), "{output:?}");
+    }
+
+    async fn open_views_and_escape<const N: usize>(
+        responses: [&'static str; N],
+    ) -> (Navigation, String) {
         use std::{
             io::{BufRead, BufReader, Read},
             net::TcpListener,
@@ -1125,11 +1155,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = Client::new(format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         let server = thread::spawn(move || {
-            for response in [
-                r#"<Response><Views><View ID="42" ShortName="DETAIL" Name="Детали" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/></Views></Response>"#,
-                "<Response><Columns/></Response>",
-                "<Response><ViewData/></Response>",
-            ] {
+            for response in responses {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1175,11 +1201,8 @@ mod tests {
         .await
         .unwrap();
 
-        let output = terminal_text(&terminal);
-        assert!(output.starts_with("Записи: Детали"), "{output:?}");
-        assert!(output.contains("Нет колонок"), "{output:?}");
-        assert!(matches!(navigation, Navigation::Back));
         server.join().unwrap();
+        (navigation, terminal_text(&terminal))
     }
 
     #[test]
