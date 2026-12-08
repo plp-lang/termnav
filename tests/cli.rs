@@ -175,12 +175,15 @@ fn view_records_preserve_response_order_and_send_configured_limit() {
             Some("17"),
             Some("19"),
             "17",
-            r#"<ViewData><Row><RowItem ColumnName="FIELD_1" Value="Борис"/></Row>
-            <Row><RowItem ColumnName="FIELD_1" Value="Анна"/><RowItem ColumnName="FIELD_2" Value="43"/><RowItem ColumnName="FIELD_3" Value="Лишнее"/></Row></ViewData>"#,
-            "Имя\tID\nБорис\t\nАнна\t43\n",
+            r#"<ViewData>
+            <Row><RowItem ColumnName="ID" Value="42"/><RowItem ColumnName="STATUS" Value="Готово"/></Row>
+            <Row><RowItem ColumnName="EXTRA" Value="Лишнее"/><RowItem ColumnName="C_NAME" Value="Анна"/><RowItem ColumnName="ID" Value="43"/></Row>
+            <Row><RowItem ColumnName="ID" Value="44"/><RowItem ColumnName="C_NAME" Value=""/><RowItem ColumnName="STATUS" Value="Готово"/></Row>
+            </ViewData>"#,
+            "ID\tИмя\tСтатус\n42\t\tГотово\n43\tАнна\t\n44\t\tГотово\n",
         ),
-        (None, Some("19"), "19", "<ViewData/>", "Имя\tID\n"),
-        (None, None, "300", "<ViewData/>", "Имя\tID\n"),
+        (None, Some("19"), "19", "<ViewData/>", "ID\tИмя\tСтатус\n"),
+        (None, None, "300", "<ViewData/>", "ID\tИмя\tСтатус\n"),
     ] {
         let mut command = termnav();
         command.args(["view", "ACCOUNT", "DETAIL"]);
@@ -201,8 +204,9 @@ fn view_records_preserve_response_order_and_send_configured_limit() {
                 (
                     r#"<ViewColumnsGet SessionID="sess" ViewID="42""#,
                     r#"<Response><Columns>
-                    <Column Name="Имя" Width="32" Align="0" Position="2" Qual="NAME" Alias="C_NAME" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
-                    <Column Name="ID" Width="12" Align="0" Position="1" Qual="" Alias="" Base="NUMBER" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
+                    <Column Name="ID" Width="12" Align="0" Position="2" Qual="" Alias="" Base="NUMBER" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
+                    <Column Name="Имя" Width="32" Align="0" Position="1" Qual="NAME" Alias="C_NAME" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
+                    <Column Name="Статус" Width="12" Align="0" Position="3" Qual="STATUS" Alias="" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
                     </Columns></Response>"#,
                 ),
                 (&request, &data),

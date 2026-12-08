@@ -1,4 +1,7 @@
-use std::io::{self, Write};
+use std::{
+    collections::HashMap,
+    io::{self, Write},
+};
 
 use as2mca_api::{
     client::Client,
@@ -56,14 +59,21 @@ impl ViewRecords {
         let rows = rows
             .into_iter()
             .map(|row| {
-                let mut values: Vec<_> = row
+                let values: HashMap<_, _> = row
                     .row_item
-                    .into_iter()
-                    .take(headers.len())
-                    .map(|item| single_line(&item.value).into_owned())
+                    .iter()
+                    .map(|item| (item.column_name.as_str(), item.value.as_str()))
                     .collect();
-                values.resize_with(headers.len(), String::new);
-                values
+                columns
+                    .iter()
+                    .map(|column| {
+                        [&column.alias, &column.qual, &column.name]
+                            .into_iter()
+                            .filter(|key| !key.is_empty())
+                            .find_map(|key| values.get(key.as_str()))
+                            .map_or_else(String::new, |value| single_line(value).into_owned())
+                    })
+                    .collect()
             })
             .collect();
         Self { headers, rows }
