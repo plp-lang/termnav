@@ -175,8 +175,8 @@ fn view_records_align_fields_and_send_configured_limit() {
             Some("17"),
             Some("19"),
             "17",
-            r#"<ViewData><Row><Item ColumnName="ID" Value="42"/></Row>
-            <Row><Item ColumnName="ID" Value="43"/><Item ColumnName="NAME" Value="Анна"/></Row></ViewData>"#,
+            r#"<ViewData><Row><RowItem ColumnName="ID" Value="42"/></Row>
+            <Row><RowItem ColumnName="ID" Value="43"/><RowItem ColumnName="C_NAME" Value="Анна"/></Row></ViewData>"#,
             "Имя\tID\n\t42\nАнна\t43\n",
         ),
         (None, Some("19"), "19", "<ViewData/>", "Имя\tID\n"),
@@ -202,7 +202,7 @@ fn view_records_align_fields_and_send_configured_limit() {
                     r#"<ViewColumnsGet SessionID="sess" ViewID="42""#,
                     r#"<Response><Columns>
                     <Column Name="ID" Width="12" Align="0" Position="2" Qual="" Alias="" Base="NUMBER" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
-                    <Column Name="NAME" Width="32" Align="0" Position="1" Qual="" Alias="Имя" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
+                    <Column Name="Имя" Width="32" Align="0" Position="1" Qual="NAME" Alias="C_NAME" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
                     </Columns></Response>"#,
                 ),
                 (&request, &data),

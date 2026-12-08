@@ -55,14 +55,7 @@ impl ViewRecords {
         columns.sort_by_key(|column| column.position);
         let headers = columns
             .iter()
-            .map(|column| {
-                let heading = if column.alias.is_empty() {
-                    &column.name
-                } else {
-                    &column.alias
-                };
-                single_line(heading).into_owned()
-            })
+            .map(|column| single_line(&column.name).into_owned())
             .collect();
         let rows = rows
             .into_iter()
@@ -75,8 +68,13 @@ impl ViewRecords {
                 columns
                     .iter()
                     .map(|column| {
+                        let key = if column.alias.is_empty() {
+                            &column.name
+                        } else {
+                            &column.alias
+                        };
                         values
-                            .get(&column.name)
+                            .get(key)
                             .map_or_else(String::new, |value| single_line(value).into_owned())
                     })
                     .collect()
