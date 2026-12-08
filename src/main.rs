@@ -1,4 +1,5 @@
 mod classes;
+mod export;
 mod names;
 mod terminal;
 mod view_records;
@@ -59,6 +60,9 @@ enum Mode {
         /// Короткое имя представления
         #[arg(value_name = "ПРЕДСТАВЛЕНИЕ")]
         view_short_name: String,
+        /// Формат выгрузки записей в stdout (без флага: TSV)
+        #[arg(short, long, value_enum)]
+        output: Option<export::Format>,
     },
     /// Вывести список представлений класса
     #[command(visible_alias = "views")]
@@ -213,6 +217,7 @@ async fn run_mode(
         Some(Mode::View {
             class_id,
             view_short_name,
+            output,
         }) => {
             let views = client
                 .class_views_get(session_id, &class_id)
@@ -224,10 +229,14 @@ async fn run_mode(
                     view: view_short_name,
                 });
             };
-            view_records::load(client, session_id, &class_id, view, rows_limit)
-                .await?
-                .write_tsv(io::stdout().lock())
-                .map_err(Error::WriteViewRecords)?;
+            let records =
+                view_records::load(client, session_id, &class_id, view, rows_limit).await?;
+            let stdout = io::stdout().lock();
+            match output {
+                Some(format) => format.write(&records, stdout),
+                None => records.write_tsv(stdout),
+            }
+            .map_err(Error::WriteViewRecords)?;
         }
         None => {}
     }

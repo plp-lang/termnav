@@ -57,10 +57,7 @@ impl ViewRecords {
     fn new(mut columns: Vec<Column>, rows: Vec<Row>) -> Self {
         columns.retain(|column| column.is_invisible == Invisible::Visible);
         columns.sort_by_key(|column| column.position);
-        let headers: Vec<_> = columns
-            .iter()
-            .map(|column| single_line(&column.name).into_owned())
-            .collect();
+        let headers: Vec<_> = columns.into_iter().map(|column| column.name).collect();
         let rows = rows
             .into_iter()
             .map(|row| {
@@ -79,7 +76,7 @@ impl ViewRecords {
                         .and_then(|ordinal| ordinal.checked_sub(1))
                         .and_then(|index| cells.get_mut(index));
                     if let Some(cell) = cell {
-                        *cell = single_line(&item.value).into_owned();
+                        *cell = item.value;
                     }
                 }
                 ViewRecord { cells, link_fields }
@@ -90,13 +87,23 @@ impl ViewRecords {
 
     pub(crate) fn write_tsv(&self, mut output: impl Write) -> io::Result<()> {
         if !self.headers.is_empty() {
-            writeln!(output, "{}", self.headers.join("\t"))?;
+            write_tsv_line(&mut output, &self.headers)?;
             for row in &self.rows {
-                writeln!(output, "{}", row.cells.join("\t"))?;
+                write_tsv_line(&mut output, &row.cells)?;
             }
         }
         output.flush()
     }
+}
+
+fn write_tsv_line(output: &mut impl Write, cells: &[String]) -> io::Result<()> {
+    for (index, cell) in cells.iter().enumerate() {
+        if index > 0 {
+            output.write_all(b"\t")?;
+        }
+        output.write_all(single_line(cell).as_bytes())?;
+    }
+    output.write_all(b"\n")
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ use crate::{
     view_records,
 };
 
+mod export_dialog;
 mod help;
 mod records;
 
@@ -1865,6 +1866,59 @@ mod tests {
         assert!(matches!(action, ListAction::Open(row) if row.short_name == "OTHER"));
         assert!(terminal_text(&terminal).contains("Поиск: б"));
         assert_eq!(list.state.offset(), 1);
+    }
+
+    #[test]
+    fn records_export_uses_all_rows_and_requires_overwrite_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("мои записи.csv");
+        std::fs::write(&path, "previous data").unwrap();
+        let data = ViewRecords {
+            headers: vec!["Имя".into()],
+            rows: (0..12)
+                .map(|i| record(vec![format!("строка {i}")]))
+                .collect(),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(76, 10)).unwrap();
+        let path_text = path.to_str().unwrap();
+
+        for confirmation in [KeyCode::Esc, KeyCode::Char('y')] {
+            let mut events = [
+                key_event(KeyCode::Char('e')),
+                key_event(KeyCode::Left),
+                key_event(KeyCode::Tab),
+                Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            ]
+            .into_iter()
+            .chain(path_text.chars().map(|ch| key_event(KeyCode::Char(ch))))
+            .chain([KeyCode::Enter, confirmation, KeyCode::Esc, KeyCode::Esc].map(key_event))
+            .enumerate();
+            records::browse(
+                &mut terminal,
+                "DETAIL",
+                Ok(&data),
+                None,
+                &mut records::Position::default(),
+                "",
+                |_| {
+                    let (index, event) = events.next().expect("the final Esc exits the table");
+                    if index == 5 + path_text.chars().count() {
+                        assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous data");
+                    }
+                    Ok(Some(event))
+                },
+            )
+            .unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            if confirmation == KeyCode::Esc {
+                assert_eq!(saved, "previous data");
+            } else {
+                assert_eq!(
+                    saved,
+                    "Имя\nстрока 0\nстрока 1\nстрока 2\nстрока 3\nстрока 4\nстрока 5\nстрока 6\nстрока 7\nстрока 8\nстрока 9\nстрока 10\nстрока 11\n"
+                );
+            }
+        }
     }
 
     #[test]

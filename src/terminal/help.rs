@@ -18,6 +18,7 @@ pub(super) struct KeyRepeats {
     help_down: bool,
     escape_down: bool,
     refresh_down: bool,
+    overwrite_down: bool,
 }
 
 impl KeyRepeats {
@@ -37,6 +38,7 @@ impl KeyRepeats {
             {
                 &mut self.refresh_down
             }
+            KeyCode::Char('y' | 'Y' | 'н' | 'Н' | 'д' | 'Д') => &mut self.overwrite_down,
             _ => return input,
         };
         match key.kind {
@@ -99,6 +101,7 @@ impl Page {
             Self::Records => &[&[
                 "↑/↓ — Выбрать запись",
                 "←/→ — Выбрать колонку",
+                "e — Экспортировать записи",
                 "Esc — Вернуться к списку представлений",
             ]],
         };

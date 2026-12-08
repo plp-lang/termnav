@@ -169,6 +169,67 @@ const VIEW_LOOKUP: (&str, &str) = (
 );
 
 #[test]
+fn view_exports_loaded_records_to_stdout() {
+    for (flag, format, expected) in [
+        (
+            Some("-o"),
+            "json",
+            "{\"columns\":[\"Имя\",\"Имя\"],\"rows\":[[\"Анна & <А>\",\"строка, \\\"цитата\\\"\\nещё\"],[\"\",\"001\"]]}\n",
+        ),
+        (
+            Some("--output"),
+            "xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><view><columns><column>Имя</column><column>Имя</column></columns><rows><row><cell>Анна &amp; &lt;А&gt;</cell><cell>строка, &quot;цитата&quot;\nещё</cell></row><row><cell></cell><cell>001</cell></row></rows></view>\n",
+        ),
+        (
+            Some("--output"),
+            "csv",
+            "Имя,Имя\nАнна & <А>,\"строка, \"\"цитата\"\"\nещё\"\n,001\n",
+        ),
+        (
+            None,
+            "tsv",
+            "Имя\tИмя\nАнна & <А>\tстрока, \"цитата\" ещё\n\t001\n",
+        ),
+    ] {
+        let mut command = termnav();
+        command
+            .args(["view", "ACCOUNT", "DETAIL"])
+            .env("TERMNAV_ROWS_LIMIT", "2");
+        if let Some(flag) = flag {
+            command.args([flag, format]);
+        }
+        let output = run_with_api(
+            command,
+            vec![
+                VIEW_LOOKUP,
+                (
+                    r#"<ViewColumnsGet SessionID="sess" ViewID="42""#,
+                    r#"<Response><Columns>
+                    <Column Name="Имя" Width="12" Align="0" Position="1" Qual="NAME" Alias="C_NAME" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
+                    <Column Name="Имя" Width="12" Align="0" Position="2" Qual="NOTE" Alias="C_NOTE" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
+                    </Columns></Response>"#,
+                ),
+                (
+                    r#"<ViewDataGetCancelable SessionID="sess" ViewShortName="DETAIL" ClassID="ACCOUNT" Hint="FIRST_ROWS" AllowTimestampMilliseconds="true" RowsLimit="2""#,
+                    r#"<Response><ViewData>
+                    <Row><RowItem ColumnName="C_1" Value="Анна &amp; &lt;А&gt;"/><RowItem ColumnName="C_2" Value="строка, &quot;цитата&quot;&#10;ещё"/></Row>
+                    <Row><RowItem ColumnName="C_2" Value="001"/></Row>
+                    </ViewData></Response>"#,
+                ),
+            ],
+            true,
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            expected,
+            "{format}"
+        );
+        assert!(output.stderr.is_empty(), "{format}: {:?}", output.stderr);
+    }
+}
+
+#[test]
 fn view_records_align_visible_columns_and_send_configured_limit() {
     for (flag, env, expected_limit, data, expected_stdout) in [
         (

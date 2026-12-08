@@ -14,13 +14,15 @@ use ratatui::{
 };
 
 use super::{
-    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTED_ROW_STYLE, help,
-    interrupt_key, move_selection, quit_key, refresh_key, render_footer, render_scrolling_cell,
+    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTED_ROW_STYLE, export_dialog,
+    help, interrupt_key, move_selection, quit_key, refresh_key, render_footer,
+    render_scrolling_cell,
 };
-use crate::view_records::ViewRecords;
+use crate::{names::single_line, view_records::ViewRecords};
 
 const MAX_COLUMN_WIDTH: usize = 24;
 const SELECTED_CELL_STYLE: Style = Style::new().add_modifier(Modifier::UNDERLINED);
+const RECORDS_HINT: &str = "e — экспорт · h — горячие клавиши";
 
 pub(super) enum Action {
     Back,
@@ -51,6 +53,8 @@ where
     let heading = format!("Записи: {title}");
     let mut grid = records.map(|records| Grid::new(records, position));
     let mut popup: Option<help::Popup> = None;
+    let mut export: Option<export_dialog::Dialog> = None;
+    let mut export_status = None;
     let mut scroll_target = None;
     let mut scroll_step = 0;
     let mut scroll_deadline = Instant::now();
@@ -68,19 +72,19 @@ where
                 let hint = match &mut grid {
                     Ok(grid) if grid.widths.is_empty() => {
                         frame.render_widget(Paragraph::new("Нет колонок"), body);
-                        help::HINT
+                        RECORDS_HINT
                     }
                     Ok(grid) => {
                         let (offset, first_column) = (grid.state.offset(), grid.first_column);
                         next_target = grid.render(frame, body, scroll_target, scroll_step);
-                        if popup.is_some() {
+                        if popup.is_some() || export.is_some() {
                             *grid.state.offset_mut() = offset;
                             grid.first_column = first_column;
                         }
                         if grid.records.rows.is_empty() {
-                            "Нет записей · h — горячие клавиши"
+                            "Нет записей · e — экспорт · h — горячие клавиши"
                         } else {
-                            help::HINT
+                            RECORDS_HINT
                         }
                     }
                     Err(message) => {
@@ -92,17 +96,20 @@ where
                     }
                 };
                 let hint = if grid.is_ok() {
-                    status.unwrap_or(hint)
+                    export_status.as_deref().or(status).unwrap_or(hint)
                 } else {
                     hint
                 };
                 render_footer(frame, footer, hint, connection);
+                let mut popup_area = frame.area();
+                if !connection.is_empty() {
+                    popup_area.height = popup_area.height.saturating_sub(footer.height);
+                }
                 if let Some(popup) = &mut popup {
-                    let mut popup_area = frame.area();
-                    if !connection.is_empty() {
-                        popup_area.height = popup_area.height.saturating_sub(footer.height);
-                    }
                     popup.render(frame, popup_area);
+                }
+                if let (Some(dialog), Ok(records)) = (&export, records) {
+                    dialog.render(frame, popup_area, records.rows.len());
                 }
             })
             .map_err(io::Error::other)?;
@@ -113,7 +120,7 @@ where
             scroll_deadline = Instant::now() + NAME_SCROLL_DELAY;
         }
         let timeout = scroll_target
-            .filter(|_| popup.is_none())
+            .filter(|_| popup.is_none() && export.is_none())
             .map(|_| scroll_deadline.saturating_duration_since(Instant::now()));
         let Some(input) = read_event(timeout)? else {
             scroll_step += 1;
@@ -131,6 +138,21 @@ where
         {
             continue;
         }
+        if let (Some(dialog), Ok(records)) = (&mut export, records) {
+            if interrupt_key(key.code, key.modifiers) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Ввод отменён"));
+            }
+            match dialog.handle_key(key, records) {
+                export_dialog::Action::Continue => continue,
+                export_dialog::Action::Saved(path) => {
+                    export_status = Some(format!("Сохранено: {}", path.display()));
+                }
+                export_dialog::Action::Cancel => {}
+            }
+            export = None;
+            scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
+            continue;
+        }
         if let Some(window) = &mut popup {
             if window.handle_key(key)? {
                 popup = None;
@@ -140,6 +162,11 @@ where
         }
         if help::Popup::opens(key) {
             popup = Some(help::Popup::new(help::Page::Records));
+            continue;
+        }
+        if records.is_ok() && export_dialog::Dialog::opens(key) {
+            export = Some(export_dialog::Dialog::new(title));
+            export_status = None;
             continue;
         }
         match key.code {
@@ -267,14 +294,20 @@ impl<'a> Grid<'a> {
         }
         let header = self.records.headers[columns.clone()]
             .iter()
-            .map(String::as_str);
+            .map(|name| single_line(name));
         let rows = self
             .records
             .rows
             .iter()
             .skip(offset)
             .take(visible_rows)
-            .map(|row| Row::new(row.cells[columns.clone()].iter().map(String::as_str)));
+            .map(|row| {
+                Row::new(
+                    row.cells[columns.clone()]
+                        .iter()
+                        .map(|cell| single_line(cell)),
+                )
+            });
         let table = Table::new(rows, widths.iter().copied().map(Constraint::Length))
             .header(Row::new(header).style(Style::new().add_modifier(Modifier::BOLD)))
             .row_highlight_style(SELECTED_ROW_STYLE)
@@ -291,7 +324,7 @@ impl<'a> Grid<'a> {
         let row = row?;
         let line = line? as u16;
         let cell_width = widths[focus];
-        let value = Span::raw(self.records.rows[row].cells[self.column].as_str());
+        let value = Span::raw(single_line(&self.records.rows[row].cells[self.column]));
         if value.width() <= usize::from(cell_width) {
             return None;
         }
@@ -316,5 +349,7 @@ impl<'a> Grid<'a> {
 }
 
 fn column_width(value: &str) -> u16 {
-    Span::raw(value).width().clamp(1, MAX_COLUMN_WIDTH) as u16
+    Span::raw(single_line(value))
+        .width()
+        .clamp(1, MAX_COLUMN_WIDTH) as u16
 }
