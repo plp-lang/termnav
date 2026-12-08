@@ -61,6 +61,26 @@ fn classes_command_has_no_class_argument() {
 }
 
 #[test]
+fn tui_accepts_up_to_two_positional_names() {
+    for names in [&[][..], &["CLIENTS"][..], &["CLIENTS", "ACTIVE"][..]] {
+        let output = termnav().arg("tui").args(names).output().unwrap();
+
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("Для TUI нужен интерактивный терминал"),
+            "{names:?}: {stderr}"
+        );
+    }
+
+    let output = termnav()
+        .args(["tui", "CLIENTS", "ACTIVE", "extra"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
 fn listing_commands_accept_both_search_flags() {
     for command in [
         &["classes"][..],

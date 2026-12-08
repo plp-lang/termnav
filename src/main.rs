@@ -37,7 +37,14 @@ struct Args {
 #[derive(Subcommand)]
 enum Mode {
     /// Открыть интерактивный интерфейс
-    Tui,
+    Tui {
+        /// Короткое имя класса или фильтр списка классов
+        #[arg(value_name = "КЛАСС")]
+        class_short_name: Option<String>,
+        /// Короткое имя представления или фильтр списка представлений
+        #[arg(value_name = "ПРЕДСТАВЛЕНИЕ")]
+        view_short_name: Option<String>,
+    },
     /// Вывести список всех классов
     Classes {
         /// Поиск по короткому и полному имени без учёта регистра
@@ -111,7 +118,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run(args: Args) -> Result<(), Error> {
-    if matches!(args.mode, Some(Mode::Tui)) {
+    if matches!(args.mode, Some(Mode::Tui { .. })) {
         if !terminal::is_interactive() {
             return Err(Error::NoTerminal);
         }
@@ -164,8 +171,18 @@ async fn run_mode(
     rows_limit: i64,
 ) -> Result<(), Error> {
     match mode {
-        Some(Mode::Tui) => {
-            terminal::show_classes(client, session_id, rows_limit).await?;
+        Some(Mode::Tui {
+            class_short_name,
+            view_short_name,
+        }) => {
+            terminal::show_classes(
+                client,
+                session_id,
+                rows_limit,
+                class_short_name.as_deref(),
+                view_short_name.as_deref(),
+            )
+            .await?;
         }
         Some(Mode::Classes { search }) => {
             let (types, guides) = load_classes(client, session_id).await?;

@@ -73,6 +73,8 @@ pub(crate) async fn show_classes(
     client: &Client,
     session_id: &str,
     rows_limit: i64,
+    mut class_short_name: Option<&str>,
+    view_short_name: Option<&str>,
 ) -> io::Result<()> {
     let mut output = io::stderr();
     terminal::enable_raw_mode()?;
@@ -103,13 +105,23 @@ pub(crate) async fn show_classes(
             let mut classes = List::classes(&classes::merge(&types, &guides));
             classes.restore(position);
             classes.status = status;
+            let mut initial_class = class_short_name
+                .take()
+                .and_then(|query| classes.open_initial(query));
             loop {
-                match browse(
-                    &mut terminal,
-                    &mut classes,
-                    ListPage::Classes,
-                    &mut read_event,
-                )? {
+                let (action, initial_view_name) = match initial_class.take() {
+                    Some(class) => (ListAction::Open(class), view_short_name),
+                    None => (
+                        browse(
+                            &mut terminal,
+                            &mut classes,
+                            ListPage::Classes,
+                            &mut read_event,
+                        )?,
+                        None,
+                    ),
+                };
+                match action {
                     ListAction::Open(class) => {
                         if matches!(
                             show_views(
@@ -118,6 +130,7 @@ pub(crate) async fn show_classes(
                                 session_id,
                                 class,
                                 rows_limit,
+                                initial_view_name,
                                 &mut read_event
                             )
                             .await?,
@@ -152,6 +165,7 @@ async fn show_views<B: Backend>(
     session_id: &str,
     class: &Class,
     rows_limit: i64,
+    mut view_short_name: Option<&str>,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Navigation>
 where
@@ -179,8 +193,15 @@ where
         let mut views = List::new(data.iter().collect());
         views.restore(position);
         views.status = status;
+        let mut initial_view = view_short_name
+            .take()
+            .and_then(|query| views.open_initial(query));
         loop {
-            match browse(terminal, &mut views, page, &mut *read_event)? {
+            let action = match initial_view.take() {
+                Some(view) => ListAction::Open(view),
+                None => browse(terminal, &mut views, page, &mut *read_event)?,
+            };
+            match action {
                 ListAction::Open(view) => {
                     if matches!(
                         show_records(
@@ -482,6 +503,25 @@ impl<'a, T: Named> List<'a, T> {
     fn refresh(&mut self) {
         self.visible = names::matching(self.active_rows().iter().copied(), &self.query).collect();
         self.state = TableState::new().with_selected((!self.visible.is_empty()).then_some(0));
+    }
+
+    fn open_initial(&mut self, query: &str) -> Option<&'a T> {
+        let short_name = query.to_lowercase();
+        let mut matches = self
+            .visible
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.names()[0].to_lowercase() == short_name);
+        if let Some((index, &row)) = matches.next()
+            && matches.next().is_none()
+        {
+            self.state.select(Some(index));
+            return Some(row);
+        }
+
+        self.query = query.to_owned();
+        self.refresh();
+        None
     }
 
     fn position(&self) -> ListPosition {
@@ -898,6 +938,57 @@ mod tests {
             properties: None,
             group_id: None,
         }
+    }
+
+    #[test]
+    fn startup_list_selects_only_a_unique_short_name() {
+        let other = class("OTHER", "Прочее");
+        let accounts = class("СЧЁТ", "Банковские счета");
+        let mut classes = List::classes(&[&other, &accounts]);
+
+        assert_eq!(
+            classes.open_initial("сЧёТ").map(|row| row.id.as_str()),
+            Some("СЧЁТ")
+        );
+        assert_eq!(classes.state.selected(), Some(1));
+        assert!(classes.query.is_empty());
+
+        let active = view("АКТИВНЫЕ", "Текущие записи");
+        let mut views = List::new(vec![&active]);
+        assert_eq!(
+            views
+                .open_initial("активные")
+                .map(|row| row.short_name.as_str()),
+            Some("АКТИВНЫЕ")
+        );
+
+        let duplicate = view("активные", "Архив");
+        let mut views = List::new(vec![&active, &duplicate]);
+        assert!(views.open_initial("АКТИВНЫЕ").is_none());
+        assert_eq!(views.query, "АКТИВНЫЕ");
+        assert_eq!(views.visible.len(), 2);
+
+        let detail = view("DETAIL", "Активные записи");
+        let mut views = List::new(vec![&detail]);
+        assert!(views.open_initial("аКтИв").is_none());
+        assert_eq!(views.query, "аКтИв");
+        assert_eq!(views.visible.len(), 1);
+        assert_eq!(views.visible[0].short_name, "DETAIL");
+    }
+
+    #[test]
+    fn startup_filter_survives_refresh_after_a_load_error() {
+        let mut empty = List::<View>::new(Vec::new());
+        assert!(empty.open_initial("active").is_none());
+
+        let active = view("ACTIVE", "Текущие записи");
+        let other = view("OTHER", "Прочее");
+        let mut refreshed = List::new(vec![&active, &other]);
+        refreshed.restore(empty.position());
+
+        assert_eq!(refreshed.query, "active");
+        assert_eq!(refreshed.visible.len(), 1);
+        assert_eq!(refreshed.visible[0].short_name, "ACTIVE");
     }
 
     #[test]
