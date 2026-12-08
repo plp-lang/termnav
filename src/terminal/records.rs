@@ -14,7 +14,7 @@ use ratatui::{
 };
 
 use super::{
-    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTED_ROW_STYLE,
+    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTED_ROW_STYLE, back_key,
     exit_confirmation::{ExitConfirmation, KeyAction},
     export_dialog, help, interrupted, move_selection, refresh_key, render_footer,
     render_scrolling_cell,
@@ -150,7 +150,7 @@ where
         {
             continue;
         }
-        match exit.handle_key(key, popup.is_none() && export.is_none()) {
+        match exit.handle_key(key, false) {
             KeyAction::Quit => return Ok(Action::Quit),
             KeyAction::Interrupt => return Err(interrupted()),
             KeyAction::Handled => {
@@ -190,7 +190,7 @@ where
             continue;
         }
         match key.code {
-            KeyCode::Esc => return Ok(Action::Back),
+            _ if back_key(key) => return Ok(Action::Back),
             _ if refresh_key(key) => {
                 if let Ok(grid) = &grid {
                     *position = grid.position();

@@ -7,7 +7,7 @@ use ratatui::{
     widgets::{Block, Clear, Paragraph},
 };
 
-use super::refresh_key;
+use super::{back_key, refresh_key};
 
 pub(super) const HINT: &str = "h — горячие клавиши";
 
@@ -80,8 +80,7 @@ const SEARCH: &[&str] = &[
 const COMMON: &[&str] = &[
     "Ctrl+R — Обновить данные",
     "h — Открыть справку",
-    "h или Esc — Закрыть справку",
-    "q — Выйти из приложения (нажать дважды вне справки)",
+    "h, Esc или q — Закрыть справку",
     "Ctrl+C / Ctrl+D — Прервать работу (повторить ту же комбинацию)",
 ];
 
@@ -95,18 +94,21 @@ impl Page {
                 ],
                 MENU,
                 SEARCH,
-                &["Esc — Сбросить фильтр"],
+                &[
+                    "Esc — Сбросить фильтр",
+                    "q — Выйти из приложения (нажать дважды)",
+                ],
             ],
             Self::Views => &[
                 &["↑/↓ — Выбрать представление", "Enter — Открыть записи"],
                 SEARCH,
-                &["Esc — Вернуться к классам"],
+                &["Esc или q — Вернуться к списку справочников"],
             ],
             Self::Records => &[&[
                 "↑/↓ — Выбрать запись",
                 "←/→ — Выбрать колонку",
                 "e — Экспортировать записи",
-                "Esc — Вернуться к списку представлений",
+                "Esc или q — Вернуться к списку представлений",
             ]],
         };
         sections.iter().copied().chain([COMMON]).flatten().copied()
@@ -136,7 +138,7 @@ impl Popup {
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> bool {
-        if Self::opens(key) || (key.kind == KeyEventKind::Press && key.code == KeyCode::Esc) {
+        if Self::opens(key) || back_key(key) {
             return true;
         }
         match key.code {

@@ -890,7 +890,8 @@ where
         {
             continue;
         }
-        match exit.handle_key(key, !list.editing && popup.is_none()) {
+        let at_root = matches!(page, ListPage::Classes);
+        match exit.handle_key(key, at_root && !list.editing && popup.is_none()) {
             KeyAction::Quit => return Ok(ListAction::Quit),
             KeyAction::Interrupt => return Err(interrupted()),
             KeyAction::Handled => {
@@ -954,7 +955,7 @@ where
                 }
                 continue;
             }
-            (KeyCode::Esc, _) if !list.editing && matches!(page, ListPage::Views { .. }) => {
+            _ if !at_root && !list.editing && back_key(key) => {
                 return Ok(ListAction::Back);
             }
             (KeyCode::Esc, _) => {
@@ -1029,6 +1030,22 @@ fn render_scrolling_cell(
 
 fn interrupted() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "Ввод отменён")
+}
+
+fn back_key(key: KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press && (key.code == KeyCode::Esc || q_key(key))
+}
+
+fn q_key(key: KeyEvent) -> bool {
+    // Some terminals report uppercase input from Caps Lock as Shift.
+    matches!(
+        (key.code, key.modifiers),
+        (KeyCode::Char('q' | 'й'), KeyModifiers::NONE)
+            | (
+                KeyCode::Char('Q' | 'Й'),
+                KeyModifiers::NONE | KeyModifiers::SHIFT
+            )
+    )
 }
 
 fn refresh_key(key: KeyEvent) -> bool {
@@ -1781,19 +1798,21 @@ mod tests {
         assert_eq!(parent.state.offset(), 1);
 
         let mut child = List::<as2mca_api::responses::View>::new(Vec::new());
-        let action = browse(
-            &mut terminal,
-            &mut child,
-            ListPage::Views {
-                class_name: "CLIENT",
-                empty_message: "У класса нет представлений",
-            },
-            "",
-            keys([KeyCode::Esc]),
-        )
-        .unwrap();
-        assert!(matches!(action, ListAction::Back));
-        assert!(terminal_text(&terminal).contains("У класса нет представлений"));
+        for back in [KeyCode::Esc, KeyCode::Char('q')] {
+            let action = browse(
+                &mut terminal,
+                &mut child,
+                ListPage::Views {
+                    class_name: "CLIENT",
+                    empty_message: "У класса нет представлений",
+                },
+                "",
+                finite_keys([back]),
+            )
+            .unwrap();
+            assert!(matches!(action, ListAction::Back), "{back:?}");
+            assert!(terminal_text(&terminal).contains("У класса нет представлений"));
+        }
 
         let action = browse(
             &mut terminal,
@@ -1841,9 +1860,10 @@ mod tests {
             headers: vec!["ID".into()],
             rows: Vec::new(),
         };
-        for (result, message) in [
-            (Ok(&data), "Нет записей"),
-            (Err("Ошибка API"), "Ошибка API"),
+        for (result, message, back) in [
+            (Ok(&data), "Нет записей", KeyCode::Esc),
+            (Ok(&data), "Нет записей", KeyCode::Char('q')),
+            (Err("Ошибка API"), "Ошибка API", KeyCode::Char('й')),
         ] {
             assert!(matches!(
                 records::browse(
@@ -1853,7 +1873,7 @@ mod tests {
                     None,
                     &mut records::Position::default(),
                     "",
-                    keys([KeyCode::Esc])
+                    finite_keys([back])
                 )
                 .unwrap(),
                 records::Action::Back
@@ -2139,8 +2159,17 @@ mod tests {
             assert!(text.contains("Горячие клавиши"), "{text}");
             assert!(text.contains("Ctrl+R — Обновить данные"), "{text}");
             assert!(text.contains("h — Открыть справку"), "{text}");
-            assert!(text.contains("h или Esc — Закрыть справку"), "{text}");
-            assert!(text.contains("q — Выйти из приложения"), "{text}");
+            assert!(text.contains("h, Esc или q — Закрыть справку"), "{text}");
+            match page {
+                ListPage::Classes => assert!(text.contains("q — Выйти из приложения"), "{text}"),
+                ListPage::Views { .. } => {
+                    assert!(
+                        text.contains("Esc или q — Вернуться к списку справочников"),
+                        "{text}"
+                    );
+                    assert!(!text.contains("Выйти из приложения"), "{text}");
+                }
+            }
             assert!(text.contains("Ctrl+C / Ctrl+D — Прервать работу"), "{text}");
             assert!(text.contains("/ — Ввести поисковый запрос"), "{text}");
             assert!(text.contains("Backspace"), "{text}");
@@ -2167,6 +2196,10 @@ mod tests {
             assert!(text.contains("Горячие клавиши"), "{text}");
             assert!(text.contains("Ctrl+R — Обновить данные"), "{text}");
             assert!(text.contains("Выбрать колонку"), "{text}");
+            assert!(
+                text.contains("Esc или q — Вернуться к списку представлений"),
+                "{text}"
+            );
             assert!(!text.contains("Backspace"), "{text}");
             assert!(!text.contains("1–9"), "{text}");
         }
@@ -2238,8 +2271,6 @@ mod tests {
                 KeyModifiers::NONE,
                 KeyEventKind::Release,
             )),
-            key_event(KeyCode::Esc),
-            key_event(KeyCode::Esc),
             key_event(KeyCode::Char('q')),
             key_event(KeyCode::Char('q')),
             Event::Key(KeyEvent::new_with_kind(
@@ -2267,7 +2298,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(matches!(result, ListAction::Quit));
+        assert!(matches!(result, ListAction::Back));
         assert_eq!(events.len(), 0);
     }
 

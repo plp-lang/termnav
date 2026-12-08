@@ -7,6 +7,8 @@ use ratatui::{
     widgets::{Block, Clear, Paragraph, Wrap},
 };
 
+use super::q_key;
+
 #[derive(Debug, Default)]
 pub(super) struct ExitConfirmation {
     pending: Option<KeyEvent>,
@@ -42,7 +44,7 @@ impl ExitConfirmation {
             return KeyAction::Handled;
         }
 
-        if interrupt_key(key) || (quit_enabled && quit_key(key)) {
+        if interrupt_key(key) || (quit_enabled && q_key(key)) {
             if key.kind == KeyEventKind::Press {
                 self.pending = Some(key);
             }
@@ -95,18 +97,6 @@ impl ExitConfirmation {
         frame.render_widget(Clear, popup);
         frame.render_widget(message, popup);
     }
-}
-
-fn quit_key(key: KeyEvent) -> bool {
-    // Some terminals report uppercase input from Caps Lock as Shift.
-    matches!(
-        (key.code, key.modifiers),
-        (KeyCode::Char('q' | 'й'), KeyModifiers::NONE)
-            | (
-                KeyCode::Char('Q' | 'Й'),
-                KeyModifiers::NONE | KeyModifiers::SHIFT
-            )
-    )
 }
 
 fn interrupt_key(key: KeyEvent) -> bool {
