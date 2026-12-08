@@ -169,15 +169,15 @@ const VIEW_LOOKUP: (&str, &str) = (
 );
 
 #[test]
-fn view_records_align_fields_and_send_configured_limit() {
+fn view_records_preserve_response_order_and_send_configured_limit() {
     for (flag, env, expected_limit, data, expected_stdout) in [
         (
             Some("17"),
             Some("19"),
             "17",
-            r#"<ViewData><Row><RowItem ColumnName="ID" Value="42"/></Row>
-            <Row><RowItem ColumnName="ID" Value="43"/><RowItem ColumnName="C_NAME" Value="Анна"/></Row></ViewData>"#,
-            "Имя\tID\n\t42\nАнна\t43\n",
+            r#"<ViewData><Row><RowItem ColumnName="FIELD_1" Value="Борис"/></Row>
+            <Row><RowItem ColumnName="FIELD_1" Value="Анна"/><RowItem ColumnName="FIELD_2" Value="43"/><RowItem ColumnName="FIELD_3" Value="Лишнее"/></Row></ViewData>"#,
+            "Имя\tID\nБорис\t\nАнна\t43\n",
         ),
         (None, Some("19"), "19", "<ViewData/>", "Имя\tID\n"),
         (None, None, "300", "<ViewData/>", "Имя\tID\n"),
@@ -201,8 +201,8 @@ fn view_records_align_fields_and_send_configured_limit() {
                 (
                     r#"<ViewColumnsGet SessionID="sess" ViewID="42""#,
                     r#"<Response><Columns>
-                    <Column Name="ID" Width="12" Align="0" Position="2" Qual="" Alias="" Base="NUMBER" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
-                    <Column Name="Имя" Width="32" Align="0" Position="1" Qual="NAME" Alias="C_NAME" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
+                    <Column Name="Имя" Width="32" Align="0" Position="2" Qual="NAME" Alias="C_NAME" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
+                    <Column Name="ID" Width="12" Align="0" Position="1" Qual="" Alias="" Base="NUMBER" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
                     </Columns></Response>"#,
                 ),
                 (&request, &data),

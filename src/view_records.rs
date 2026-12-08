@@ -1,7 +1,4 @@
-use std::{
-    collections::HashMap,
-    io::{self, Write},
-};
+use std::io::{self, Write};
 
 use as2mca_api::{
     client::Client,
@@ -51,33 +48,22 @@ pub(crate) async fn load(
 }
 
 impl ViewRecords {
-    fn new(mut columns: Vec<Column>, rows: Vec<Row>) -> Self {
-        columns.sort_by_key(|column| column.position);
-        let headers = columns
+    fn new(columns: Vec<Column>, rows: Vec<Row>) -> Self {
+        let headers: Vec<_> = columns
             .iter()
             .map(|column| single_line(&column.name).into_owned())
             .collect();
         let rows = rows
             .into_iter()
             .map(|row| {
-                let values: HashMap<_, _> = row
+                let mut values: Vec<_> = row
                     .row_item
                     .into_iter()
-                    .map(|item| (item.column_name, item.value))
+                    .take(headers.len())
+                    .map(|item| single_line(&item.value).into_owned())
                     .collect();
-                columns
-                    .iter()
-                    .map(|column| {
-                        let key = if column.alias.is_empty() {
-                            &column.name
-                        } else {
-                            &column.alias
-                        };
-                        values
-                            .get(key)
-                            .map_or_else(String::new, |value| single_line(value).into_owned())
-                    })
-                    .collect()
+                values.resize_with(headers.len(), String::new);
+                values
             })
             .collect();
         Self { headers, rows }
