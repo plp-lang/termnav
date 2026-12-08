@@ -198,7 +198,7 @@ where
         empty_message: "У класса нет представлений",
     };
     let mut data = Vec::new();
-    let mut position = ListPosition::default();
+    let mut position = None;
     loop {
         let status = match session.client.class_views_get(session.id, &class.id).await {
             Ok(fresh) => {
@@ -211,11 +211,19 @@ where
             ),
         };
         let mut views = List::new(data.iter().collect());
-        views.restore(position);
+        let opening = position.is_none();
+        if let Some(position) = position {
+            views.restore(position);
+        }
         views.status = status;
-        let mut initial_view = view_short_name
-            .take()
-            .and_then(|query| views.open_initial(query));
+        let initial_query = view_short_name.take();
+        let mut initial_view = initial_query.and_then(|query| views.open_initial(query));
+        if opening
+            && let [view] = data.as_slice()
+            && (initial_query.is_none() || initial_view.is_some())
+        {
+            return show_records(terminal, session, &class.id, view, read_event).await;
+        }
         loop {
             let action = match initial_view.take() {
                 Some(view) => ListAction::Open(view),
@@ -237,7 +245,7 @@ where
                     }
                 }
                 ListAction::Refresh => {
-                    position = views.position();
+                    position = Some(views.position());
                     break;
                 }
                 ListAction::Back => return Ok(Navigation::Back),
@@ -1104,6 +1112,74 @@ mod tests {
             properties: None,
             group_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn single_view_opens_records_and_esc_returns_to_classes() {
+        use std::{
+            io::{BufRead, BufReader, Read},
+            net::TcpListener,
+            thread,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::new(format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = thread::spawn(move || {
+            for response in [
+                r#"<Response><Views><View ID="42" ShortName="DETAIL" Name="Детали" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/></Views></Response>"#,
+                "<Response><Columns/></Response>",
+                "<Response><ViewData/></Response>",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; content_length]).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",
+                    response.len()
+                )
+                .unwrap();
+            }
+        });
+        let session = Session {
+            client: &client,
+            id: "sess",
+            rows_limit: 10,
+            connection: String::new(),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+
+        let navigation = show_views(
+            &mut terminal,
+            &session,
+            &class("ACCOUNT", "Счета"),
+            None,
+            &mut keys([KeyCode::Esc]),
+        )
+        .await
+        .unwrap();
+
+        let output = terminal_text(&terminal);
+        assert!(output.starts_with("Записи: Детали"), "{output:?}");
+        assert!(output.contains("Нет колонок"), "{output:?}");
+        assert!(matches!(navigation, Navigation::Back));
+        server.join().unwrap();
     }
 
     #[test]
