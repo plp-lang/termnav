@@ -1,5 +1,3 @@
-use std::io;
-
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
@@ -9,7 +7,7 @@ use ratatui::{
     widgets::{Block, Clear, Paragraph},
 };
 
-use super::{interrupt_key, refresh_key};
+use super::refresh_key;
 
 pub(super) const HINT: &str = "h — горячие клавиши";
 
@@ -19,6 +17,9 @@ pub(super) struct KeyRepeats {
     escape_down: bool,
     refresh_down: bool,
     overwrite_down: bool,
+    quit_down: bool,
+    interrupt_c_down: bool,
+    interrupt_d_down: bool,
 }
 
 impl KeyRepeats {
@@ -39,6 +40,9 @@ impl KeyRepeats {
                 &mut self.refresh_down
             }
             KeyCode::Char('y' | 'Y' | 'н' | 'Н' | 'д' | 'Д') => &mut self.overwrite_down,
+            KeyCode::Char('q' | 'Q' | 'й' | 'Й') => &mut self.quit_down,
+            KeyCode::Char('c' | 'C' | 'с' | 'С') => &mut self.interrupt_c_down,
+            KeyCode::Char('d' | 'D' | 'в' | 'В') => &mut self.interrupt_d_down,
             _ => return input,
         };
         match key.kind {
@@ -77,8 +81,8 @@ const COMMON: &[&str] = &[
     "Ctrl+R — Обновить данные",
     "h — Открыть справку",
     "h или Esc — Закрыть справку",
-    "q — Выйти из приложения (после закрытия справки)",
-    "Ctrl+C / Ctrl+D — Прервать работу",
+    "q — Выйти из приложения (нажать дважды вне справки)",
+    "Ctrl+C / Ctrl+D — Прервать работу (повторить ту же комбинацию)",
 ];
 
 impl Page {
@@ -131,22 +135,16 @@ impl Popup {
             )
     }
 
-    pub(super) fn handle_key(&mut self, key: KeyEvent) -> io::Result<bool> {
-        if key.kind == KeyEventKind::Release {
-            return Ok(false);
-        }
-        if interrupt_key(key.code, key.modifiers) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "Ввод отменён"));
-        }
+    pub(super) fn handle_key(&mut self, key: KeyEvent) -> bool {
         if Self::opens(key) || (key.kind == KeyEventKind::Press && key.code == KeyCode::Esc) {
-            return Ok(true);
+            return true;
         }
         match key.code {
             KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
             _ => {}
         }
-        Ok(false)
+        false
     }
 
     pub(super) fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {

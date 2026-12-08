@@ -14,8 +14,9 @@ use ratatui::{
 };
 
 use super::{
-    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTED_ROW_STYLE, export_dialog,
-    help, interrupt_key, move_selection, quit_key, refresh_key, render_footer,
+    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTED_ROW_STYLE,
+    exit_confirmation::{ExitConfirmation, KeyAction},
+    export_dialog, help, interrupted, move_selection, refresh_key, render_footer,
     render_scrolling_cell,
 };
 use crate::{names::single_line, view_records::ViewRecords};
@@ -54,6 +55,7 @@ where
     let mut grid = records.map(|records| Grid::new(records, position));
     let mut popup: Option<help::Popup> = None;
     let mut export: Option<export_dialog::Dialog> = None;
+    let mut exit = ExitConfirmation::default();
     let mut export_status = None;
     let mut scroll_target = None;
     let mut scroll_step = 0;
@@ -77,7 +79,7 @@ where
                     Ok(grid) => {
                         let (offset, first_column) = (grid.state.offset(), grid.first_column);
                         next_target = grid.render(frame, body, scroll_target, scroll_step);
-                        if popup.is_some() || export.is_some() {
+                        if popup.is_some() || export.is_some() || exit.is_open() {
                             *grid.state.offset_mut() = offset;
                             grid.first_column = first_column;
                         }
@@ -108,9 +110,19 @@ where
                 if let Some(popup) = &mut popup {
                     popup.render(frame, popup_area);
                 }
-                if let (Some(dialog), Ok(records)) = (&export, records) {
+                if !exit.is_open()
+                    && let (Some(dialog), Ok(records)) = (&export, records)
+                {
                     dialog.render(frame, popup_area, records.rows.len());
                 }
+                exit.render(
+                    frame,
+                    if popup_area.is_empty() {
+                        frame.area()
+                    } else {
+                        popup_area
+                    },
+                );
             })
             .map_err(io::Error::other)?;
 
@@ -120,7 +132,7 @@ where
             scroll_deadline = Instant::now() + NAME_SCROLL_DELAY;
         }
         let timeout = scroll_target
-            .filter(|_| popup.is_none() && export.is_none())
+            .filter(|_| popup.is_none() && export.is_none() && !exit.is_open())
             .map(|_| scroll_deadline.saturating_duration_since(Instant::now()));
         let Some(input) = read_event(timeout)? else {
             scroll_step += 1;
@@ -138,10 +150,18 @@ where
         {
             continue;
         }
-        if let (Some(dialog), Ok(records)) = (&mut export, records) {
-            if interrupt_key(key.code, key.modifiers) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "Ввод отменён"));
+        match exit.handle_key(key, popup.is_none() && export.is_none()) {
+            KeyAction::Quit => return Ok(Action::Quit),
+            KeyAction::Interrupt => return Err(interrupted()),
+            KeyAction::Handled => {
+                if !exit.is_open() {
+                    scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
+                }
+                continue;
             }
+            KeyAction::Pass => {}
+        }
+        if let (Some(dialog), Ok(records)) = (&mut export, records) {
             match dialog.handle_key(key, records) {
                 export_dialog::Action::Continue => continue,
                 export_dialog::Action::Saved(path) => {
@@ -154,7 +174,7 @@ where
             continue;
         }
         if let Some(window) = &mut popup {
-            if window.handle_key(key)? {
+            if window.handle_key(key) {
                 popup = None;
                 scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
             }
@@ -176,10 +196,6 @@ where
                     *position = grid.position();
                 }
                 return Ok(Action::Refresh);
-            }
-            code if quit_key(code, key.modifiers) => return Ok(Action::Quit),
-            code if interrupt_key(code, key.modifiers) => {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "Ввод отменён"));
             }
             code => {
                 if let Ok(grid) = &mut grid {

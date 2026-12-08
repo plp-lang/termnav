@@ -29,6 +29,9 @@ use crate::{
     view_records,
 };
 
+use self::exit_confirmation::{ExitConfirmation, KeyAction};
+
+mod exit_confirmation;
 mod export_dialog;
 mod help;
 mod records;
@@ -738,6 +741,7 @@ where
     B::Error: Send + Sync + 'static,
 {
     let mut popup: Option<help::Popup> = None;
+    let mut exit = ExitConfirmation::default();
     let mut menu_layout: Option<MenuLayout> = None;
     let mut table = None;
     let mut table_width = 0;
@@ -764,7 +768,7 @@ where
                 }
                 if let Some(layout) = &menu_layout {
                     let page = menu.page.min(layout.pages.len().saturating_sub(1));
-                    if popup.is_none() && !layout.pages.is_empty() {
+                    if popup.is_none() && !exit.is_open() && !layout.pages.is_empty() {
                         menu.page = page;
                     }
                     search_prefix = menu.search_prefix(layout, page);
@@ -832,7 +836,7 @@ where
                         }
                     }
                 }
-                if popup.is_some() {
+                if popup.is_some() || exit.is_open() {
                     *list.state.offset_mut() = offset;
                 }
             }
@@ -844,13 +848,21 @@ where
                 help::HINT
             };
             render_footer(frame, footer, hint, connection);
+            let mut popup_area = area;
+            if !connection.is_empty() {
+                popup_area.height = popup_area.height.saturating_sub(footer.height);
+            }
             if let Some(popup) = &mut popup {
-                let mut popup_area = area;
-                if !connection.is_empty() {
-                    popup_area.height = popup_area.height.saturating_sub(footer.height);
-                }
                 popup.render(frame, popup_area);
             }
+            exit.render(
+                frame,
+                if popup_area.is_empty() {
+                    area
+                } else {
+                    popup_area
+                },
+            );
         });
         draw.map_err(io::Error::other)?;
 
@@ -860,7 +872,7 @@ where
             scroll_deadline = Instant::now() + NAME_SCROLL_DELAY;
         }
         let timeout = scroll_target
-            .filter(|_| popup.is_none())
+            .filter(|_| popup.is_none() && !exit.is_open())
             .map(|_| scroll_deadline.saturating_duration_since(Instant::now()));
         let Some(input) = read_event(timeout)? else {
             scroll_step += 1;
@@ -878,8 +890,19 @@ where
         {
             continue;
         }
+        match exit.handle_key(key, !list.editing && popup.is_none()) {
+            KeyAction::Quit => return Ok(ListAction::Quit),
+            KeyAction::Interrupt => return Err(interrupted()),
+            KeyAction::Handled => {
+                if !exit.is_open() {
+                    scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
+                }
+                continue;
+            }
+            KeyAction::Pass => {}
+        }
         if let Some(window) = &mut popup {
-            if window.handle_key(key)? {
+            if window.handle_key(key) {
                 popup = None;
                 scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
             }
@@ -918,12 +941,6 @@ where
             continue;
         }
         match (key.code, key.modifiers) {
-            (code, modifiers) if !list.editing && quit_key(code, modifiers) => {
-                return Ok(ListAction::Quit);
-            }
-            (code, modifiers) if interrupt_key(code, modifiers) => {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "Ввод отменён"));
-            }
             (KeyCode::Char('/' | '.'), KeyModifiers::NONE | KeyModifiers::SHIFT)
                 if !list.editing =>
             {
@@ -1010,26 +1027,8 @@ fn render_scrolling_cell(
     frame.render_widget(Paragraph::new(line).style(style), cell);
 }
 
-fn quit_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
-    // Some terminals report uppercase input from Caps Lock as Shift.
-    matches!(
-        (code, modifiers),
-        (KeyCode::Char('q' | 'й'), KeyModifiers::NONE)
-            | (
-                KeyCode::Char('Q' | 'Й'),
-                KeyModifiers::NONE | KeyModifiers::SHIFT
-            )
-    )
-}
-
-fn interrupt_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
-    matches!(
-        (code, modifiers),
-        (
-            KeyCode::Char('c' | 'C' | 'с' | 'С' | 'd' | 'D' | 'в' | 'В'),
-            KeyModifiers::CONTROL
-        )
-    )
+fn interrupted() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "Ввод отменён")
 }
 
 fn refresh_key(key: KeyEvent) -> bool {
@@ -1100,7 +1099,7 @@ mod tests {
             &mut list,
             ListPage::Classes,
             connection,
-            keys([KeyCode::Char('q')]),
+            keys_then_refresh([]),
         )
         .unwrap();
 
@@ -1138,7 +1137,7 @@ mod tests {
             &mut List::classes(&[]),
             ListPage::Classes,
             connection,
-            keys([KeyCode::Char('q')]),
+            keys_then_refresh([]),
         )
         .unwrap();
 
@@ -1466,7 +1465,7 @@ mod tests {
                 &mut list,
                 ListPage::Classes,
                 "",
-                keys([input[0], input[1], KeyCode::Char('q')]),
+                keys_then_refresh(input),
             )
             .unwrap();
             let text = terminal_text(&terminal);
@@ -1545,7 +1544,7 @@ mod tests {
             &mut list,
             ListPage::Classes,
             "",
-            keys([KeyCode::Char('q')]),
+            keys_then_refresh([]),
         )
         .unwrap();
         let text = terminal_text(&terminal);
@@ -1631,7 +1630,7 @@ mod tests {
             &mut list,
             ListPage::Classes,
             "",
-            keys([KeyCode::Char('q')]),
+            keys_then_refresh([]),
         )
         .unwrap();
 
@@ -1652,10 +1651,10 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(40, 6)).unwrap();
         let mut list = List::new(rows.iter().collect());
         let mut timeouts = Vec::new();
-        let mut input = [None, Some(KeyCode::Char('q'))].into_iter();
+        let mut input = [None, Some(refresh_event())].into_iter();
         browse(&mut terminal, &mut list, ListPage::Classes, "", |timeout| {
             timeouts.push(timeout);
-            Ok(input.next().unwrap().map(key_event))
+            Ok(input.next().unwrap())
         })
         .unwrap();
 
@@ -1669,15 +1668,15 @@ mod tests {
 
         let mut input = [
             None,
-            Some(KeyCode::Down),
-            Some(KeyCode::Down),
-            Some(KeyCode::Char('q')),
+            Some(key_event(KeyCode::Down)),
+            Some(key_event(KeyCode::Down)),
+            Some(refresh_event()),
         ]
         .into_iter();
         timeouts.clear();
         browse(&mut terminal, &mut list, ListPage::Classes, "", |timeout| {
             timeouts.push(timeout);
-            Ok(input.next().unwrap().map(key_event))
+            Ok(input.next().unwrap())
         })
         .unwrap();
 
@@ -1701,7 +1700,7 @@ mod tests {
         let mut input = [Some(key_event(KeyCode::Down))]
             .into_iter()
             .chain(std::iter::repeat_n(None, 26))
-            .chain([Some(key_event(KeyCode::Char('q')))]);
+            .chain([Some(refresh_event())]);
         browse(&mut terminal, &mut list, ListPage::Classes, "", |_| {
             Ok(input.next().unwrap())
         })
@@ -2065,14 +2064,14 @@ mod tests {
             &mut list,
             page,
             "",
-            help_then_interrupt([
+            finite_keys([
                 KeyCode::Char('/'),
                 KeyCode::Char('x'),
                 KeyCode::Enter,
                 KeyCode::Char('y'),
             ]),
         );
-        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
         assert_eq!(list.query, "xy");
         assert!(terminal_text(&terminal).contains("Ничего не найдено"));
     }
@@ -2097,7 +2096,16 @@ mod tests {
                 KeyEventKind::Press,
                 state,
             );
-            let mut input = [Event::Key(key)].into_iter();
+            let mut input = [
+                Event::Key(key),
+                Event::Key(KeyEvent::new_with_kind(
+                    key.code,
+                    key.modifiers,
+                    KeyEventKind::Repeat,
+                )),
+                Event::Key(key),
+            ]
+            .into_iter();
             let action = browse(&mut terminal, &mut list, ListPage::Classes, "", |_| {
                 input
                     .next()
@@ -2105,6 +2113,8 @@ mod tests {
                     .ok_or(io::ErrorKind::UnexpectedEof.into())
             });
             assert!(matches!(action, Ok(ListAction::Quit)), "{key:?}");
+            assert_eq!(input.len(), 0, "{key:?}");
+            assert!(terminal_text(&terminal).contains("Повторите"), "{key:?}");
         }
     }
 
@@ -2122,9 +2132,9 @@ mod tests {
                 &mut list,
                 page,
                 "",
-                help_then_interrupt([KeyCode::Char(trigger)]),
+                finite_keys([KeyCode::Char(trigger)]),
             );
-            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
             let text = terminal_text(&terminal);
             assert!(text.contains("Горячие клавиши"), "{text}");
             assert!(text.contains("Ctrl+R — Обновить данные"), "{text}");
@@ -2150,9 +2160,9 @@ mod tests {
                 None,
                 &mut records::Position::default(),
                 "",
-                help_then_interrupt([KeyCode::Char('h')]),
+                finite_keys([KeyCode::Char('h')]),
             );
-            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
             let text = terminal_text(&terminal);
             assert!(text.contains("Горячие клавиши"), "{text}");
             assert!(text.contains("Ctrl+R — Обновить данные"), "{text}");
@@ -2208,9 +2218,9 @@ mod tests {
             &mut list,
             ListPage::Classes,
             "",
-            help_then_interrupt([KeyCode::Char('h')].into_iter().chain([KeyCode::Down; 24])),
+            finite_keys([KeyCode::Char('h')].into_iter().chain([KeyCode::Down; 24])),
         );
-        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
         let text = terminal_text(&terminal);
         assert!(text.contains("Ctrl+D"), "{text}");
     }
@@ -2230,6 +2240,13 @@ mod tests {
             )),
             key_event(KeyCode::Esc),
             key_event(KeyCode::Esc),
+            key_event(KeyCode::Char('q')),
+            key_event(KeyCode::Char('q')),
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('q'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
             key_event(KeyCode::Char('q')),
         ]
         .into_iter();
@@ -2251,6 +2268,7 @@ mod tests {
         .unwrap();
 
         assert!(matches!(result, ListAction::Quit));
+        assert_eq!(events.len(), 0);
     }
 
     #[test]
@@ -2333,7 +2351,7 @@ mod tests {
             Event::Resize(80, 20),
             Event::Resize(25, 5),
             key_event(KeyCode::Esc),
-            key_event(KeyCode::Char('q')),
+            refresh_event(),
         ]
         .into_iter();
         browse(&mut terminal, &mut list, ListPage::Classes, "", |_| {
@@ -2348,14 +2366,10 @@ mod tests {
         assert_eq!(list.menu.unwrap().page, 1);
     }
 
-    fn help_then_interrupt(
+    fn finite_keys(
         codes: impl IntoIterator<Item = KeyCode>,
     ) -> impl FnMut(Option<Duration>) -> io::Result<Option<Event>> {
-        let interrupt = event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        let mut events = codes
-            .into_iter()
-            .map(key_event)
-            .chain([Event::Key(interrupt)]);
+        let mut events = codes.into_iter().map(key_event);
         move |_| {
             events
                 .next()
@@ -2400,6 +2414,7 @@ mod tests {
             let mut input = [
                 KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
                 KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL),
             ]
             .into_iter();
             let result = browse(&mut terminal, &mut list, ListPage::Classes, "", |_| {
@@ -2413,7 +2428,39 @@ mod tests {
                 matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted),
                 "Ctrl+{ch}",
             );
+            assert_eq!(input.len(), 0, "Ctrl+{ch}");
         }
+    }
+
+    #[test]
+    fn exit_requires_the_same_shortcut_and_escape_cancels() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let mut position = records::Position::default();
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut input = [
+            key_event(KeyCode::Char('h')),
+            Event::Key(ctrl_c),
+            Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            key_event(KeyCode::Esc),
+            Event::Key(ctrl_c),
+        ]
+        .into_iter();
+        let result = records::browse(
+            &mut terminal,
+            "DETAIL",
+            Err("Ошибка API"),
+            None,
+            &mut position,
+            "",
+            |_| {
+                input
+                    .next()
+                    .map(Some)
+                    .ok_or(io::ErrorKind::UnexpectedEof.into())
+            },
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
+        assert!(terminal_text(&terminal).contains("Ctrl+C"));
     }
 
     fn keys<const N: usize>(
@@ -2425,6 +2472,17 @@ mod tests {
 
     fn key_event(code: KeyCode) -> Event {
         Event::Key(event::KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn keys_then_refresh<const N: usize>(
+        codes: [KeyCode; N],
+    ) -> impl FnMut(Option<Duration>) -> io::Result<Option<Event>> {
+        let mut events = codes.into_iter().map(key_event).chain([refresh_event()]);
+        move |_| Ok(Some(events.next().unwrap()))
+    }
+
+    fn refresh_event() -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
     }
 
     fn terminal_text(terminal: &Terminal<TestBackend>) -> String {
