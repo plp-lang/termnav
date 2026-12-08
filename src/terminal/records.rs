@@ -15,7 +15,7 @@ use ratatui::{
 
 use super::{
     COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTED_ROW_STYLE, help,
-    interrupt_key, move_selection, quit_key, render_scrolling_cell,
+    interrupt_key, move_selection, quit_key, refresh_key, render_scrolling_cell,
 };
 use crate::view_records::ViewRecords;
 
@@ -25,19 +25,30 @@ const SELECTED_CELL_STYLE: Style = Style::new().add_modifier(Modifier::UNDERLINE
 pub(super) enum Action {
     Back,
     Quit,
+    Refresh,
+}
+
+#[derive(Default)]
+pub(super) struct Position {
+    row: usize,
+    offset: usize,
+    column: usize,
+    first_column: usize,
 }
 
 pub(super) fn browse<B: Backend>(
     terminal: &mut Terminal<B>,
     title: &str,
     records: Result<&ViewRecords, &str>,
+    status: Option<&str>,
+    position: &mut Position,
     mut read_event: impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Action>
 where
     B::Error: Send + Sync + 'static,
 {
     let heading = format!("Записи: {title}");
-    let mut grid = records.map(Grid::new);
+    let mut grid = records.map(|records| Grid::new(records, position));
     let mut popup: Option<help::Popup> = None;
     let mut scroll_target = None;
     let mut scroll_step = 0;
@@ -78,6 +89,11 @@ where
                         );
                         help::HINT
                     }
+                };
+                let hint = if grid.is_ok() {
+                    status.unwrap_or(hint)
+                } else {
+                    hint
                 };
                 frame.render_widget(Paragraph::new(hint), help);
                 if let Some(popup) = &mut popup {
@@ -123,6 +139,12 @@ where
         }
         match key.code {
             KeyCode::Esc => return Ok(Action::Back),
+            _ if refresh_key(key) => {
+                if let Ok(grid) = &grid {
+                    *position = grid.position();
+                }
+                return Ok(Action::Refresh);
+            }
             code if quit_key(code, key.modifiers) => return Ok(Action::Quit),
             code if interrupt_key(code, key.modifiers) => {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "Ввод отменён"));
@@ -147,7 +169,7 @@ struct Grid<'a> {
 }
 
 impl<'a> Grid<'a> {
-    fn new(records: &'a ViewRecords) -> Self {
+    fn new(records: &'a ViewRecords, position: &Position) -> Self {
         let mut widths: Vec<_> = records
             .headers
             .iter()
@@ -158,12 +180,25 @@ impl<'a> Grid<'a> {
                 *width = (*width).max(column_width(value));
             }
         }
+        let row = position.row.min(records.rows.len().saturating_sub(1));
+        let column = position.column.min(widths.len().saturating_sub(1));
         Self {
             records,
             widths,
-            state: TableState::new().with_selected((!records.rows.is_empty()).then_some(0)),
-            first_column: 0,
-            column: 0,
+            state: TableState::new()
+                .with_selected((!records.rows.is_empty()).then_some(row))
+                .with_offset(position.offset.min(row)),
+            first_column: position.first_column.min(column),
+            column,
+        }
+    }
+
+    fn position(&self) -> Position {
+        Position {
+            row: self.state.selected().unwrap_or_default(),
+            offset: self.state.offset(),
+            column: self.column,
+            first_column: self.first_column,
         }
     }
 

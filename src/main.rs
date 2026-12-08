@@ -165,14 +165,7 @@ async fn run_mode(
 ) -> Result<(), Error> {
     match mode {
         Some(Mode::Tui) => {
-            let (types, guides) = load_classes(client, session_id).await?;
-            terminal::show_classes(
-                &classes::merge(&types, &guides),
-                client,
-                session_id,
-                rows_limit,
-            )
-            .await?;
+            terminal::show_classes(client, session_id, rows_limit).await?;
         }
         Some(Mode::Classes { search }) => {
             let (types, guides) = load_classes(client, session_id).await?;

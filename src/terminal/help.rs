@@ -9,7 +9,7 @@ use ratatui::{
     widgets::{Block, Clear, Paragraph},
 };
 
-use super::interrupt_key;
+use super::{interrupt_key, refresh_key};
 
 pub(super) const HINT: &str = "h — горячие клавиши";
 
@@ -17,6 +17,7 @@ pub(super) const HINT: &str = "h — горячие клавиши";
 pub(super) struct KeyRepeats {
     help_down: bool,
     escape_down: bool,
+    refresh_down: bool,
 }
 
 impl KeyRepeats {
@@ -31,6 +32,11 @@ impl KeyRepeats {
         let down = match key.code {
             KeyCode::Char('h' | 'H' | 'р' | 'Р') => &mut self.help_down,
             KeyCode::Esc => &mut self.escape_down,
+            KeyCode::Char('r' | 'R' | 'к' | 'К')
+                if refresh_key(key) || key.kind == KeyEventKind::Release =>
+            {
+                &mut self.refresh_down
+            }
             _ => return input,
         };
         match key.kind {
@@ -67,6 +73,7 @@ const SEARCH: &[&str] = &[
     "Esc (в поиске) — Сбросить фильтр",
 ];
 const COMMON: &[&str] = &[
+    "Ctrl+R / Ctrl+К — Обновить данные",
     "h / р — Открыть справку",
     "h / р или Esc — Закрыть справку",
     "q / й — Выйти из приложения (после закрытия справки)",
