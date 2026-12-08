@@ -775,7 +775,7 @@ where
             let hint = if let Some(status) = &list.status {
                 status
             } else if list.editing {
-                "Enter — оставить фильтр · Esc — сбросить"
+                "Enter — открыть выбранное · Esc — сбросить"
             } else {
                 help::HINT
             };
@@ -878,12 +878,9 @@ where
                 list.editing = true;
                 continue;
             }
-            (KeyCode::Enter, _) if list.editing => {
-                list.editing = false;
-                continue;
-            }
             (KeyCode::Enter, _) => {
                 if let Some(index) = list.state.selected() {
+                    list.editing = false;
                     return Ok(ListAction::Open(list.visible[index]));
                 }
                 continue;
@@ -1405,7 +1402,6 @@ mod tests {
             keys([
                 KeyCode::Char('/'),
                 KeyCode::Char('m'),
-                KeyCode::Enter,
                 KeyCode::PageDown,
                 KeyCode::F(3),
                 KeyCode::PageUp,
@@ -1652,7 +1648,6 @@ mod tests {
                 KeyCode::Char('/'),
                 KeyCode::Char('с'),
                 KeyCode::Char('п'),
-                KeyCode::Enter,
                 KeyCode::Down,
                 KeyCode::Enter,
             ]),
@@ -1709,7 +1704,6 @@ mod tests {
             keys([
                 KeyCode::Char('/'),
                 KeyCode::Char('б'),
-                KeyCode::Enter,
                 KeyCode::Down,
                 KeyCode::Enter,
                 KeyCode::Esc,
@@ -1888,19 +1882,20 @@ mod tests {
             "{text}"
         );
 
-        browse(
+        let result = browse(
             &mut terminal,
             &mut list,
             page,
             "",
-            keys([
+            help_then_interrupt([
                 KeyCode::Char('/'),
                 KeyCode::Char('x'),
                 KeyCode::Enter,
-                KeyCode::Esc,
+                KeyCode::Char('y'),
             ]),
-        )
-        .unwrap();
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+        assert_eq!(list.query, "xy");
         assert!(terminal_text(&terminal).contains("Ничего не найдено"));
     }
 
@@ -1997,25 +1992,18 @@ mod tests {
             view("HIDDEN", "Прочее"),
         ];
         let mut list = List::new(rows.iter().collect());
+        list.query = "hр".into();
+        list.refresh();
         let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
-        let mut events = [
-            KeyCode::Char('/'),
-            KeyCode::Char('h'),
-            KeyCode::Char('р'),
-            KeyCode::Enter,
-            KeyCode::Down,
-            KeyCode::Char('h'),
-            KeyCode::Up,
-            KeyCode::Esc,
-        ]
-        .into_iter()
-        .map(key_event)
-        .chain([Event::Key(event::KeyEvent::new_with_kind(
-            KeyCode::Esc,
-            KeyModifiers::NONE,
-            KeyEventKind::Repeat,
-        ))])
-        .chain([KeyCode::Char('р'), KeyCode::Char('h'), KeyCode::Enter].map(key_event));
+        let mut events = [KeyCode::Down, KeyCode::Char('h'), KeyCode::Up, KeyCode::Esc]
+            .into_iter()
+            .map(key_event)
+            .chain([Event::Key(event::KeyEvent::new_with_kind(
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat,
+            ))])
+            .chain([KeyCode::Char('р'), KeyCode::Char('h'), KeyCode::Enter].map(key_event));
         let result = browse(
             &mut terminal,
             &mut list,
@@ -2215,7 +2203,7 @@ mod tests {
                     KeyCode::Char('q'),
                     KeyCode::Char('.'),
                     KeyCode::Enter,
-                    KeyCode::Enter,
+                    KeyCode::Char('q'),
                 ]),
             )
             .unwrap();
