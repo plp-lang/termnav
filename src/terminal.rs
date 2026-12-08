@@ -391,7 +391,6 @@ struct ListPosition {
     selected: Option<String>,
     offset: usize,
     menu_page: usize,
-    menu_offset: usize,
     group: Option<ClassSelection>,
 }
 
@@ -400,7 +399,7 @@ enum ClassSelection {
     Named(String),
 }
 
-const CAPTIONS_PER_PAGE: usize = 10;
+const MENU_KEYS: usize = 9;
 const ALL_CLASSES_LABEL: &str = "Все справочники";
 const ROW_MARKER: &str = "> ";
 const COLUMN_SPACING: u16 = 1;
@@ -414,11 +413,28 @@ struct ClassGroup<'a, T> {
 }
 
 struct ClassMenu<'a, T> {
-    // The first group is reserved for F2. Named groups follow it.
+    // The ungrouped entry comes before the named groups.
     groups: Vec<ClassGroup<'a, T>>,
     selected: Option<usize>,
     page: usize,
-    line_offset: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    Select(Option<usize>),
+    Previous,
+    Next,
+}
+
+struct MenuEntry {
+    action: MenuAction,
+    label: String,
+}
+
+struct MenuLayout {
+    width: u16,
+    separator: &'static str,
+    pages: Vec<Vec<MenuEntry>>,
 }
 
 impl<'a> List<'a, Class> {
@@ -452,34 +468,13 @@ impl<'a> List<'a, Class> {
             groups,
             selected: None,
             page: 0,
-            line_offset: 0,
         });
         list
     }
 }
 
 impl<T> ClassMenu<'_, T> {
-    fn page_count(&self) -> usize {
-        (self.groups.len() - 1).div_ceil(CAPTIONS_PER_PAGE).max(1)
-    }
-
-    fn group_range(&self) -> std::ops::Range<usize> {
-        let start = 1 + self.page * CAPTIONS_PER_PAGE;
-        start..(start + CAPTIONS_PER_PAGE).min(self.groups.len())
-    }
-
-    fn select(&mut self, key: u8) -> bool {
-        let group = match key {
-            1 => None,
-            2 => Some(0),
-            3..=12 => {
-                let Some(index) = self.group_range().nth(usize::from(key - 3)) else {
-                    return false;
-                };
-                Some(index)
-            }
-            _ => return false,
-        };
+    fn select(&mut self, group: Option<usize>) -> bool {
         if group == self.selected {
             return false;
         }
@@ -487,78 +482,144 @@ impl<T> ClassMenu<'_, T> {
         true
     }
 
-    fn lines(&self, width: u16) -> Vec<Line<'static>> {
-        let width = usize::from(width);
-        if width == 0 {
-            return Vec::new();
-        }
-        let entries = [
-            (1, None, ALL_CLASSES_LABEL),
-            (2, Some(0), self.groups[0].caption.as_str()),
-        ]
-        .into_iter()
-        .chain(
-            self.group_range()
-                .enumerate()
-                .map(|(slot, index)| (slot + 3, Some(index), self.groups[index].caption.as_str())),
-        );
-        let separator = Span::raw(" │ ");
-        let mut lines = Vec::new();
-        let mut line = Line::default();
-        for (key, index, caption) in entries {
-            let label = format!("F{key} {}", caption.replace(char::is_control, " "));
-            let style = if self.selected == index {
-                Style::new().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::new()
-            };
-            let label = Span::styled(label, style);
-            if !line.spans.is_empty() {
-                if line.width() + separator.width() + label.width() > width {
-                    lines.push(std::mem::take(&mut line));
-                } else {
-                    line.spans.push(separator.clone());
-                }
-            }
-            if label.width() > width {
-                let mut text = String::new();
-                let mut text_width = 0;
-                for grapheme in label.styled_graphemes(Style::default()) {
-                    let grapheme_width = Span::raw(grapheme.symbol).width();
-                    if text_width + grapheme_width > width && !text.is_empty() {
-                        lines.push(Line::from(Span::styled(std::mem::take(&mut text), style)));
-                        text_width = 0;
-                    }
-                    text.push_str(grapheme.symbol);
-                    text_width += grapheme_width;
-                }
-                line.spans.push(Span::styled(text, style));
-            } else {
-                line.spans.push(label);
-            }
-        }
-        lines.push(line);
-        lines
-    }
-
-    fn search_prefix(&self) -> String {
+    fn search_prefix(&self, layout: &MenuLayout, page: usize) -> String {
         let mut prefix = String::new();
-        if self.page_count() > 1 {
-            prefix.push_str(&format!(
-                "Страница: {}/{} · ",
-                self.page + 1,
-                self.page_count()
-            ));
+        if layout.pages.len() > 1 {
+            prefix.push_str(&format!("Страница: {}/{} · ", page + 1, layout.pages.len()));
         }
-        if let Some(index) = self
-            .selected
-            .filter(|&index| index != 0 && !self.group_range().contains(&index))
+        if let Some(index) = self.selected
+            && !layout.pages.get(page).is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.action == MenuAction::Select(self.selected))
+            })
         {
             let caption = self.groups[index].caption.replace(char::is_control, " ");
             prefix.push_str(&format!("Группа: {caption} · "));
         }
         prefix
     }
+}
+
+impl MenuLayout {
+    fn new<T>(width: u16, menu: &ClassMenu<'_, T>) -> Self {
+        // A middle page needs room for back, one item, and forward.
+        let (separator, back, forward) = match width {
+            13.. => (" │ ", " ←", " →"),
+            5..=12 => ("", "←", "→"),
+            _ => ("", "", ""),
+        };
+        let mut layout = Self {
+            width,
+            separator,
+            pages: Vec::new(),
+        };
+        if width < 3 {
+            return layout;
+        }
+        let width = usize::from(width);
+        let separator_width = Span::raw(separator).width();
+        let forward_width = separator_width + 1 + Span::raw(forward).width();
+        let items: Vec<_> = std::iter::once((None, ALL_CLASSES_LABEL))
+            .chain(
+                menu.groups
+                    .iter()
+                    .enumerate()
+                    .map(|(index, group)| (Some(index), group.caption.as_str())),
+            )
+            .collect();
+        let mut remaining = items.as_slice();
+        while !remaining.is_empty() {
+            let mut entries = Vec::new();
+            let mut occupied = 0;
+            if !layout.pages.is_empty() {
+                let label = format!("1{back}");
+                occupied = Span::raw(&label).width();
+                entries.push(MenuEntry {
+                    action: MenuAction::Previous,
+                    label,
+                });
+            }
+            let first_item = entries.len();
+
+            for &(group, caption) in remaining.iter().take(MENU_KEYS - first_item) {
+                let key = entries.len() + 1;
+                let label = format!("{key} {}", caption.replace(char::is_control, " "));
+                let gap = usize::from(!entries.is_empty()) * separator_width;
+                let entry_width = gap + Span::raw(&label).width();
+                if entries.len() > first_item && occupied + entry_width > width {
+                    break;
+                }
+                occupied += entry_width;
+                entries.push(MenuEntry {
+                    action: MenuAction::Select(group),
+                    label,
+                });
+            }
+
+            let has_next = remaining.len() > entries.len() - first_item;
+            if has_next {
+                // Make room for the forward key by moving trailing items to the next page.
+                while entries.len() > first_item + 1
+                    && (entries.len() == MENU_KEYS || occupied + forward_width > width)
+                {
+                    if let Some(entry) = entries.pop() {
+                        occupied -= separator_width + Span::raw(&entry.label).width();
+                    }
+                }
+            }
+            let item_area = width - if has_next { forward_width } else { 0 };
+            if occupied > item_area
+                && let Some(entry) = entries.last_mut()
+            {
+                let last_width = Span::raw(&entry.label).width();
+                entry.label = clip_menu_label(&entry.label, item_area - (occupied - last_width));
+            }
+            remaining = &remaining[entries.len() - first_item..];
+            if has_next {
+                entries.push(MenuEntry {
+                    action: MenuAction::Next,
+                    label: format!("{}{forward}", entries.len() + 1),
+                });
+            }
+            layout.pages.push(entries);
+        }
+        layout
+    }
+
+    fn line(&self, page: usize, selected: Option<usize>) -> Line<'_> {
+        let mut line = Line::default();
+        if let Some(entries) = self.pages.get(page) {
+            for entry in entries {
+                if !line.spans.is_empty() {
+                    line.spans.push(Span::raw(self.separator));
+                }
+                let style = match entry.action {
+                    MenuAction::Select(group) if group == selected => SELECTED_ROW_STYLE,
+                    _ => Style::default(),
+                };
+                line.spans.push(Span::styled(entry.label.as_str(), style));
+            }
+        }
+        line
+    }
+}
+
+fn clip_menu_label(label: &str, width: usize) -> String {
+    let mut clipped = String::new();
+    let mut remaining = width.saturating_sub(1).max(1);
+    for grapheme in Span::raw(label).styled_graphemes(Style::default()) {
+        let columns = Span::raw(grapheme.symbol).width();
+        if columns > remaining {
+            break;
+        }
+        clipped.push_str(grapheme.symbol);
+        remaining -= columns;
+    }
+    if width > 1 {
+        clipped.push('…');
+    }
+    clipped
 }
 
 impl<'a, T: Named> List<'a, T> {
@@ -621,7 +682,6 @@ impl<'a, T: Named> List<'a, T> {
         };
         if let Some(menu) = &self.menu {
             position.menu_page = menu.page;
-            position.menu_offset = menu.line_offset;
             position.group = menu.selected.map(|index| {
                 if index == 0 {
                     ClassSelection::Ungrouped {
@@ -639,8 +699,7 @@ impl<'a, T: Named> List<'a, T> {
         self.query = position.query;
         self.editing = position.editing;
         if let Some(menu) = &mut self.menu {
-            menu.page = position.menu_page.min(menu.page_count() - 1);
-            menu.line_offset = position.menu_offset;
+            menu.page = position.menu_page;
             menu.selected = match position.group {
                 None => None,
                 Some(ClassSelection::Ungrouped { had_rows }) => {
@@ -678,6 +737,7 @@ where
     B::Error: Send + Sync + 'static,
 {
     let mut popup: Option<help::Popup> = None;
+    let mut menu_layout: Option<MenuLayout> = None;
     let mut table = None;
     let mut table_width = 0;
     let mut scroll_target = None;
@@ -692,32 +752,35 @@ where
                 || list.status.is_some()
                 || list.menu.is_none()
                 || area.height >= 5;
-            let available = area.height.saturating_sub(3 + u16::from(show_footer));
-            let mut menu_lines = Vec::new();
+            let mut menu_line = Line::default();
             let mut search_prefix = String::new();
             if let Some(menu) = &mut list.menu {
-                menu_lines = menu.lines(area.width);
-                let hidden_lines = menu_lines.len().saturating_sub(usize::from(available));
-                let line_offset = menu.line_offset.min(hidden_lines);
-                if popup.is_none() {
-                    menu.line_offset = line_offset;
+                if menu_layout
+                    .as_ref()
+                    .is_none_or(|layout| layout.width != area.width)
+                {
+                    menu_layout = Some(MenuLayout::new(area.width, menu));
                 }
-                search_prefix = menu.search_prefix();
-                menu_lines = menu_lines
-                    .into_iter()
-                    .skip(line_offset)
-                    .take(usize::from(available))
-                    .collect();
+                if let Some(layout) = &menu_layout {
+                    let page = menu.page.min(layout.pages.len().saturating_sub(1));
+                    if popup.is_none() && !layout.pages.is_empty() {
+                        menu.page = page;
+                    }
+                    search_prefix = menu.search_prefix(layout, page);
+                    if area.height > 3 + u16::from(show_footer) {
+                        menu_line = layout.line(page, menu.selected);
+                    }
+                }
             }
             let [menu_area, search, body, footer] = Layout::vertical([
-                Constraint::Length(menu_lines.len() as u16),
+                Constraint::Length(u16::from(!menu_line.spans.is_empty())),
                 Constraint::Length(1),
                 Constraint::Fill(1),
                 Constraint::Length(u16::from(show_footer)),
             ])
             .areas(area);
-            if !menu_lines.is_empty() {
-                frame.render_widget(Paragraph::new(menu_lines), menu_area);
+            if !menu_area.is_empty() {
+                frame.render_widget(Paragraph::new(menu_line), menu_area);
             }
             let (heading, empty_message) = match page {
                 ListPage::Classes => (
@@ -832,38 +895,26 @@ where
             popup = Some(help::Popup::new(context));
             continue;
         }
-        if key.modifiers == KeyModifiers::NONE
+        if !list.editing
+            && key.modifiers == KeyModifiers::NONE
+            && let KeyCode::Char(digit @ '1'..='9') = key.code
             && let Some(menu) = &mut list.menu
+            && let Some(entries) = menu_layout
+                .as_ref()
+                .and_then(|layout| layout.pages.get(menu.page))
+            && let Some(entry) = entries.get(digit as usize - '1' as usize)
         {
-            match key.code {
-                KeyCode::PageUp => {
-                    menu.page = menu.page.saturating_sub(1);
-                    menu.line_offset = 0;
-                    continue;
+            match entry.action {
+                MenuAction::Previous => menu.page -= 1,
+                MenuAction::Next => menu.page += 1,
+                MenuAction::Select(group) if menu.select(group) => {
+                    list.refresh();
+                    table = None;
+                    scroll_target = None;
                 }
-                KeyCode::PageDown => {
-                    menu.page = (menu.page + 1).min(menu.page_count() - 1);
-                    menu.line_offset = 0;
-                    continue;
-                }
-                KeyCode::Left => {
-                    menu.line_offset = menu.line_offset.saturating_sub(1);
-                    continue;
-                }
-                KeyCode::Right => {
-                    menu.line_offset += 1;
-                    continue;
-                }
-                KeyCode::F(number) => {
-                    if menu.select(number) {
-                        list.refresh();
-                        table = None;
-                        scroll_target = None;
-                    }
-                    continue;
-                }
-                _ => {}
+                MenuAction::Select(_) => {}
             }
+            continue;
         }
         match (key.code, key.modifiers) {
             (code, modifiers) if !list.editing && quit_key(code, modifiers) => {
@@ -1239,7 +1290,7 @@ mod tests {
         rows[1].menu_caption = Some("Клиенты".into());
         rows[2].menu_caption = Some("Гости".into());
         let mut list = List::classes(&rows.each_ref());
-        list.menu.as_mut().unwrap().select(3);
+        list.menu.as_mut().unwrap().select(Some(1));
         list.query = "клиент".into();
         list.refresh();
         list.state.select(Some(1));
@@ -1269,7 +1320,7 @@ mod tests {
         grouped.menu_caption = Some("Клиенты".into());
         let ungrouped = class("UNGROUPED", "Гость");
         let mut list = List::classes(&[&grouped, &ungrouped]);
-        list.menu.as_mut().unwrap().select(2);
+        list.menu.as_mut().unwrap().select(Some(0));
         list.refresh();
 
         let mut refreshed = List::classes(&[&grouped]);
@@ -1335,7 +1386,7 @@ mod tests {
     }
 
     #[test]
-    fn class_menu_selects_groups_by_function_key() {
+    fn class_menu_selects_groups_by_digit() {
         let mut classes = [
             class("FIRST", "Именованный"),
             class("UNCATEGORIZED", "Без группы"),
@@ -1350,10 +1401,13 @@ mod tests {
 
         for (input, expected) in [
             (vec![KeyCode::Enter], "FIRST"),
-            (vec![KeyCode::F(2), KeyCode::Enter], "UNCATEGORIZED"),
+            (vec![KeyCode::Char('2'), KeyCode::Enter], "UNCATEGORIZED"),
             (vec![KeyCode::Down, KeyCode::Enter], "BLANK"),
-            (vec![KeyCode::F(3), KeyCode::Down, KeyCode::Enter], "SECOND"),
-            (vec![KeyCode::F(1), KeyCode::Enter], "FIRST"),
+            (
+                vec![KeyCode::Char('3'), KeyCode::Down, KeyCode::Enter],
+                "SECOND",
+            ),
+            (vec![KeyCode::Char('1'), KeyCode::Enter], "FIRST"),
         ] {
             let mut input = input.into_iter();
             let action = browse(&mut terminal, &mut list, ListPage::Classes, "", |_| {
@@ -1369,9 +1423,64 @@ mod tests {
             );
         }
         let text = terminal_text(&terminal);
-        assert!(text.contains("F1 Все справочники"), "{text}");
-        assert!(text.contains("F2 Справочники"), "{text}");
-        assert!(text.contains("F3 Клиенты"), "{text}");
+        assert!(text.contains("1 Все справочники"), "{text}");
+        assert!(text.contains("2 Справочники"), "{text}");
+        assert!(text.contains("3 Клиенты"), "{text}");
+    }
+
+    #[test]
+    fn class_menu_moves_the_ninth_item_to_the_next_page_when_it_overflows() {
+        let classes: Vec<_> = ('A'..='P')
+            .map(|letter| {
+                let mut row = class(&letter.to_string(), "Справочник");
+                row.menu_caption = Some(letter.to_string());
+                row
+            })
+            .collect();
+        let classes: Vec<_> = classes.iter().collect();
+        let mut terminal = Terminal::new(TestBackend::new(100, 8)).unwrap();
+        let mut exact_fit = List::classes(&classes[..7]);
+        let action = browse(
+            &mut terminal,
+            &mut exact_fit,
+            ListPage::Classes,
+            "",
+            keys([KeyCode::Char('9'), KeyCode::Enter]),
+        )
+        .unwrap();
+        assert!(matches!(action, ListAction::Open(row) if row.id == "G"));
+
+        let mut list = List::classes(&classes);
+        for (input, expected) in [
+            ([KeyCode::PageDown, KeyCode::PageUp], "8 F │ 9 →"),
+            ([KeyCode::Char('9'), KeyCode::PageUp], "1 ← │ 2 G"),
+            (
+                [KeyCode::Char('9'), KeyCode::PageUp],
+                "1 ← │ 2 N │ 3 O │ 4 P",
+            ),
+            ([KeyCode::Char('1'), KeyCode::PageUp], "1 ← │ 2 G"),
+        ] {
+            browse(
+                &mut terminal,
+                &mut list,
+                ListPage::Classes,
+                "",
+                keys([input[0], input[1], KeyCode::Char('q')]),
+            )
+            .unwrap();
+            let text = terminal_text(&terminal);
+            let menu: String = text.chars().take(100).collect();
+            assert!(menu.contains(expected), "{menu}");
+        }
+        let action = browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            "",
+            keys([KeyCode::Char('2'), KeyCode::Enter]),
+        )
+        .unwrap();
+        assert!(matches!(action, ListAction::Open(row) if row.id == "G"));
     }
 
     #[test]
@@ -1384,7 +1493,7 @@ mod tests {
             })
             .collect();
         for id in ["MATCH_OUTSIDE", "MATCH_INSIDE"] {
-            let mut row = class(id, "Совпадение");
+            let mut row = class(id, "Совпадение 1");
             row.menu_caption = Some(if id == "MATCH_OUTSIDE" {
                 "Группа 1".into()
             } else {
@@ -1393,18 +1502,31 @@ mod tests {
             classes.push(row);
         }
         let mut list = List::classes(&classes.iter().collect::<Vec<_>>());
-        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
-        let action = browse(
+        let mut terminal = Terminal::new(TestBackend::new(120, 8)).unwrap();
+        let initial = browse(
             &mut terminal,
             &mut list,
             ListPage::Classes,
             "",
             keys([
                 KeyCode::Char('/'),
-                KeyCode::Char('m'),
-                KeyCode::PageDown,
-                KeyCode::F(3),
-                KeyCode::PageUp,
+                KeyCode::Char('е'),
+                KeyCode::Char(' '),
+                KeyCode::Char('1'),
+                KeyCode::Enter,
+            ]),
+        )
+        .unwrap();
+        assert!(matches!(initial, ListAction::Open(row) if row.id == "MATCH_OUTSIDE"));
+        let action = browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            "",
+            keys([
+                KeyCode::Char('9'),
+                KeyCode::Char('6'),
+                KeyCode::Char('1'),
                 KeyCode::Enter,
             ]),
         )
@@ -1412,7 +1534,7 @@ mod tests {
         assert!(matches!(action, ListAction::Open(row) if row.id == "MATCH_INSIDE"));
         let text = terminal_text(&terminal);
         assert!(
-            text.contains("Поиск: m") && text.contains("Группа 11"),
+            text.contains("Поиск: е 1") && text.contains("Группа 11"),
             "{text}"
         );
 
@@ -1450,29 +1572,31 @@ mod tests {
     }
 
     #[test]
-    fn class_menu_scrolls_to_the_end_of_a_long_caption() {
+    fn class_menu_keeps_a_long_caption_selectable_on_one_line() {
         let mut row = class("ROW", "Справочник");
         row.menu_caption = Some(format!("{} END", "Long caption ".repeat(4)));
         let mut list = List::classes(&[&row]);
         let mut terminal = Terminal::new(TestBackend::new(25, 5)).unwrap();
-        browse(
+        let action = browse(
             &mut terminal,
             &mut list,
             ListPage::Classes,
             "",
             keys([
-                KeyCode::F(3),
-                KeyCode::Right,
-                KeyCode::Right,
-                KeyCode::Right,
-                KeyCode::Right,
-                KeyCode::Right,
-                KeyCode::Char('q'),
+                KeyCode::Char('2'),
+                KeyCode::Char('3'),
+                KeyCode::Char('2'),
+                KeyCode::Enter,
             ]),
         )
         .unwrap();
         let text = terminal_text(&terminal);
-        assert!(text.contains("END") && text.contains("ROW"), "{text}");
+        assert!(matches!(action, ListAction::Open(row) if row.id == "ROW"));
+        assert!(
+            text.contains("1 ← │ 2 Long") && text.contains('…'),
+            "{text}"
+        );
+        assert!(!text.contains("END"), "{text}");
     }
 
     #[test]
@@ -1644,7 +1768,7 @@ mod tests {
             ListPage::Classes,
             "",
             keys([
-                KeyCode::F(3),
+                KeyCode::Char('3'),
                 KeyCode::Char('/'),
                 KeyCode::Char('с'),
                 KeyCode::Char('п'),
@@ -1956,7 +2080,7 @@ mod tests {
             assert!(text.contains("Ctrl+C / Ctrl+D — Прервать работу"), "{text}");
             assert!(text.contains("/ — Ввести поисковый запрос"), "{text}");
             assert!(text.contains("Backspace"), "{text}");
-            assert_eq!(text.contains("F3–F12"), matches!(page, ListPage::Classes));
+            assert_eq!(text.contains("1–9"), matches!(page, ListPage::Classes));
             assert!(!text.contains("Выбрать колонку"), "{text}");
         }
 
@@ -1980,7 +2104,7 @@ mod tests {
             assert!(text.contains("Ctrl+R — Обновить данные"), "{text}");
             assert!(text.contains("Выбрать колонку"), "{text}");
             assert!(!text.contains("Backspace"), "{text}");
-            assert!(!text.contains("F3–F12"), "{text}");
+            assert!(!text.contains("1–9"), "{text}");
         }
     }
 
@@ -2076,7 +2200,7 @@ mod tests {
     }
 
     #[test]
-    fn resizing_help_preserves_the_class_menu_offset() {
+    fn resizing_help_preserves_the_class_menu_page() {
         use std::{cell::Cell, rc::Rc};
 
         use ratatui::{
@@ -2141,18 +2265,18 @@ mod tests {
         }
 
         let mut row = class("ROW", "Справочник");
-        row.menu_caption = Some("Группа ".repeat(12));
+        row.menu_caption = Some("Группа ".repeat(5));
         let mut list = List::classes(&[&row]);
         let size = Rc::new(Cell::new(Size::new(25, 5)));
         let mut terminal = Terminal::new(ResizableBackend {
-            display: TestBackend::new(25, 20),
+            display: TestBackend::new(80, 20),
             size: Rc::clone(&size),
         })
         .unwrap();
         let mut events = [
-            key_event(KeyCode::Right),
+            key_event(KeyCode::Char('2')),
             key_event(KeyCode::Char('h')),
-            Event::Resize(25, 20),
+            Event::Resize(80, 20),
             Event::Resize(25, 5),
             key_event(KeyCode::Esc),
             key_event(KeyCode::Char('q')),
@@ -2167,7 +2291,7 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(list.menu.unwrap().line_offset, 1);
+        assert_eq!(list.menu.unwrap().page, 1);
     }
 
     fn help_then_interrupt(
