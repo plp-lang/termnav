@@ -918,9 +918,18 @@ fn move_selection(state: &mut TableState, key: KeyCode, row_count: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{classes, view_records::ViewRecords};
+    use crate::{
+        classes,
+        view_records::{ViewRecord, ViewRecords},
+    };
     use ratatui::backend::TestBackend;
 
+    fn record(cells: Vec<String>) -> ViewRecord {
+        ViewRecord {
+            cells,
+            link_fields: Vec::new(),
+        }
+    }
     fn class(id: &str, name: &str) -> Class {
         Class {
             id: id.into(),
@@ -1130,7 +1139,9 @@ mod tests {
         let mut position = records::Position::default();
         let data = ViewRecords {
             headers: vec!["First".into(), "Middle".into(), "Last".into()],
-            rows: vec![vec!["a".into(), "b".into(), "c".into()]; 5],
+            rows: (0..5)
+                .map(|_| record(vec!["a".into(), "b".into(), "c".into()]))
+                .collect(),
         };
         let mut input = [
             key_event(KeyCode::Right),
@@ -1155,8 +1166,8 @@ mod tests {
         let refreshed = ViewRecords {
             headers: vec!["Current".into(), "Updated".into()],
             rows: vec![
-                vec!["a-0".into(), "b-0".into()],
-                vec!["a-1".into(), "b-1".into()],
+                record(vec!["a-0".into(), "b-0".into()]),
+                record(vec!["a-1".into(), "b-1".into()]),
             ],
         };
         records::browse(
@@ -1581,7 +1592,13 @@ mod tests {
         let data = ViewRecords {
             headers: ["First", "Middle", "Last"].map(String::from).to_vec(),
             rows: (0..6)
-                .map(|i| vec![format!("a-{i}"), format!("middle-{i}"), format!("last-{i}")])
+                .map(|i| {
+                    record(vec![
+                        format!("a-{i}"),
+                        format!("middle-{i}"),
+                        format!("last-{i}"),
+                    ])
+                })
                 .collect(),
         };
         let mut terminal = Terminal::new(TestBackend::new(15, 5)).unwrap();
@@ -1626,10 +1643,10 @@ mod tests {
     fn record_marquee_moves_only_the_focused_cell() {
         let data = ViewRecords {
             headers: vec!["First".into(), "Second".into()],
-            rows: vec![vec![
+            rows: vec![record(vec![
                 "A123456789012345678901234567890".into(),
                 "B123456789012345678901234567890".into(),
-            ]],
+            ])],
         };
         let mut terminal = Terminal::new(TestBackend::new(55, 5)).unwrap();
         let mut events = [

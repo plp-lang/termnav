@@ -4,7 +4,7 @@ use as2mca_api::{
     client::Client,
     error::Error as ApiError,
     requests::ViewDataGetCancelable,
-    responses::{Column, Invisible, Row, View},
+    responses::{Column, Invisible, Row, RowItem, View},
 };
 use thiserror::Error;
 
@@ -12,7 +12,13 @@ use crate::names::single_line;
 
 pub(crate) struct ViewRecords {
     pub(crate) headers: Vec<String>,
-    pub(crate) rows: Vec<Vec<String>>,
+    pub(crate) rows: Vec<ViewRecord>,
+}
+
+pub(crate) struct ViewRecord {
+    pub(crate) cells: Vec<String>,
+    #[allow(dead_code, reason = "Retained for navigation from the selected record")]
+    pub(crate) link_fields: Vec<RowItem>,
 }
 
 #[derive(Debug, Error)]
@@ -58,20 +64,25 @@ impl ViewRecords {
         let rows = rows
             .into_iter()
             .map(|row| {
-                let mut values = vec![String::new(); headers.len()];
+                let mut cells = vec![String::new(); headers.len()];
+                let mut link_fields = Vec::new();
                 for item in row.row_item {
+                    if item.column_name.starts_with("REF") || item.column_name.starts_with("U_") {
+                        link_fields.push(item);
+                        continue;
+                    }
                     // C_n is the one-based ordinal among visible columns, not Position.
                     let cell = item
                         .column_name
                         .strip_prefix("C_")
                         .and_then(|ordinal| ordinal.parse::<usize>().ok())
                         .and_then(|ordinal| ordinal.checked_sub(1))
-                        .and_then(|index| values.get_mut(index));
+                        .and_then(|index| cells.get_mut(index));
                     if let Some(cell) = cell {
                         *cell = single_line(&item.value).into_owned();
                     }
                 }
-                values
+                ViewRecord { cells, link_fields }
             })
             .collect();
         Self { headers, rows }
@@ -81,9 +92,62 @@ impl ViewRecords {
         if !self.headers.is_empty() {
             writeln!(output, "{}", self.headers.join("\t"))?;
             for row in &self.rows {
-                writeln!(output, "{}", row.join("\t"))?;
+                writeln!(output, "{}", row.cells.join("\t"))?;
             }
         }
         output.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_link_fields_with_their_own_record() {
+        let rows = vec![
+            Row {
+                row_item: vec![
+                    RowItem {
+                        column_name: "REF5".into(),
+                        value: "00123".into(),
+                    },
+                    RowItem {
+                        column_name: "U_2".into(),
+                        value: "line 1\nline 2".into(),
+                    },
+                    RowItem {
+                        column_name: "ID".into(),
+                        value: "123".into(),
+                    },
+                ],
+            },
+            Row {
+                row_item: vec![RowItem {
+                    column_name: "REF5".into(),
+                    value: String::new(),
+                }],
+            },
+        ];
+
+        let records = ViewRecords::new(Vec::new(), rows);
+
+        let fields: Vec<Vec<_>> = records
+            .rows
+            .iter()
+            .map(|row| {
+                row.link_fields
+                    .iter()
+                    .map(|item| (item.column_name.as_str(), item.value.as_str()))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                vec![("REF5", "00123"), ("U_2", "line 1\nline 2")],
+                vec![("REF5", "")],
+            ]
+        );
     }
 }

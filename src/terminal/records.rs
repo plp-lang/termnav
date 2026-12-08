@@ -176,7 +176,7 @@ impl<'a> Grid<'a> {
             .map(|text| column_width(text))
             .collect();
         for row in &records.rows {
-            for (width, value) in widths.iter_mut().zip(row) {
+            for (width, value) in widths.iter_mut().zip(&row.cells) {
                 *width = (*width).max(column_width(value));
             }
         }
@@ -269,7 +269,7 @@ impl<'a> Grid<'a> {
             .iter()
             .skip(offset)
             .take(visible_rows)
-            .map(|row| Row::new(row[columns.clone()].iter().map(String::as_str)));
+            .map(|row| Row::new(row.cells[columns.clone()].iter().map(String::as_str)));
         let table = Table::new(rows, widths.iter().copied().map(Constraint::Length))
             .header(Row::new(header).style(Style::new().add_modifier(Modifier::BOLD)))
             .row_highlight_style(SELECTED_ROW_STYLE)
@@ -286,7 +286,7 @@ impl<'a> Grid<'a> {
         let row = row?;
         let line = line? as u16;
         let cell_width = widths[focus];
-        let value = Span::raw(self.records.rows[row][self.column].as_str());
+        let value = Span::raw(self.records.rows[row].cells[self.column].as_str());
         if value.width() <= usize::from(cell_width) {
             return None;
         }
