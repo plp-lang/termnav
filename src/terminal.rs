@@ -1954,7 +1954,12 @@ mod tests {
             assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
             let text = terminal_text(&terminal);
             assert!(text.contains("Горячие клавиши"), "{text}");
-            assert!(text.contains("Ctrl+R / Ctrl+К"), "{text}");
+            assert!(text.contains("Ctrl+R — Обновить данные"), "{text}");
+            assert!(text.contains("h — Открыть справку"), "{text}");
+            assert!(text.contains("h или Esc — Закрыть справку"), "{text}");
+            assert!(text.contains("q — Выйти из приложения"), "{text}");
+            assert!(text.contains("Ctrl+C / Ctrl+D — Прервать работу"), "{text}");
+            assert!(text.contains("/ — Ввести поисковый запрос"), "{text}");
             assert!(text.contains("Backspace"), "{text}");
             assert_eq!(text.contains("F3–F12"), matches!(page, ListPage::Classes));
             assert!(!text.contains("Выбрать колонку"), "{text}");
@@ -1977,7 +1982,7 @@ mod tests {
             assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
             let text = terminal_text(&terminal);
             assert!(text.contains("Горячие клавиши"), "{text}");
-            assert!(text.contains("Ctrl+R / Ctrl+К"), "{text}");
+            assert!(text.contains("Ctrl+R — Обновить данные"), "{text}");
             assert!(text.contains("Выбрать колонку"), "{text}");
             assert!(!text.contains("Backspace"), "{text}");
             assert!(!text.contains("F3–F12"), "{text}");
