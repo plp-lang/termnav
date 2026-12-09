@@ -14,7 +14,7 @@ use ratatui::{
 };
 
 use super::{
-    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTED_ROW_STYLE, back_key,
+    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, back_key,
     exit_confirmation::{ExitConfirmation, KeyAction},
     export_dialog, help, info, interrupted, move_selection, refresh_key, render_footer,
     render_scrolling_cell,
@@ -22,7 +22,9 @@ use super::{
 use crate::{names::single_line, view_records::ViewRecords};
 
 const MAX_COLUMN_WIDTH: usize = 24;
-const SELECTED_CELL_STYLE: Style = Style::new().add_modifier(Modifier::UNDERLINED);
+const GRID_AXIS_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
+const SELECTED_CELL_STYLE: Style =
+    GRID_AXIS_STYLE.add_modifier(Modifier::REVERSED.union(Modifier::UNDERLINED));
 const RECORDS_HINT: &str = "e — экспорт · h — горячие клавиши";
 
 pub(super) enum Action {
@@ -372,7 +374,8 @@ impl Grid {
         });
         let table = Table::new(visible, widths.iter().copied().map(Constraint::Length))
             .header(Row::new(header).style(Style::new().add_modifier(Modifier::BOLD)))
-            .row_highlight_style(SELECTED_ROW_STYLE)
+            .row_highlight_style(GRID_AXIS_STYLE)
+            .column_highlight_style(GRID_AXIS_STYLE)
             .cell_highlight_style(SELECTED_CELL_STYLE)
             .column_spacing(COLUMN_SPACING);
         let line = row
@@ -398,13 +401,7 @@ impl Grid {
                     .map(|width| width + COLUMN_SPACING)
                     .sum::<u16>();
             let cell = Rect::new(x, body.y + 1 + line, cell_width, 1);
-            render_scrolling_cell(
-                frame,
-                cell,
-                &value,
-                scroll_step,
-                SELECTED_ROW_STYLE.patch(SELECTED_CELL_STYLE),
-            );
+            render_scrolling_cell(frame, cell, &value, scroll_step, SELECTED_CELL_STYLE);
         }
         Some(target)
     }

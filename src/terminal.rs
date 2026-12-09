@@ -1610,6 +1610,48 @@ mod tests {
     }
 
     #[test]
+    fn grid_emphasizes_the_focused_cell_more_than_its_row_and_column() {
+        let mut terminal = Terminal::new(TestBackend::new(32, 3)).unwrap();
+        let headers = ["Name", "Value"];
+        let rows = [
+            ["A".into(), "abcdefghijklmnopqrstuvwxyz".into()],
+            ["B".into(), "short".into()],
+        ];
+        let mut grid = records::Grid::new(&headers, &rows, &records::Position::default());
+        grid.move_selection(KeyCode::Right, rows.len());
+        let column_x = 4 + COLUMN_SPACING;
+        let mut scroll_target = None;
+        for (step, symbol) in [(0, "a"), (1, "b")] {
+            terminal
+                .draw(|frame| {
+                    scroll_target =
+                        grid.render(frame, frame.area(), &headers, &rows, scroll_target, step);
+                })
+                .unwrap();
+
+            let buffer = terminal.backend().buffer();
+            let focused = &buffer[(column_x, 1)];
+            assert_eq!(focused.symbol(), symbol, "scroll step {step}");
+            assert_eq!(
+                focused.modifier,
+                Modifier::BOLD | Modifier::REVERSED | Modifier::UNDERLINED,
+                "focused cell at scroll step {step}"
+            );
+            assert_eq!(buffer[(0, 1)].modifier, Modifier::BOLD, "selected row");
+            assert_eq!(
+                buffer[(column_x, 2)].modifier,
+                Modifier::BOLD,
+                "selected column"
+            );
+            assert_eq!(
+                buffer[(0, 2)].modifier,
+                Modifier::empty(),
+                "unselected cell"
+            );
+        }
+    }
+
+    #[test]
     fn records_refresh_clamps_the_position_to_the_new_table() {
         let mut terminal = Terminal::new(TestBackend::new(15, 5)).unwrap();
         let mut position = records::Position::default();
