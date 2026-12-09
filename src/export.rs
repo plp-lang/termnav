@@ -120,10 +120,11 @@ mod tests {
     #[test]
     fn invalid_xml_character_does_not_leave_a_partial_document() {
         let records = ViewRecords {
+            columns: Vec::new(),
             headers: vec!["Имя".into()],
             rows: vec![ViewRecord {
                 cells: vec!["Нулевой символ: \0".into()],
-                link_fields: vec![],
+                items: Vec::new(),
             }],
         };
         let mut output = Vec::new();

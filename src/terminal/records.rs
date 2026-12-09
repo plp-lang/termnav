@@ -16,7 +16,7 @@ use ratatui::{
 use super::{
     COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTED_ROW_STYLE, back_key,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    export_dialog, help, interrupted, move_selection, refresh_key, render_footer,
+    export_dialog, help, info, interrupted, move_selection, refresh_key, render_footer,
     render_scrolling_cell,
 };
 use crate::{names::single_line, view_records::ViewRecords};
@@ -52,8 +52,14 @@ where
     B::Error: Send + Sync + 'static,
 {
     let heading = format!("Записи: {title}");
-    let mut grid = records.map(|records| Grid::new(records, position));
+    let mut grid = records.map(|records| {
+        (
+            records,
+            Grid::new(&records.headers, &records.rows, position),
+        )
+    });
     let mut popup: Option<help::Popup> = None;
+    let mut details: Option<info::Table> = None;
     let mut export: Option<export_dialog::Dialog> = None;
     let mut exit = ExitConfirmation::default();
     let mut export_status = None;
@@ -70,26 +76,42 @@ where
                     Constraint::Length(1),
                 ])
                 .areas(frame.area());
-                frame.render_widget(Paragraph::new(heading.as_str()), title);
-                let hint = match &mut grid {
-                    Ok(grid) if grid.widths.is_empty() => {
+                let title_text = if details.is_some() {
+                    "Инспектор колонок"
+                } else {
+                    heading.as_str()
+                };
+                frame.render_widget(Paragraph::new(title_text), title);
+                let hint = match (&mut details, &mut grid) {
+                    (Some(details), _) => {
+                        next_target = details.render(frame, body, scroll_target, scroll_step);
+                        "↑/↓/←/→ — прокрутка · I / Esc — закрыть · h — горячие клавиши"
+                    }
+                    (_, Ok((_, grid))) if grid.widths.is_empty() => {
                         frame.render_widget(Paragraph::new("Нет колонок"), body);
                         RECORDS_HINT
                     }
-                    Ok(grid) => {
+                    (_, Ok((records, grid))) => {
                         let (offset, first_column) = (grid.state.offset(), grid.first_column);
-                        next_target = grid.render(frame, body, scroll_target, scroll_step);
+                        next_target = grid.render(
+                            frame,
+                            body,
+                            &records.headers,
+                            &records.rows,
+                            scroll_target,
+                            scroll_step,
+                        );
                         if popup.is_some() || export.is_some() || exit.is_open() {
                             *grid.state.offset_mut() = offset;
                             grid.first_column = first_column;
                         }
-                        if grid.records.rows.is_empty() {
+                        if records.rows.is_empty() {
                             "Нет записей · e — экспорт · h — горячие клавиши"
                         } else {
                             RECORDS_HINT
                         }
                     }
-                    Err(message) => {
+                    (_, Err(message)) => {
                         frame.render_widget(
                             Paragraph::new(*message).wrap(Wrap { trim: true }),
                             body,
@@ -97,7 +119,7 @@ where
                         help::HINT
                     }
                 };
-                let hint = if grid.is_ok() {
+                let hint = if grid.is_ok() && details.is_none() {
                     export_status.as_deref().or(status).unwrap_or(hint)
                 } else {
                     hint
@@ -181,7 +203,34 @@ where
             continue;
         }
         if help::Popup::opens(key) {
-            popup = Some(help::Popup::new(help::Page::Records));
+            let page = if details.is_some() {
+                help::Page::RecordInfo
+            } else {
+                help::Page::Records
+            };
+            popup = Some(help::Popup::new(page));
+            continue;
+        }
+        if let Some(table) = &mut details {
+            if info::opens(key) || back_key(key) {
+                details = None;
+                scroll_target = None;
+            } else {
+                table.move_selection(key.code);
+            }
+            continue;
+        }
+        if info::opens(key)
+            && let Ok((records, grid)) = &grid
+            && (!records.columns.is_empty() || grid.state.selected().is_some())
+        {
+            let items = grid
+                .state
+                .selected()
+                .map(|row| records.rows[row].items.as_slice())
+                .unwrap_or_default();
+            details = Some(info::record(&records.columns, items)?);
+            scroll_target = None;
             continue;
         }
         if records.is_ok() && export_dialog::Dialog::opens(key) {
@@ -192,49 +241,50 @@ where
         match key.code {
             _ if back_key(key) => return Ok(Action::Back),
             _ if refresh_key(key) => {
-                if let Ok(grid) = &grid {
+                if let Ok((_, grid)) = &grid {
                     *position = grid.position();
                 }
                 return Ok(Action::Refresh);
             }
             code => {
-                if let Ok(grid) = &mut grid {
-                    grid.move_selection(code);
+                if let Ok((records, grid)) = &mut grid {
+                    grid.move_selection(code, records.rows.len());
                 }
             }
         }
     }
 }
 
-type ScrollTarget = (usize, usize, u16);
+pub(super) type ScrollTarget = (usize, usize, u16);
 
-struct Grid<'a> {
-    records: &'a ViewRecords,
+pub(super) struct Grid {
     widths: Vec<u16>,
-    state: TableState,
+    pub(super) state: TableState,
     first_column: usize,
     column: usize,
 }
 
-impl<'a> Grid<'a> {
-    fn new(records: &'a ViewRecords, position: &Position) -> Self {
-        let mut widths: Vec<_> = records
-            .headers
+impl Grid {
+    pub(super) fn new(
+        headers: &[impl AsRef<str>],
+        rows: &[impl AsRef<[String]>],
+        position: &Position,
+    ) -> Self {
+        let mut widths: Vec<_> = headers
             .iter()
-            .map(|text| column_width(text))
+            .map(|text| column_width(text.as_ref()))
             .collect();
-        for row in &records.rows {
-            for (width, value) in widths.iter_mut().zip(&row.cells) {
+        for row in rows {
+            for (width, value) in widths.iter_mut().zip(row.as_ref()) {
                 *width = (*width).max(column_width(value));
             }
         }
-        let row = position.row.min(records.rows.len().saturating_sub(1));
+        let row = position.row.min(rows.len().saturating_sub(1));
         let column = position.column.min(widths.len().saturating_sub(1));
         Self {
-            records,
             widths,
             state: TableState::new()
-                .with_selected((!records.rows.is_empty()).then_some(row))
+                .with_selected((!rows.is_empty()).then_some(row))
                 .with_offset(position.offset.min(row)),
             first_column: position.first_column.min(column),
             column,
@@ -250,11 +300,11 @@ impl<'a> Grid<'a> {
         }
     }
 
-    fn move_selection(&mut self, key: KeyCode) {
+    pub(super) fn move_selection(&mut self, key: KeyCode, row_count: usize) {
         match key {
             KeyCode::Left => self.column = self.column.saturating_sub(1),
             KeyCode::Right if self.column + 1 < self.widths.len() => self.column += 1,
-            _ => move_selection(&mut self.state, key, self.records.rows.len()),
+            _ => move_selection(&mut self.state, key, row_count),
         }
     }
 
@@ -288,14 +338,16 @@ impl<'a> Grid<'a> {
         visible
     }
 
-    fn render(
+    pub(super) fn render(
         &mut self,
         frame: &mut Frame<'_>,
         body: Rect,
+        headers: &[impl AsRef<str>],
+        rows: &[impl AsRef<[String]>],
         scroll_target: Option<ScrollTarget>,
         scroll_step: usize,
     ) -> Option<ScrollTarget> {
-        if body.is_empty() {
+        if body.is_empty() || self.widths.is_empty() {
             return None;
         }
         let widths = self.visible_widths(body.width);
@@ -308,23 +360,17 @@ impl<'a> Grid<'a> {
             offset = offset.min(row).max((row + 1).saturating_sub(visible_rows));
             *self.state.offset_mut() = offset;
         }
-        let header = self.records.headers[columns.clone()]
+        let header = headers[columns.clone()]
             .iter()
-            .map(|name| single_line(name));
-        let rows = self
-            .records
-            .rows
-            .iter()
-            .skip(offset)
-            .take(visible_rows)
-            .map(|row| {
-                Row::new(
-                    row.cells[columns.clone()]
-                        .iter()
-                        .map(|cell| single_line(cell)),
-                )
-            });
-        let table = Table::new(rows, widths.iter().copied().map(Constraint::Length))
+            .map(|name| single_line(name.as_ref()));
+        let visible = rows.iter().skip(offset).take(visible_rows).map(|row| {
+            Row::new(
+                row.as_ref()[columns.clone()]
+                    .iter()
+                    .map(|cell| single_line(cell)),
+            )
+        });
+        let table = Table::new(visible, widths.iter().copied().map(Constraint::Length))
             .header(Row::new(header).style(Style::new().add_modifier(Modifier::BOLD)))
             .row_highlight_style(SELECTED_ROW_STYLE)
             .cell_highlight_style(SELECTED_CELL_STYLE)
@@ -340,7 +386,7 @@ impl<'a> Grid<'a> {
         let row = row?;
         let line = line? as u16;
         let cell_width = widths[focus];
-        let value = Span::raw(single_line(&self.records.rows[row].cells[self.column]));
+        let value = Span::raw(single_line(&rows[row].as_ref()[self.column]));
         if value.width() <= usize::from(cell_width) {
             return None;
         }

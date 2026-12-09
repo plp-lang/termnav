@@ -14,6 +14,7 @@ pub(super) const HINT: &str = "h — горячие клавиши";
 #[derive(Default)]
 pub(super) struct KeyRepeats {
     help_down: bool,
+    info_down: bool,
     escape_down: bool,
     refresh_down: bool,
     overwrite_down: bool,
@@ -33,6 +34,7 @@ impl KeyRepeats {
         };
         let down = match key.code {
             KeyCode::Char('h' | 'H' | 'р' | 'Р') => &mut self.help_down,
+            KeyCode::Char('i' | 'I' | 'ш' | 'Ш') => &mut self.info_down,
             KeyCode::Esc => &mut self.escape_down,
             KeyCode::Char('r' | 'R' | 'к' | 'К')
                 if refresh_key(key) || key.kind == KeyEventKind::Release =>
@@ -63,6 +65,7 @@ pub(super) enum Page {
     Classes,
     Views,
     Records,
+    RecordInfo,
 }
 
 const MENU: &[&str] = &[
@@ -78,7 +81,6 @@ const SEARCH: &[&str] = &[
     "Esc (в поиске) — Сбросить фильтр",
 ];
 const COMMON: &[&str] = &[
-    "Ctrl+R — Обновить данные",
     "h — Открыть справку",
     "h, Esc или q — Закрыть справку",
     "Ctrl+C / Ctrl+D — Прервать работу (повторить ту же комбинацию)",
@@ -91,6 +93,7 @@ impl Page {
                 &[
                     "↑/↓ — Выбрать класс",
                     "Enter — Открыть список представлений",
+                    "I — Все поля класса · ←/→ — Прокрутка колонок",
                 ],
                 MENU,
                 SEARCH,
@@ -100,18 +103,34 @@ impl Page {
                 ],
             ],
             Self::Views => &[
-                &["↑/↓ — Выбрать представление", "Enter — Открыть записи"],
+                &[
+                    "↑/↓ — Выбрать представление",
+                    "Enter — Открыть записи",
+                    "I — Все поля представления · ←/→ — Прокрутка колонок",
+                ],
                 SEARCH,
                 &["Esc или q — Вернуться к списку справочников"],
             ],
             Self::Records => &[&[
                 "↑/↓ — Выбрать запись",
                 "←/→ — Выбрать колонку",
+                "I — Инспектор колонок",
                 "e — Экспортировать записи",
                 "Esc или q — Вернуться к списку представлений",
             ]],
+            Self::RecordInfo => &[&[
+                "I, Esc или q — Закрыть инспектор",
+                "↑/↓ — Прокрутка строк · ←/→ — Прокрутка колонок",
+            ]],
         };
-        sections.iter().copied().chain([COMMON]).flatten().copied()
+        let refresh = (!matches!(self, Self::RecordInfo)).then_some("Ctrl+R — Обновить данные");
+        sections
+            .iter()
+            .copied()
+            .flatten()
+            .copied()
+            .chain(refresh)
+            .chain(COMMON.iter().copied())
     }
 }
 

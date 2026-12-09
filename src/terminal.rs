@@ -34,6 +34,7 @@ use self::exit_confirmation::{ExitConfirmation, KeyAction};
 mod exit_confirmation;
 mod export_dialog;
 mod help;
+mod info;
 mod records;
 
 pub(crate) fn is_interactive() -> bool {
@@ -393,6 +394,7 @@ struct List<'a, T> {
     visible: Vec<&'a T>,
     query: String,
     editing: bool,
+    expanded: bool,
     status: Option<String>,
     state: TableState,
     menu: Option<ClassMenu<'a, T>>,
@@ -402,6 +404,7 @@ struct List<'a, T> {
 struct ListPosition {
     query: String,
     editing: bool,
+    expanded: bool,
     selected: Option<String>,
     offset: usize,
     menu_page: usize,
@@ -644,6 +647,7 @@ impl<'a, T: Named> List<'a, T> {
             all,
             query: String::new(),
             editing: false,
+            expanded: false,
             status: None,
             state,
             menu: None,
@@ -687,6 +691,7 @@ impl<'a, T: Named> List<'a, T> {
         let mut position = ListPosition {
             query: self.query.clone(),
             editing: self.editing,
+            expanded: self.expanded,
             selected: self
                 .state
                 .selected()
@@ -712,6 +717,7 @@ impl<'a, T: Named> List<'a, T> {
     fn restore(&mut self, position: ListPosition) {
         self.query = position.query;
         self.editing = position.editing;
+        self.expanded = position.expanded;
         if let Some(menu) = &mut self.menu {
             menu.page = position.menu_page;
             menu.selected = match position.group {
@@ -740,7 +746,7 @@ impl<'a, T: Named> List<'a, T> {
     }
 }
 
-fn browse<'a, T: Named, B: Backend>(
+fn browse<'a, T: Named + info::Fields, B: Backend>(
     terminal: &mut Terminal<B>,
     list: &mut List<'a, T>,
     page: ListPage<'_>,
@@ -754,11 +760,15 @@ where
     let mut exit = ExitConfirmation::default();
     let mut menu_layout: Option<MenuLayout> = None;
     let mut table = None;
+    let mut expanded_table = None;
     let mut table_width = 0;
     let mut scroll_target = None;
     let mut scroll_step = 0;
     let mut scroll_deadline = Instant::now();
     loop {
+        if list.expanded && expanded_table.is_none() && !list.visible.is_empty() {
+            expanded_table = Some(info::Table::list(&list.visible, &list.state)?);
+        }
         let mut next_target = None;
         let draw = terminal.draw(|frame| {
             let area = frame.area();
@@ -818,6 +828,11 @@ where
                     "Ничего не найдено"
                 };
                 frame.render_widget(Paragraph::new(message), body);
+            } else if let Some(table) = &mut expanded_table {
+                next_target = table.render(frame, body, scroll_target, scroll_step);
+                if popup.is_none() && !exit.is_open() {
+                    *list.state.offset_mut() = table.state().offset();
+                }
             } else {
                 if table_width != body.width {
                     table = None;
@@ -834,7 +849,7 @@ where
                     let [_, full_name] = names::cells(list.visible[index]);
                     let full_name = Span::raw(full_name);
                     if full_name.width() > usize::from(cell.width) {
-                        next_target = Some((index, body.width));
+                        next_target = Some((index, 1, body.width));
                         if scroll_target == next_target && scroll_step > 0 {
                             render_scrolling_cell(
                                 frame,
@@ -922,6 +937,12 @@ where
         if refresh_key(key) {
             return Ok(ListAction::Refresh);
         }
+        if !list.editing && info::opens(key) {
+            list.expanded = !list.expanded;
+            expanded_table = None;
+            scroll_target = None;
+            continue;
+        }
         if !list.editing && help::Popup::opens(key) {
             let context = match page {
                 ListPage::Classes => help::Page::Classes,
@@ -945,6 +966,7 @@ where
                 MenuAction::Select(group) if menu.select(group) => {
                     list.refresh();
                     table = None;
+                    expanded_table = None;
                     scroll_target = None;
                 }
                 MenuAction::Select(_) => {}
@@ -981,12 +1003,18 @@ where
                 list.query.push(ch);
             }
             _ => {
-                move_selection(&mut list.state, key.code, list.visible.len());
+                if let Some(table) = &mut expanded_table {
+                    table.move_selection(key.code);
+                    list.state.select(table.state().selected());
+                } else {
+                    move_selection(&mut list.state, key.code, list.visible.len());
+                }
                 continue;
             }
         }
         list.refresh();
         table = None;
+        expanded_table = None;
         scroll_target = None;
     }
 }
@@ -1094,7 +1122,7 @@ mod tests {
     fn record(cells: Vec<String>) -> ViewRecord {
         ViewRecord {
             cells,
-            link_fields: Vec::new(),
+            items: Vec::new(),
         }
     }
     fn class(id: &str, name: &str) -> Class {
@@ -1118,34 +1146,162 @@ mod tests {
 
     #[tokio::test]
     async fn single_view_opens_records_and_esc_returns_to_classes() {
-        let (navigation, output) = open_views_and_escape([
+        let (navigation, output) = open_views_with_keys([
             r#"<Response><Views><View ID="42" ShortName="DETAIL" Name="Детали" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/></Views></Response>"#,
             "<Response><Columns/></Response>",
             "<Response><ViewData/></Response>",
-        ])
+        ], [KeyCode::Esc])
         .await;
 
         assert!(output.starts_with("Записи: Детали"), "{output:?}");
         assert!(output.contains("Нет колонок"), "{output:?}");
-        assert!(matches!(navigation, Navigation::Back));
+        assert!(matches!(navigation, Ok(Navigation::Back)));
     }
 
     #[tokio::test]
     async fn opening_views_highlights_the_default_view() {
-        let (_, output) = open_views_and_escape([concat!(
+        let (_, output) = open_views_with_keys([concat!(
             "<Response><Views>",
             r#"<View ID="42" ShortName="DETAIL" Name="Детали" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>"#,
             r#"<View ID="43" ShortName="MAIN" Name="Основное" IsDefault="1" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>"#,
             "</Views></Response>",
-        )])
+        )], [KeyCode::Esc])
         .await;
 
         assert!(output.contains("> MAIN"), "{output:?}");
     }
 
-    async fn open_views_and_escape<const N: usize>(
+    #[test]
+    fn info_expands_class_list_without_changing_which_rows_are_shown() {
+        let first = class("FIRST", "Первый");
+        let mut second = class("SECOND", "Второй");
+        second.group_id = Some("GROUP-ID".into());
+        let mut list = List::classes(&[&first, &second]);
+        let mut terminal = Terminal::new(TestBackend::new(240, 8)).unwrap();
+        let action = browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            "",
+            keys_then_refresh([KeyCode::Char('I'), KeyCode::Down]),
+        )
+        .unwrap();
+
+        let output = terminal_text(&terminal);
+        assert!(output.contains("BaseClassID"), "{output}");
+        assert!(output.contains("FIRST"), "{output}");
+        assert!(output.contains("SECOND"), "{output}");
+        assert!(output.contains("GROUP-ID"), "{output}");
+        assert_eq!(list.state.selected(), Some(1));
+        assert!(matches!(action, ListAction::Refresh));
+    }
+
+    #[tokio::test]
+    async fn info_expands_view_list() {
+        let (_, output) = open_views_with_keys(
+            [concat!(
+                "<Response><Views>",
+                r#"<View ID="42" ShortName="DETAIL" Name="Детали" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0" SourceID="12345"/>"#,
+                r#"<View ID="43" ShortName="MAIN" Name="Основное" IsDefault="1" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>"#,
+                "</Views></Response>",
+            )],
+            [KeyCode::Char('I')],
+        )
+        .await;
+
+        assert!(output.contains("SourceID"), "{output}");
+        assert!(output.contains("12345"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn info_pairs_selected_record_values_and_shows_hidden_columns() {
+        let (_, output) = open_views_with_keys(
+            [
+                r#"<Response><Views><View ID="42" ShortName="DETAIL" Name="Детали" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/></Views></Response>"#,
+                concat!(
+                    "<Response><Columns>",
+                    r#"<Column Name="Visible" Width="12" Align="2" Position="3" Qual="NAME" Alias="C_NAME" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>"#,
+                    r#"<Column Name="Hidden" Width="7" Align="1" Position="1" Qual="SECRET" Alias="C_SECRET" Base="STRING" IsSizeable="1" IsInvisible="2" AbilityPerformOperation="false"/>"#,
+                    "</Columns></Response>",
+                ),
+                concat!(
+                    "<Response><ViewData>",
+                    r#"<Row><RowItem ColumnName="C_1" Value="Other record"/></Row>"#,
+                    r#"<Row><RowItem ColumnName="REF1" Value="Ref-001"/><RowItem ColumnName="U_1" Value="U-001"/><RowItem ColumnName="C_1" Value="Displayed"/></Row>"#,
+                    "</ViewData></Response>",
+                ),
+            ],
+            [KeyCode::Down, KeyCode::Char('I')],
+        )
+        .await;
+
+        let cells: Vec<_> = output.chars().collect();
+        let lines: Vec<String> = cells
+            .chunks(240)
+            .map(|line| line.iter().collect())
+            .collect();
+        assert!(
+            lines.iter().any(|line| line
+                .split_whitespace()
+                .take(7)
+                .eq(["Column", "C", "Value", "Ref", "Value", "U", "Value",])),
+            "{output}"
+        );
+        assert!(output.contains("Hidden"), "{output}");
+        assert!(
+            lines.iter().any(|line| line.split_whitespace().take(7).eq([
+                "C_1",
+                "Displayed",
+                "Ref-001",
+                "U-001",
+                "Visible",
+                "12",
+                "2",
+            ])),
+            "{output}"
+        );
+        assert!(!output.contains("Other record"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn info_shows_column_metadata_when_the_view_has_no_records() {
+        let responses = [
+            r#"<Response><Views><View ID="42" ShortName="DETAIL" Name="Детали" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/></Views></Response>"#,
+            concat!(
+                "<Response><Columns>",
+                r#"<Column Name="Visible" Width="12" Align="2" Position="3" Qual="NAME" Alias="C_NAME" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>"#,
+                r#"<Column Name="Hidden" Width="7" Align="1" Position="1" Qual="SECRET" Alias="C_SECRET" Base="STRING" IsSizeable="1" IsInvisible="2" AbilityPerformOperation="false"/>"#,
+                "</Columns></Response>",
+            ),
+            "<Response><ViewData/></Response>",
+        ];
+        let (_, output) = open_views_with_keys(responses, [KeyCode::Char('I')]).await;
+        let cells: Vec<_> = output.chars().collect();
+        let lines: Vec<String> = cells
+            .chunks(240)
+            .map(|line| line.iter().collect())
+            .collect();
+        let header = &lines[1];
+        assert!(
+            header.starts_with("Column C Value Ref Value U Value"),
+            "{header}"
+        );
+        let name_start = header.find("Name").unwrap();
+        for (line, name) in [(&lines[2], "Hidden"), (&lines[3], "Visible")] {
+            assert!(line[..name_start].trim().is_empty(), "{line}");
+            assert!(line[name_start..].starts_with(name), "{line}");
+        }
+
+        let (_, help) =
+            open_views_with_keys(responses, [KeyCode::Char('I'), KeyCode::Char('h')]).await;
+        assert!(help.contains("Горячие клавиши"), "{help}");
+        assert!(help.contains("I, Esc или q — Закрыть инспектор"), "{help}");
+    }
+
+    async fn open_views_with_keys<const N: usize, const K: usize>(
         responses: [&'static str; N],
-    ) -> (Navigation, String) {
+        input: [KeyCode; K],
+    ) -> (io::Result<Navigation>, String) {
         use std::{
             io::{BufRead, BufReader, Read},
             net::TcpListener,
@@ -1189,17 +1345,23 @@ mod tests {
             rows_limit: 10,
             connection: String::new(),
         };
-        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(240, 8)).unwrap();
+        let mut input = input.into_iter();
 
         let navigation = show_views(
             &mut terminal,
             &session,
             &class("ACCOUNT", "Счета"),
             None,
-            &mut keys([KeyCode::Esc]),
+            &mut |_| {
+                input
+                    .next()
+                    .map(key_event)
+                    .map(Some)
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+            },
         )
-        .await
-        .unwrap();
+        .await;
 
         server.join().unwrap();
         (navigation, terminal_text(&terminal))
@@ -1452,6 +1614,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(15, 5)).unwrap();
         let mut position = records::Position::default();
         let data = ViewRecords {
+            columns: Vec::new(),
             headers: vec!["First".into(), "Middle".into(), "Last".into()],
             rows: (0..5)
                 .map(|_| record(vec!["a".into(), "b".into(), "c".into()]))
@@ -1479,6 +1642,7 @@ mod tests {
         assert!(matches!(action, records::Action::Refresh));
 
         let refreshed = ViewRecords {
+            columns: Vec::new(),
             headers: vec!["Current".into(), "Updated".into()],
             rows: vec![
                 record(vec!["a-0".into(), "b-0".into()]),
@@ -1956,6 +2120,7 @@ mod tests {
         assert_eq!(list.state.offset(), 1);
 
         let data = ViewRecords {
+            columns: Vec::new(),
             headers: vec!["ID".into()],
             rows: Vec::new(),
         };
@@ -1992,6 +2157,7 @@ mod tests {
         let path = dir.path().join("мои записи.csv");
         std::fs::write(&path, "previous data").unwrap();
         let data = ViewRecords {
+            columns: Vec::new(),
             headers: vec!["Имя".into()],
             rows: (0..12)
                 .map(|i| record(vec![format!("строка {i}")]))
@@ -2042,6 +2208,7 @@ mod tests {
     #[test]
     fn record_arrows_scroll_to_the_selected_row_and_column() {
         let data = ViewRecords {
+            columns: Vec::new(),
             headers: ["First", "Middle", "Last"].map(String::from).to_vec(),
             rows: (0..6)
                 .map(|i| {
@@ -2096,6 +2263,7 @@ mod tests {
     #[test]
     fn record_marquee_moves_only_the_focused_cell() {
         let data = ViewRecords {
+            columns: Vec::new(),
             headers: vec!["First".into(), "Second".into()],
             rows: vec![record(vec![
                 "A123456789012345678901234567890".into(),
@@ -2260,8 +2428,12 @@ mod tests {
             assert!(text.contains("h — Открыть справку"), "{text}");
             assert!(text.contains("h, Esc или q — Закрыть справку"), "{text}");
             match page {
-                ListPage::Classes => assert!(text.contains("q — Выйти из приложения"), "{text}"),
+                ListPage::Classes => {
+                    assert!(text.contains("I — Все поля класса"), "{text}");
+                    assert!(text.contains("q — Выйти из приложения"), "{text}");
+                }
                 ListPage::Views { .. } => {
+                    assert!(text.contains("I — Все поля представления"), "{text}");
                     assert!(
                         text.contains("Esc или q — Вернуться к списку справочников"),
                         "{text}"
@@ -2277,6 +2449,7 @@ mod tests {
         }
 
         let empty = ViewRecords {
+            columns: Vec::new(),
             headers: vec!["ID".into()],
             rows: Vec::new(),
         };
@@ -2295,6 +2468,7 @@ mod tests {
             assert!(text.contains("Горячие клавиши"), "{text}");
             assert!(text.contains("Ctrl+R — Обновить данные"), "{text}");
             assert!(text.contains("Выбрать колонку"), "{text}");
+            assert!(text.contains("I — Инспектор колонок"), "{text}");
             assert!(
                 text.contains("Esc или q — Вернуться к списку представлений"),
                 "{text}"

@@ -13,12 +13,18 @@ use crate::names::single_line;
 pub(crate) struct ViewRecords {
     pub(crate) headers: Vec<String>,
     pub(crate) rows: Vec<ViewRecord>,
+    pub(crate) columns: Vec<Column>,
 }
 
 pub(crate) struct ViewRecord {
     pub(crate) cells: Vec<String>,
-    #[allow(dead_code, reason = "Retained for navigation from the selected record")]
-    pub(crate) link_fields: Vec<RowItem>,
+    pub(crate) items: Vec<RowItem>,
+}
+
+impl AsRef<[String]> for ViewRecord {
+    fn as_ref(&self) -> &[String] {
+        &self.cells
+    }
 }
 
 #[derive(Debug, Error)]
@@ -55,19 +61,17 @@ pub(crate) async fn load(
 
 impl ViewRecords {
     fn new(mut columns: Vec<Column>, rows: Vec<Row>) -> Self {
-        columns.retain(|column| column.is_invisible == Invisible::Visible);
         columns.sort_by_key(|column| column.position);
-        let headers: Vec<_> = columns.into_iter().map(|column| column.name).collect();
+        let headers: Vec<_> = columns
+            .iter()
+            .filter(|column| column.is_invisible == Invisible::Visible)
+            .map(|column| column.name.clone())
+            .collect();
         let rows = rows
             .into_iter()
             .map(|row| {
                 let mut cells = vec![String::new(); headers.len()];
-                let mut link_fields = Vec::new();
-                for item in row.row_item {
-                    if item.column_name.starts_with("REF") || item.column_name.starts_with("U_") {
-                        link_fields.push(item);
-                        continue;
-                    }
+                for item in &row.row_item {
                     // C_n is the one-based ordinal among visible columns, not Position.
                     let cell = item
                         .column_name
@@ -76,13 +80,20 @@ impl ViewRecords {
                         .and_then(|ordinal| ordinal.checked_sub(1))
                         .and_then(|index| cells.get_mut(index));
                     if let Some(cell) = cell {
-                        *cell = item.value;
+                        cell.clone_from(&item.value);
                     }
                 }
-                ViewRecord { cells, link_fields }
+                ViewRecord {
+                    cells,
+                    items: row.row_item,
+                }
             })
             .collect();
-        Self { headers, rows }
+        Self {
+            headers,
+            rows,
+            columns,
+        }
     }
 
     pub(crate) fn write_tsv(&self, mut output: impl Write) -> io::Result<()> {
@@ -111,7 +122,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keeps_link_fields_with_their_own_record() {
+    fn keeps_raw_fields_with_their_own_record() {
         let rows = vec![
             Row {
                 row_item: vec![
@@ -143,7 +154,7 @@ mod tests {
             .rows
             .iter()
             .map(|row| {
-                row.link_fields
+                row.items
                     .iter()
                     .map(|item| (item.column_name.as_str(), item.value.as_str()))
                     .collect()
@@ -152,7 +163,7 @@ mod tests {
         assert_eq!(
             fields,
             [
-                vec![("REF5", "00123"), ("U_2", "line 1\nline 2")],
+                vec![("REF5", "00123"), ("U_2", "line 1\nline 2"), ("ID", "123")],
                 vec![("REF5", "")],
             ]
         );

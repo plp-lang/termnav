@@ -345,6 +345,7 @@ mod tests {
 
     fn empty_records() -> ViewRecords {
         ViewRecords {
+            columns: Vec::new(),
             headers: vec!["Имя".into()],
             rows: vec![],
         }
