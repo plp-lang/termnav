@@ -1131,6 +1131,12 @@ fn q_key(key: KeyEvent) -> bool {
     )
 }
 
+fn count_key(key: KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && matches!(key.code, KeyCode::Char('n' | 'N' | 'т' | 'Т'))
+        && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+}
+
 fn refresh_key(key: KeyEvent) -> bool {
     const CONTROL_SHIFT: KeyModifiers = KeyModifiers::CONTROL.union(KeyModifiers::SHIFT);
     key.kind == KeyEventKind::Press
@@ -1452,7 +1458,16 @@ mod tests {
     #[tokio::test]
     async fn record_count_closes_without_following_or_losing_the_selected_reference() {
         let target_views = format!("<Response><Views>{REFERENCE_TARGET_VIEW}</Views></Response>");
-        for close in [KeyCode::Enter, KeyCode::Esc] {
+        let count = KeyCode::Char('n');
+        for close in [count, KeyCode::Char('т'), KeyCode::Enter, KeyCode::Esc] {
+            let release = |code| {
+                Event::Key(KeyEvent::new_with_kind(
+                    code,
+                    KeyModifiers::NONE,
+                    KeyEventKind::Release,
+                ))
+            };
+            let mut key_repeats = help::KeyRepeats::default();
             let (_, output, requests) = open_views_recording_requests(
                 REFERENCE_SOURCE.into_iter().chain([
                     r#"<Response><CountCancelable Value="123"/></Response>"#,
@@ -1461,13 +1476,16 @@ mod tests {
                     REFERENCE_TARGET_ROWS,
                 ]),
                 [
-                    KeyCode::Down,
-                    KeyCode::Right,
-                    KeyCode::Char('n'),
-                    close,
-                    KeyCode::Enter,
+                    key_event(KeyCode::Down),
+                    key_event(KeyCode::Right),
+                    key_event(count),
+                    key_event(count),
+                    release(count),
+                    key_event(close),
+                    release(close),
+                    key_event(KeyCode::Enter),
                 ]
-                .map(key_event),
+                .map(|event| key_repeats.normalize(event)),
             )
             .await;
 
@@ -1496,15 +1514,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn record_value_popup_opens_for_an_unusable_reference() {
-        let (_, output, requests) = open_views_recording_requests(
-            REFERENCE_SOURCE,
-            [KeyCode::Right, KeyCode::Enter].map(key_event),
-        )
-        .await;
+    async fn enter_toggles_the_record_value_popup_for_an_unusable_reference() {
+        let enter = KeyCode::Enter;
+        let events = [
+            key_event(KeyCode::Right),
+            key_event(enter),
+            key_event(enter),
+            Event::Key(KeyEvent::new_with_kind(
+                enter,
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
+            key_event(enter),
+        ];
 
-        assert_eq!(requests.len(), 3, "{output}");
-        assert!(output.contains("┌ Link ─"), "{output}");
+        for (event_count, popup_visible) in [(3, true), (5, false)] {
+            let mut key_repeats = help::KeyRepeats::default();
+            let (_, output, requests) = open_views_recording_requests(
+                REFERENCE_SOURCE,
+                events
+                    .iter()
+                    .take(event_count)
+                    .cloned()
+                    .map(|event| key_repeats.normalize(event)),
+            )
+            .await;
+
+            assert_eq!(requests.len(), 3, "{output}");
+            assert_eq!(output.contains("┌ Link ─"), popup_visible, "{output}");
+        }
     }
 
     #[tokio::test]

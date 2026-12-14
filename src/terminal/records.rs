@@ -14,7 +14,7 @@ use ratatui::{
 };
 
 use super::{
-    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, back_key,
+    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, back_key, count_key,
     exit_confirmation::{ExitConfirmation, KeyAction},
     export_dialog, help, info, interrupted, move_selection, refresh_key, render_footer,
     render_scrolling_cell,
@@ -256,10 +256,8 @@ where
             continue;
         }
         match key.code {
-            KeyCode::Char('n' | 'N' | 'т' | 'Т')
-                if key.kind == KeyEventKind::Press
-                    && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
-                    && let Ok((_, grid)) = &grid =>
+            _ if count_key(key)
+                && let Ok((_, grid)) = &grid =>
             {
                 *position = grid.position();
                 return Ok(Action::Count);

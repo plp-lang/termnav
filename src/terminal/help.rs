@@ -7,7 +7,7 @@ use ratatui::{
     widgets::{Block, Clear, Paragraph},
 };
 
-use super::{back_key, refresh_key};
+use super::{back_key, count_key, refresh_key};
 use crate::names::single_line;
 
 pub(super) const HINT: &str = "h — горячие клавиши";
@@ -16,6 +16,7 @@ pub(super) const HINT: &str = "h — горячие клавиши";
 pub(super) struct KeyRepeats {
     help_down: bool,
     info_down: bool,
+    count_down: bool,
     enter_down: bool,
     escape_down: bool,
     refresh_down: bool,
@@ -37,6 +38,7 @@ impl KeyRepeats {
         let down = match key.code {
             KeyCode::Char('h' | 'H' | 'р' | 'Р') => &mut self.help_down,
             KeyCode::Char('i' | 'I' | 'ш' | 'Ш') => &mut self.info_down,
+            KeyCode::Char('n' | 'N' | 'т' | 'Т') => &mut self.count_down,
             KeyCode::Enter => &mut self.enter_down,
             KeyCode::Esc => &mut self.escape_down,
             KeyCode::Char('r' | 'R' | 'к' | 'К')
@@ -120,7 +122,7 @@ impl Page {
                 "Enter — Открыть ссылку, коллекцию или значение",
                 "I — Инспектор колонок",
                 "e — Экспортировать записи",
-                "n — Показать количество записей",
+                "n — Показать количество записей · повторное n — закрыть окно",
                 "Esc или q — Вернуться к списку представлений",
             ]],
             Self::RecordInfo => &[&[
@@ -187,7 +189,8 @@ impl<'a> Popup<'a> {
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> bool {
         if back_key(key)
             || (matches!(self.content, Content::Shortcuts(_)) && Self::opens(key))
-            || (matches!(self.content, Content::Count(_))
+            || (matches!(self.content, Content::Count(_)) && count_key(key))
+            || (matches!(self.content, Content::Value { .. } | Content::Count(_))
                 && key.kind == KeyEventKind::Press
                 && key.modifiers == KeyModifiers::NONE
                 && key.code == KeyCode::Enter)
