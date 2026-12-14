@@ -120,6 +120,7 @@ impl Page {
                 "Enter — Открыть ссылку, коллекцию или значение",
                 "I — Инспектор колонок",
                 "e — Экспортировать записи",
+                "n — Показать количество записей",
                 "Esc или q — Вернуться к списку представлений",
             ]],
             Self::RecordInfo => &[&[
@@ -141,6 +142,7 @@ impl Page {
 enum Content<'a> {
     Shortcuts(Page),
     Value { title: &'a str, value: &'a str },
+    Count(&'a str),
 }
 
 pub(super) struct Popup<'a> {
@@ -163,6 +165,13 @@ impl<'a> Popup<'a> {
         }
     }
 
+    pub(super) fn count(message: &'a str) -> Self {
+        Self {
+            content: Content::Count(message),
+            scroll: 0,
+        }
+    }
+
     pub(super) fn opens(key: KeyEvent) -> bool {
         key.kind == KeyEventKind::Press
             && matches!(
@@ -176,7 +185,13 @@ impl<'a> Popup<'a> {
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> bool {
-        if back_key(key) || (matches!(self.content, Content::Shortcuts(_)) && Self::opens(key)) {
+        if back_key(key)
+            || (matches!(self.content, Content::Shortcuts(_)) && Self::opens(key))
+            || (matches!(self.content, Content::Count(_))
+                && key.kind == KeyEventKind::Press
+                && key.modifiers == KeyModifiers::NONE
+                && key.code == KeyCode::Enter)
+        {
             return true;
         }
         match key.code {
@@ -203,6 +218,10 @@ impl<'a> Popup<'a> {
             Content::Value { title, value } => (
                 Line::raw(format!(" {} ", single_line(title))),
                 wrap_value(value, width - border),
+            ),
+            Content::Count(message) => (
+                Line::raw(" Подсчёт записей "),
+                wrap_value(message, width - border),
             ),
         };
         let visible = lines.len().min(usize::from(area.height - border));

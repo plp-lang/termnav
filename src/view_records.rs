@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use as2mca_api::{
     client::Client,
     error::Error as ApiError,
-    requests::{CollectionFilter, ObjectFilter, ViewDataGetCancelable},
+    requests::{CollectionFilter, ObjectFilter, ViewDataCountGetCancelable, ViewDataGetCancelable},
     responses::{Column, ColumnBase, Invisible, Row, RowItem, View},
 };
 use thiserror::Error;
@@ -33,12 +33,24 @@ pub(crate) enum ReferenceFilter<'a> {
     Collection(CollectionFilter<'a>),
 }
 
+fn reference_filters(
+    filter: Option<ReferenceFilter<'_>>,
+) -> (Option<ObjectFilter>, Option<CollectionFilter<'_>>) {
+    match filter {
+        Some(ReferenceFilter::Object(filter)) => (Some(filter), None),
+        Some(ReferenceFilter::Collection(filter)) => (None, Some(filter)),
+        None => (None, None),
+    }
+}
+
 #[derive(Debug, Error)]
 pub(crate) enum Error {
     #[error("Не удалось загрузить колонки представления: {0}")]
     Columns(#[source] ApiError),
     #[error("Не удалось загрузить записи представления: {0}")]
     Rows(#[source] ApiError),
+    #[error("Не удалось подсчитать записи представления: {0}")]
+    Count(#[source] ApiError),
 }
 
 pub(crate) async fn load(
@@ -53,11 +65,7 @@ pub(crate) async fn load(
         .view_columns_get(session_id, view.id)
         .await
         .map_err(Error::Columns)?;
-    let (object_filter, collection_filter) = match filter {
-        Some(ReferenceFilter::Object(filter)) => (Some(filter), None),
-        Some(ReferenceFilter::Collection(filter)) => (None, Some(filter)),
-        None => (None, None),
-    };
+    let (object_filter, collection_filter) = reference_filters(filter);
     let rows = client
         .view_data_get_cancelable(&ViewDataGetCancelable {
             session_id,
@@ -71,6 +79,27 @@ pub(crate) async fn load(
         .await
         .map_err(Error::Rows)?;
     Ok(ViewRecords::new(columns, rows))
+}
+
+pub(crate) async fn count(
+    client: &Client,
+    session_id: &str,
+    class_id: &str,
+    view: &View,
+    filter: Option<ReferenceFilter<'_>>,
+) -> Result<i64, Error> {
+    let (object_filter, collection_filter) = reference_filters(filter);
+    client
+        .view_data_count_get_cancelable(&ViewDataCountGetCancelable {
+            session_id,
+            class_id,
+            view_short_name: &view.short_name,
+            object_filter,
+            collection_filter,
+            ..Default::default()
+        })
+        .await
+        .map_err(Error::Count)
 }
 
 impl ViewRecords {

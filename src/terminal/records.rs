@@ -28,12 +28,14 @@ const MAX_COLUMN_WIDTH: usize = 24;
 const GRID_AXIS_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
 const SELECTED_CELL_STYLE: Style =
     GRID_AXIS_STYLE.add_modifier(Modifier::REVERSED.union(Modifier::UNDERLINED));
-const RECORDS_HINT: &str = "e — экспорт · h — горячие клавиши";
+const RECORDS_HINT: &str = "e · h · n — экспорт, справка, количество записей";
+const EMPTY_RECORDS_HINT: &str = "e · h · n | Нет записей";
 
 pub(super) enum Action<'a> {
     Back,
     Quit,
     Refresh,
+    Count,
     OpenReference {
         class_id: &'a str,
         filter: ReferenceFilter<'a>,
@@ -48,11 +50,17 @@ pub(super) struct Position {
     first_column: usize,
 }
 
+#[derive(Default)]
+pub(super) struct Messages<'a> {
+    pub(super) status: Option<&'a str>,
+    pub(super) count: Option<&'a str>,
+}
+
 pub(super) fn browse<'a, B: Backend>(
     terminal: &mut Terminal<B>,
     title: &str,
     records: Result<&'a ViewRecords, &str>,
-    status: Option<&str>,
+    messages: Messages<'_>,
     position: &mut Position,
     connection: &str,
     mut read_event: impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
@@ -67,7 +75,7 @@ where
             Grid::new(&records.headers, &records.rows, position),
         )
     });
-    let mut popup: Option<help::Popup<'_>> = None;
+    let mut popup = messages.count.map(help::Popup::count);
     let mut details: Option<info::Table> = None;
     let mut export: Option<export_dialog::Dialog> = None;
     let mut exit = ExitConfirmation::default();
@@ -115,7 +123,7 @@ where
                             grid.first_column = first_column;
                         }
                         if records.rows.is_empty() {
-                            "Нет записей · e — экспорт · h — горячие клавиши"
+                            EMPTY_RECORDS_HINT
                         } else {
                             RECORDS_HINT
                         }
@@ -129,7 +137,7 @@ where
                     }
                 };
                 let hint = if grid.is_ok() && details.is_none() {
-                    export_status.as_deref().or(status).unwrap_or(hint)
+                    export_status.as_deref().or(messages.status).unwrap_or(hint)
                 } else {
                     hint
                 };
@@ -248,6 +256,14 @@ where
             continue;
         }
         match key.code {
+            KeyCode::Char('n')
+                if key.kind == KeyEventKind::Press
+                    && key.modifiers == KeyModifiers::NONE
+                    && let Ok((_, grid)) = &grid =>
+            {
+                *position = grid.position();
+                return Ok(Action::Count);
+            }
             KeyCode::Enter
                 if key.kind == KeyEventKind::Press
                     && key.modifiers == KeyModifiers::NONE

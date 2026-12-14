@@ -297,19 +297,39 @@ where
             Err(error) => Some(error.to_string().replace(char::is_control, " ")),
         };
         let result = data.as_ref().ok_or(error.as_deref().unwrap_or_default());
+        let mut count_message: Option<String> = None;
         loop {
-            match records::browse(
+            let action = records::browse(
                 terminal,
                 &view_name,
                 result,
-                error.as_deref(),
+                records::Messages {
+                    status: error.as_deref(),
+                    count: count_message.take().as_deref(),
+                },
                 &mut position,
                 &session.connection,
                 &mut *read_event,
-            )? {
+            )?;
+            match action {
                 records::Action::Refresh => break,
                 records::Action::Back => return Ok(Navigation::Back),
                 records::Action::Quit => return Ok(Navigation::Quit),
+                records::Action::Count => {
+                    let message = match view_records::count(
+                        session.client,
+                        session.id,
+                        class_id,
+                        view,
+                        filter,
+                    )
+                    .await
+                    {
+                        Ok(count) => format!("Количество записей: {count}"),
+                        Err(error) => error.to_string().replace(char::is_control, " "),
+                    };
+                    count_message = Some(message);
+                }
                 records::Action::OpenReference { class_id, filter } => {
                     if matches!(
                         Box::pin(show_views(
@@ -1341,6 +1361,117 @@ mod tests {
     const REFERENCE_TARGET_ROWS: &str = r#"<Response><ViewData><Row><RowItem ColumnName="C_1" Value="Object found"/></Row></ViewData></Response>"#;
 
     #[tokio::test]
+    async fn record_count_uses_the_view_filter() {
+        let count = KeyCode::Char('n');
+        let empty_rows = "<Response><ViewData/></Response>";
+        let zero = r#"<Response><CountCancelable Value="0"/></Response>"#;
+        let (_, output, requests) = open_views_recording_requests(
+            [REFERENCE_SOURCE[0], REFERENCE_SOURCE[1], empty_rows, zero],
+            [count].map(key_event),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 4, "n should send a count request");
+        assert!(requests[3].contains("ViewDataCountGetCancelable"));
+        assert!(requests[3].contains(r#"SessionID="sess""#));
+        assert!(requests[3].contains(r#"ClassID="ACCOUNT""#));
+        assert!(requests[3].contains(r#"ViewShortName="SOURCE""#));
+        assert!(!requests[3].contains("Filter"));
+        assert!(!requests[3].contains("RowsLimit"));
+        assert!(output.contains("Количество записей: 0"), "{output}");
+
+        let target_views = format!("<Response><Views>{REFERENCE_TARGET_VIEW}</Views></Response>");
+        let collection_columns =
+            REFERENCE_SOURCE[1].replacen(r#"Base="STRING""#, r#"Base="COLLECTION""#, 1);
+        let collection_rows = REFERENCE_SOURCE[2].replace("00123", "items-123");
+        for (columns, rows, filter, other_filter) in [
+            (
+                REFERENCE_SOURCE[1],
+                REFERENCE_SOURCE[2],
+                r#"<ObjectFilter ObjectID="123""#,
+                "CollectionFilter",
+            ),
+            (
+                collection_columns.as_str(),
+                collection_rows.as_str(),
+                r#"<CollectionFilter CollectionID="items-123""#,
+                "ObjectFilter",
+            ),
+        ] {
+            let (_, output, requests) = open_views_recording_requests(
+                [
+                    REFERENCE_SOURCE[0],
+                    columns,
+                    rows,
+                    target_views.as_str(),
+                    REFERENCE_TARGET_COLUMNS,
+                    REFERENCE_TARGET_ROWS,
+                    r#"<Response><CountCancelable Value="123"/></Response>"#,
+                ],
+                [KeyCode::Down, KeyCode::Right, KeyCode::Enter, count].map(key_event),
+            )
+            .await;
+
+            assert_eq!(requests.len(), 7, "{output}");
+            assert!(requests[6].contains("ViewDataCountGetCancelable"));
+            for request in [&requests[5], &requests[6]] {
+                assert!(request.contains(r#"ClassID="TARGET""#));
+                assert!(request.contains(r#"ViewShortName="LINK""#));
+                assert!(request.contains(filter));
+                assert!(!request.contains(other_filter));
+            }
+            assert!(!requests[6].contains("RowsLimit"));
+            assert!(output.contains("Количество записей: 123"), "{output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn record_count_closes_without_following_or_losing_the_selected_reference() {
+        let target_views = format!("<Response><Views>{REFERENCE_TARGET_VIEW}</Views></Response>");
+        for close in [KeyCode::Enter, KeyCode::Esc] {
+            let (_, output, requests) = open_views_recording_requests(
+                REFERENCE_SOURCE.into_iter().chain([
+                    r#"<Response><CountCancelable Value="123"/></Response>"#,
+                    target_views.as_str(),
+                    REFERENCE_TARGET_COLUMNS,
+                    REFERENCE_TARGET_ROWS,
+                ]),
+                [
+                    KeyCode::Down,
+                    KeyCode::Right,
+                    KeyCode::Char('n'),
+                    close,
+                    KeyCode::Enter,
+                ]
+                .map(key_event),
+            )
+            .await;
+
+            assert_eq!(requests.len(), 7, "{output}");
+            assert!(requests[6].contains(r#"<ObjectFilter ObjectID="123""#));
+            assert!(output.contains("Object found"), "{output}");
+            assert!(!output.contains("┌ Value"), "{output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn record_count_displays_a_request_error() {
+        let (_, output, requests) = open_views_recording_requests(
+            REFERENCE_SOURCE
+                .into_iter()
+                .chain(["<Response><ViewData/></Response>"]),
+            [KeyCode::Char('n')].map(key_event),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 4, "{output}");
+        assert!(
+            output.contains("Не удалось подсчитать записи представления"),
+            "{output}"
+        );
+    }
+
+    #[tokio::test]
     async fn record_value_popup_opens_for_an_unusable_reference() {
         let (_, output, requests) = open_views_recording_requests(
             REFERENCE_SOURCE,
@@ -1640,7 +1771,7 @@ mod tests {
             &mut terminal,
             "DETAIL",
             Err("Ошибка загрузки"),
-            None,
+            records::Messages::default(),
             &mut records::Position::default(),
             "оператор · https://bank.example/2mca/",
             keys([KeyCode::Esc]),
@@ -1650,6 +1781,43 @@ mod tests {
         let output = terminal_text(&terminal);
         let footer = output.chars().skip(20 * 3).collect::<String>();
         assert_eq!(footer, "h — горяч оператор …");
+    }
+
+    #[test]
+    fn records_footer_keeps_count_and_help_keys_visible_with_a_long_connection() {
+        let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
+        let mut data = ViewRecords {
+            headers: vec!["Value".into()],
+            rows: vec![],
+            columns: vec![],
+        };
+        for row_count in [0, 1] {
+            data.rows.resize_with(row_count, || ViewRecord {
+                cells: vec!["Value".into()],
+                items: vec![],
+            });
+            records::browse(
+                &mut terminal,
+                "DETAIL",
+                Ok(&data),
+                records::Messages::default(),
+                &mut records::Position::default(),
+                "оператор · https://bank.example/2mca/",
+                keys([KeyCode::Esc]),
+            )
+            .unwrap();
+
+            let footer = terminal_text(&terminal)
+                .chars()
+                .skip(40 * 4)
+                .collect::<String>();
+            for key in ["e", "h", "n"] {
+                assert!(
+                    footer.split_whitespace().any(|word| word == key),
+                    "{row_count} rows, missing {key}: {footer:?}",
+                );
+            }
+        }
     }
 
     #[test]
@@ -1758,7 +1926,7 @@ mod tests {
             &mut terminal,
             "DETAIL",
             Err("Ошибка загрузки"),
-            None,
+            records::Messages::default(),
             &mut records::Position::default(),
             "",
             |_| Ok(input.next().map(Event::Key)),
@@ -1921,7 +2089,7 @@ mod tests {
             &mut terminal,
             "DETAIL",
             Ok(&data),
-            None,
+            records::Messages::default(),
             &mut position,
             "",
             |_| Ok(input.next()),
@@ -1941,7 +2109,7 @@ mod tests {
             &mut terminal,
             "DETAIL",
             Ok(&refreshed),
-            None,
+            records::Messages::default(),
             &mut position,
             "",
             keys([KeyCode::Esc]),
@@ -2422,7 +2590,7 @@ mod tests {
                     &mut terminal,
                     "OTHER",
                     result,
-                    None,
+                    records::Messages::default(),
                     &mut records::Position::default(),
                     "",
                     finite_keys([back])
@@ -2469,7 +2637,7 @@ mod tests {
                 &mut terminal,
                 "DETAIL",
                 Ok(&data),
-                None,
+                records::Messages::default(),
                 &mut records::Position::default(),
                 "",
                 |_| {
@@ -2513,7 +2681,7 @@ mod tests {
             &mut terminal,
             "DETAIL",
             Ok(&data),
-            None,
+            records::Messages::default(),
             &mut records::Position::default(),
             "",
             keys([KeyCode::Esc]),
@@ -2525,7 +2693,7 @@ mod tests {
             &mut terminal,
             "DETAIL",
             Ok(&data),
-            None,
+            records::Messages::default(),
             &mut records::Position::default(),
             "",
             keys([
@@ -2569,7 +2737,7 @@ mod tests {
             &mut terminal,
             "DETAIL",
             Ok(&data),
-            None,
+            records::Messages::default(),
             &mut records::Position::default(),
             "",
             |timeout| {
@@ -2603,7 +2771,7 @@ mod tests {
                 &mut terminal,
                 "DETAIL",
                 Ok(&data),
-                None,
+                records::Messages::default(),
                 &mut records::Position::default(),
                 "",
                 finite_keys(buttons),
@@ -2791,7 +2959,7 @@ mod tests {
                 &mut terminal,
                 "DETAIL",
                 data,
-                None,
+                records::Messages::default(),
                 &mut records::Position::default(),
                 "",
                 finite_keys([KeyCode::Char('h')]),
@@ -3086,7 +3254,7 @@ mod tests {
             &mut terminal,
             "DETAIL",
             Err("Ошибка API"),
-            None,
+            records::Messages::default(),
             &mut position,
             "",
             |_| {
