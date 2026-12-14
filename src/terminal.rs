@@ -214,19 +214,22 @@ where
                     .replace(char::is_control, " "),
             ),
         };
+        let default_view = data.iter().enumerate().find(|(_, view)| view.is_default);
         let mut views = List::new(data.iter().collect());
         if let Some(position) = position {
             views.restore(position);
-        } else if let Some(index) = data.iter().position(|view| view.is_default) {
+        } else if let Some((index, _)) = default_view {
             views.state.select(Some(index));
         }
         views.status = status;
         let initial_query = view_short_name.take();
         let mut initial_view = initial_query.and_then(|query| views.open_initial(query));
-        if opening
-            && let [view] = data.as_slice()
-            && (initial_query.is_none() || initial_view.is_some())
-        {
+        let direct_view = match data.as_slice() {
+            [view] if initial_query.is_none() || initial_view.is_some() => Some(view),
+            _ if filter.is_some() && initial_query.is_none() => default_view.map(|(_, view)| view),
+            _ => None,
+        };
+        if opening && let Some(view) = direct_view {
             return show_records(terminal, session, class_id, view, filter, read_event).await;
         }
         loop {
@@ -1357,8 +1360,14 @@ mod tests {
         ),
     ];
     const REFERENCE_TARGET_VIEW: &str = r#"<View ID="43" ShortName="LINK" Name="Связанный объект" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>"#;
+    const REFERENCE_OTHER_VIEW: &str = r#"<View ID="44" ShortName="OTHER" Name="Другое" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>"#;
     const REFERENCE_TARGET_COLUMNS: &str = r#"<Response><Columns><Column Name="Value" Position="1" IsInvisible="0" Width="12" Align="1" Qual="" Alias="" Base="STRING" IsSizeable="1" AbilityPerformOperation="false"/></Columns></Response>"#;
     const REFERENCE_TARGET_ROWS: &str = r#"<Response><ViewData><Row><RowItem ColumnName="C_1" Value="Object found"/></Row></ViewData></Response>"#;
+
+    fn reference_views_with_default() -> String {
+        let default = REFERENCE_TARGET_VIEW.replace(r#"IsDefault="0""#, r#"IsDefault="1""#);
+        format!("<Response><Views>{REFERENCE_OTHER_VIEW}{default}</Views></Response>")
+    }
 
     #[tokio::test]
     async fn record_count_uses_the_view_filter() {
@@ -1538,12 +1547,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collection_reference_preserves_the_filter_on_refresh_and_the_source_cell_on_back() {
+    async fn collection_reference_opens_the_default_view_and_preserves_navigation() {
         let columns = REFERENCE_SOURCE[1].replacen(r#"Base="STRING""#, r#"Base="COLLECTION""#, 1);
         let rows = REFERENCE_SOURCE[2].replace("00123", "items-123");
-        let target_views = format!(
-            r#"<Response><Views><View ID="44" ShortName="OTHER" Name="Другое" IsDefault="1" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>{REFERENCE_TARGET_VIEW}</Views></Response>"#
-        );
+        let target_views = reference_views_with_default();
         let (_, output, requests) = open_views_recording_requests(
             [
                 REFERENCE_SOURCE[0],
@@ -1555,23 +1562,19 @@ mod tests {
                 REFERENCE_TARGET_COLUMNS,
                 REFERENCE_TARGET_ROWS,
                 target_views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
             ],
-            [
-                KeyCode::Down,
-                KeyCode::Right,
-                KeyCode::Enter,
-                KeyCode::Down,
-                KeyCode::Enter,
-            ]
-            .map(key_event)
-            .into_iter()
-            .chain([refresh_event()])
-            .chain([KeyCode::Esc, KeyCode::Esc, KeyCode::Enter].map(key_event)),
+            [KeyCode::Down, KeyCode::Right, KeyCode::Enter]
+                .map(key_event)
+                .into_iter()
+                .chain([refresh_event()])
+                .chain([KeyCode::Esc, KeyCode::Enter].map(key_event)),
         )
         .await;
 
-        assert_eq!(requests.len(), 9, "{output}");
-        for request in [&requests[5], &requests[7]] {
+        assert_eq!(requests.len(), 11, "{output}");
+        for request in [&requests[5], &requests[7], &requests[10]] {
             assert!(request.contains(r#"ClassID="TARGET""#));
             assert!(request.contains(r#"ViewShortName="LINK""#));
             assert!(request.contains(r#"<CollectionFilter CollectionID="items-123"/>"#));
@@ -1618,8 +1621,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reference_opens_a_sole_view_after_retrying_the_view_list() {
-        let target_views = format!("<Response><Views>{REFERENCE_TARGET_VIEW}</Views></Response>");
+    async fn reference_opens_the_default_view_after_retrying_the_view_list() {
+        let target_views = reference_views_with_default();
         let (_, output, requests) = open_views_recording_requests(
             REFERENCE_SOURCE.into_iter().chain([
                 "<Response><ViewData/></Response>",
@@ -1635,14 +1638,15 @@ mod tests {
         .await;
 
         assert_eq!(requests.len(), 7, "{output}");
+        assert!(requests[6].contains(r#"ViewShortName="LINK""#));
         assert!(requests[6].contains(r#"<ObjectFilter ObjectID="123""#));
         assert!(output.contains("Object found"), "{output}");
     }
 
     #[tokio::test]
-    async fn reference_preserves_the_filter_on_refresh_and_the_source_cell_on_back() {
+    async fn reference_uses_the_picker_when_no_view_is_default() {
         let target_views = format!(
-            r#"<Response><Views><View ID="44" ShortName="OTHER" Name="Другое" IsDefault="1" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>{REFERENCE_TARGET_VIEW}</Views></Response>"#
+            "<Response><Views>{REFERENCE_OTHER_VIEW}{REFERENCE_TARGET_VIEW}</Views></Response>"
         );
         let (_, output, requests) = open_views_recording_requests(
             REFERENCE_SOURCE.into_iter().chain([
@@ -1675,6 +1679,26 @@ mod tests {
         }
         assert_eq!(requests[8], requests[3]);
         assert!(output.contains("Связанный объект"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn reference_opens_the_default_view_on_enter() {
+        let target_views = reference_views_with_default();
+        let (_, output, requests) = open_views_recording_requests(
+            REFERENCE_SOURCE.into_iter().chain([
+                target_views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+            ]),
+            [KeyCode::Down, KeyCode::Right, KeyCode::Enter].map(key_event),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 6, "{output}");
+        assert!(requests[5].contains(r#"ClassID="TARGET""#));
+        assert!(requests[5].contains(r#"ViewShortName="LINK""#));
+        assert!(requests[5].contains(r#"<ObjectFilter ObjectID="123""#));
+        assert!(output.contains("Object found"), "{output}");
     }
 
     async fn open_views_with_keys<const N: usize, const K: usize>(
