@@ -256,9 +256,9 @@ where
             continue;
         }
         match key.code {
-            KeyCode::Char('n')
+            KeyCode::Char('n' | 'N' | 'т' | 'Т')
                 if key.kind == KeyEventKind::Press
-                    && key.modifiers == KeyModifiers::NONE
+                    && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
                     && let Ok((_, grid)) = &grid =>
             {
                 *position = grid.position();

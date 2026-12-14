@@ -1365,20 +1365,35 @@ mod tests {
         let count = KeyCode::Char('n');
         let empty_rows = "<Response><ViewData/></Response>";
         let zero = r#"<Response><CountCancelable Value="0"/></Response>"#;
-        let (_, output, requests) = open_views_recording_requests(
-            [REFERENCE_SOURCE[0], REFERENCE_SOURCE[1], empty_rows, zero],
-            [count].map(key_event),
-        )
-        .await;
+        for (ch, modifiers) in [
+            ('n', KeyModifiers::NONE),
+            ('N', KeyModifiers::NONE),
+            ('N', KeyModifiers::SHIFT),
+            ('n', KeyModifiers::SHIFT),
+            ('т', KeyModifiers::NONE),
+            ('Т', KeyModifiers::NONE),
+            ('Т', KeyModifiers::SHIFT),
+            ('т', KeyModifiers::SHIFT),
+        ] {
+            let (_, output, requests) = open_views_recording_requests(
+                [REFERENCE_SOURCE[0], REFERENCE_SOURCE[1], empty_rows, zero],
+                [Event::Key(KeyEvent::new(KeyCode::Char(ch), modifiers))],
+            )
+            .await;
 
-        assert_eq!(requests.len(), 4, "n should send a count request");
-        assert!(requests[3].contains("ViewDataCountGetCancelable"));
-        assert!(requests[3].contains(r#"SessionID="sess""#));
-        assert!(requests[3].contains(r#"ClassID="ACCOUNT""#));
-        assert!(requests[3].contains(r#"ViewShortName="SOURCE""#));
-        assert!(!requests[3].contains("Filter"));
-        assert!(!requests[3].contains("RowsLimit"));
-        assert!(output.contains("Количество записей: 0"), "{output}");
+            assert_eq!(
+                requests.len(),
+                4,
+                "{ch} with {modifiers:?} should send a count request"
+            );
+            assert!(requests[3].contains("ViewDataCountGetCancelable"));
+            assert!(requests[3].contains(r#"SessionID="sess""#));
+            assert!(requests[3].contains(r#"ClassID="ACCOUNT""#));
+            assert!(requests[3].contains(r#"ViewShortName="SOURCE""#));
+            assert!(!requests[3].contains("Filter"));
+            assert!(!requests[3].contains("RowsLimit"));
+            assert!(output.contains("Количество записей: 0"), "{output}");
+        }
 
         let target_views = format!("<Response><Views>{REFERENCE_TARGET_VIEW}</Views></Response>");
         let collection_columns =
