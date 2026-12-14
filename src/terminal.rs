@@ -1341,6 +1341,18 @@ mod tests {
     const REFERENCE_TARGET_ROWS: &str = r#"<Response><ViewData><Row><RowItem ColumnName="C_1" Value="Object found"/></Row></ViewData></Response>"#;
 
     #[tokio::test]
+    async fn record_value_popup_opens_for_an_unusable_reference() {
+        let (_, output, requests) = open_views_recording_requests(
+            REFERENCE_SOURCE,
+            [KeyCode::Right, KeyCode::Enter].map(key_event),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 3, "{output}");
+        assert!(output.contains("┌ Link ─"), "{output}");
+    }
+
+    #[tokio::test]
     async fn collection_reference_opens_a_sole_view_with_the_original_id() {
         let columns = REFERENCE_SOURCE[1].replacen(r#"Base="STRING""#, r#"Base="COLLECTION""#, 1);
         let rows = REFERENCE_SOURCE[2].replace("invalid", "   ");
@@ -1357,6 +1369,7 @@ mod tests {
             [
                 KeyCode::Right,
                 KeyCode::Enter,
+                KeyCode::Esc,
                 KeyCode::Down,
                 KeyCode::Enter,
             ]
@@ -1434,9 +1447,11 @@ mod tests {
             [
                 KeyCode::Right,
                 KeyCode::Enter,
+                KeyCode::Char('q'),
                 KeyCode::Down,
                 KeyCode::Left,
                 KeyCode::Enter,
+                KeyCode::Esc,
                 KeyCode::Right,
                 KeyCode::Char('I'),
                 KeyCode::Enter,
@@ -2567,6 +2582,51 @@ mod tests {
         assert!(text.contains("A12345678901234567890123"), "{text}");
         assert!(!text.contains('B'), "{text}");
         assert!(text.contains("123456789012345678901234"), "{text}");
+    }
+
+    #[test]
+    fn record_value_popup_preserves_line_breaks_and_scrolls_wrapped_text() {
+        let data = ViewRecords {
+            columns: Vec::new(),
+            headers: vec!["Note".into()],
+            rows: vec![record(vec!["first\r\n\r\n0123456789abcdef\nlast".into()])],
+        };
+        for (buttons, expected) in [
+            (vec![KeyCode::Enter], ["first", "", "0123456789"]),
+            (
+                vec![KeyCode::Enter, KeyCode::Down, KeyCode::Down, KeyCode::Down],
+                ["0123456789", "abcdef", "last"],
+            ),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(12, 5)).unwrap();
+            let result = records::browse(
+                &mut terminal,
+                "DETAIL",
+                Ok(&data),
+                None,
+                &mut records::Position::default(),
+                "",
+                finite_keys(buttons),
+            );
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
+            let buffer = terminal.backend().buffer();
+            let lines: Vec<_> = buffer
+                .content
+                .chunks(12)
+                .skip(1)
+                .take(3)
+                .map(|row| {
+                    row[1..11]
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .collect::<String>()
+                })
+                .collect();
+            assert_eq!(
+                lines.iter().map(|line| line.trim_end()).collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     fn view(short_name: &str, name: &str) -> as2mca_api::responses::View {

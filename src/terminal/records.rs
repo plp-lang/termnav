@@ -67,7 +67,7 @@ where
             Grid::new(&records.headers, &records.rows, position),
         )
     });
-    let mut popup: Option<help::Popup> = None;
+    let mut popup: Option<help::Popup<'_>> = None;
     let mut details: Option<info::Table> = None;
     let mut export: Option<export_dialog::Dialog> = None;
     let mut exit = ExitConfirmation::default();
@@ -252,11 +252,19 @@ where
                 if key.kind == KeyEventKind::Press
                     && key.modifiers == KeyModifiers::NONE
                     && let Ok((records, grid)) = &grid
-                    && let Some(row) = grid.state.selected()
-                    && let Some((class_id, filter)) = records.reference_at(row, grid.column) =>
+                    && let Some(row) = grid.state.selected() =>
             {
-                *position = grid.position();
-                return Ok(Action::OpenReference { class_id, filter });
+                if let Some((class_id, filter)) = records.reference_at(row, grid.column) {
+                    *position = grid.position();
+                    return Ok(Action::OpenReference { class_id, filter });
+                }
+                if let Some((title, value)) = records
+                    .headers
+                    .get(grid.column)
+                    .zip(records.rows[row].cells.get(grid.column))
+                {
+                    popup = Some(help::Popup::value(title, value));
+                }
             }
             _ if back_key(key) => return Ok(Action::Back),
             _ if refresh_key(key) => {

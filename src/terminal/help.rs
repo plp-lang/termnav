@@ -8,6 +8,7 @@ use ratatui::{
 };
 
 use super::{back_key, refresh_key};
+use crate::names::single_line;
 
 pub(super) const HINT: &str = "h — горячие клавиши";
 
@@ -116,7 +117,7 @@ impl Page {
             Self::Records => &[&[
                 "↑/↓ — Выбрать запись",
                 "←/→ — Выбрать колонку",
-                "Enter — Открыть связанный объект или коллекцию",
+                "Enter — Открыть ссылку, коллекцию или значение",
                 "I — Инспектор колонок",
                 "e — Экспортировать записи",
                 "Esc или q — Вернуться к списку представлений",
@@ -137,14 +138,29 @@ impl Page {
     }
 }
 
-pub(super) struct Popup {
-    page: Page,
+enum Content<'a> {
+    Shortcuts(Page),
+    Value { title: &'a str, value: &'a str },
+}
+
+pub(super) struct Popup<'a> {
+    content: Content<'a>,
     scroll: usize,
 }
 
-impl Popup {
+impl<'a> Popup<'a> {
     pub(super) fn new(page: Page) -> Self {
-        Self { page, scroll: 0 }
+        Self {
+            content: Content::Shortcuts(page),
+            scroll: 0,
+        }
+    }
+
+    pub(super) fn value(title: &'a str, value: &'a str) -> Self {
+        Self {
+            content: Content::Value { title, value },
+            scroll: 0,
+        }
     }
 
     pub(super) fn opens(key: KeyEvent) -> bool {
@@ -160,7 +176,7 @@ impl Popup {
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> bool {
-        if Self::opens(key) || back_key(key) {
+        if back_key(key) || (matches!(self.content, Content::Shortcuts(_)) && Self::opens(key)) {
             return true;
         }
         match key.code {
@@ -179,8 +195,18 @@ impl Popup {
         let width = area.width.min(64);
         let bordered = area.height >= 3 && width >= 3;
         let border = if bordered { 2 } else { 0 };
-        let lines = wrap_shortcuts(self.page.shortcuts(), width - border);
-        let height = (lines.len() as u16 + border).min(area.height);
+        let (title, lines) = match &self.content {
+            Content::Shortcuts(page) => (
+                Line::raw(" Горячие клавиши "),
+                wrap_shortcuts(page.shortcuts(), width - border),
+            ),
+            Content::Value { title, value } => (
+                Line::raw(format!(" {} ", single_line(title))),
+                wrap_value(value, width - border),
+            ),
+        };
+        let visible = lines.len().min(usize::from(area.height - border));
+        let height = visible as u16 + border;
         let popup = Rect::new(
             area.x + (area.width - width) / 2,
             area.y + (area.height - height) / 2,
@@ -189,7 +215,6 @@ impl Popup {
         );
 
         frame.render_widget(Clear, popup);
-        let visible = usize::from(height - border);
         let max_scroll = lines.len().saturating_sub(visible);
         self.scroll = self.scroll.min(max_scroll);
         let paragraph = Paragraph::new(
@@ -200,7 +225,7 @@ impl Popup {
                 .collect::<Vec<_>>(),
         );
         if bordered {
-            let mut block = Block::bordered().title(" Горячие клавиши ");
+            let mut block = Block::bordered().title(title);
             if max_scroll > 0 {
                 block = block.title_bottom(" ↑/↓ — прокрутка ");
             }
@@ -209,6 +234,35 @@ impl Popup {
             frame.render_widget(paragraph, popup);
         }
     }
+}
+
+fn wrap_value(value: &str, width: u16) -> Vec<Line<'_>> {
+    let width = usize::from(width);
+    let mut lines = Vec::new();
+    // Unlike str::lines(), split also keeps an empty final line.
+    for source_line in value.split('\n') {
+        let span = Span::raw(single_line(
+            source_line.strip_suffix('\r').unwrap_or(source_line),
+        ));
+        if span.width() <= width {
+            lines.push(Line::from(span));
+            continue;
+        }
+
+        let mut line = String::new();
+        let mut used = 0;
+        for grapheme in span.styled_graphemes(Style::default()) {
+            let columns = Span::raw(grapheme.symbol).width();
+            if used > 0 && used + columns > width {
+                lines.push(Line::raw(std::mem::take(&mut line)));
+                used = 0;
+            }
+            line.push_str(grapheme.symbol);
+            used += columns;
+        }
+        lines.push(Line::raw(line));
+    }
+    lines
 }
 
 fn wrap_shortcuts(shortcuts: impl Iterator<Item = &'static str>, width: u16) -> Vec<Line<'static>> {
