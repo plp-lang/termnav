@@ -3,7 +3,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use as2mca_api::requests::ObjectFilter;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame, Terminal,
@@ -20,7 +19,10 @@ use super::{
     export_dialog, help, info, interrupted, move_selection, refresh_key, render_footer,
     render_scrolling_cell,
 };
-use crate::{names::single_line, view_records::ViewRecords};
+use crate::{
+    names::single_line,
+    view_records::{ReferenceFilter, ViewRecords},
+};
 
 const MAX_COLUMN_WIDTH: usize = 24;
 const GRID_AXIS_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
@@ -28,13 +30,13 @@ const SELECTED_CELL_STYLE: Style =
     GRID_AXIS_STYLE.add_modifier(Modifier::REVERSED.union(Modifier::UNDERLINED));
 const RECORDS_HINT: &str = "e — экспорт · h — горячие клавиши";
 
-pub(super) enum Action {
+pub(super) enum Action<'a> {
     Back,
     Quit,
     Refresh,
     OpenReference {
-        class_id: String,
-        object_filter: ObjectFilter,
+        class_id: &'a str,
+        filter: ReferenceFilter<'a>,
     },
 }
 
@@ -46,15 +48,15 @@ pub(super) struct Position {
     first_column: usize,
 }
 
-pub(super) fn browse<B: Backend>(
+pub(super) fn browse<'a, B: Backend>(
     terminal: &mut Terminal<B>,
     title: &str,
-    records: Result<&ViewRecords, &str>,
+    records: Result<&'a ViewRecords, &str>,
     status: Option<&str>,
     position: &mut Position,
     connection: &str,
     mut read_event: impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
-) -> io::Result<Action>
+) -> io::Result<Action<'a>>
 where
     B::Error: Send + Sync + 'static,
 {
@@ -251,14 +253,10 @@ where
                     && key.modifiers == KeyModifiers::NONE
                     && let Ok((records, grid)) = &grid
                     && let Some(row) = grid.state.selected()
-                    && let Some((class_id, object_filter)) =
-                        records.reference_at(row, grid.column) =>
+                    && let Some((class_id, filter)) = records.reference_at(row, grid.column) =>
             {
                 *position = grid.position();
-                return Ok(Action::OpenReference {
-                    class_id: class_id.to_owned(),
-                    object_filter,
-                });
+                return Ok(Action::OpenReference { class_id, filter });
             }
             _ if back_key(key) => return Ok(Action::Back),
             _ if refresh_key(key) => {

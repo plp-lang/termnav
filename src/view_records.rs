@@ -3,8 +3,8 @@ use std::io::{self, Write};
 use as2mca_api::{
     client::Client,
     error::Error as ApiError,
-    requests::{ObjectFilter, ViewDataGetCancelable},
-    responses::{Column, Invisible, Row, RowItem, View},
+    requests::{CollectionFilter, ObjectFilter, ViewDataGetCancelable},
+    responses::{Column, ColumnBase, Invisible, Row, RowItem, View},
 };
 use thiserror::Error;
 
@@ -27,6 +27,12 @@ impl AsRef<[String]> for ViewRecord {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ReferenceFilter<'a> {
+    Object(ObjectFilter),
+    Collection(CollectionFilter<'a>),
+}
+
 #[derive(Debug, Error)]
 pub(crate) enum Error {
     #[error("Не удалось загрузить колонки представления: {0}")]
@@ -41,12 +47,17 @@ pub(crate) async fn load(
     class_id: &str,
     view: &View,
     rows_limit: i64,
-    object_filter: Option<ObjectFilter>,
+    filter: Option<ReferenceFilter<'_>>,
 ) -> Result<ViewRecords, Error> {
     let columns = client
         .view_columns_get(session_id, view.id)
         .await
         .map_err(Error::Columns)?;
+    let (object_filter, collection_filter) = match filter {
+        Some(ReferenceFilter::Object(filter)) => (Some(filter), None),
+        Some(ReferenceFilter::Collection(filter)) => (None, Some(filter)),
+        None => (None, None),
+    };
     let rows = client
         .view_data_get_cancelable(&ViewDataGetCancelable {
             session_id,
@@ -54,6 +65,7 @@ pub(crate) async fn load(
             view_short_name: &view.short_name,
             rows_limit: Some(rows_limit),
             object_filter,
+            collection_filter,
             ..Default::default()
         })
         .await
@@ -98,7 +110,11 @@ impl ViewRecords {
         }
     }
 
-    pub(crate) fn reference_at(&self, row: usize, column: usize) -> Option<(&str, ObjectFilter)> {
+    pub(crate) fn reference_at(
+        &self,
+        row: usize,
+        column: usize,
+    ) -> Option<(&str, ReferenceFilter<'_>)> {
         let record = self.rows.get(row)?;
         let metadata = self
             .columns
@@ -117,8 +133,19 @@ impl ViewRecords {
                 .and_then(|ordinal| ordinal.parse::<usize>().ok())
                 == Some(column + 1)
         })?;
-        let object_id = reference.value.trim().parse().ok()?;
-        Some((class_id, ObjectFilter { object_id }))
+        let value = reference.value.trim();
+        let filter = if metadata.base == ColumnBase::Collection {
+            if value.is_empty() {
+                return None;
+            }
+            ReferenceFilter::Collection(CollectionFilter {
+                collection_id: &reference.value,
+            })
+        } else {
+            let object_id = value.parse().ok()?;
+            ReferenceFilter::Object(ObjectFilter { object_id })
+        };
+        Some((class_id, filter))
     }
 
     pub(crate) fn write_tsv(&self, mut output: impl Write) -> io::Result<()> {

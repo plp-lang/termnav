@@ -6,7 +6,6 @@ use std::{
 
 use as2mca_api::{
     client::Client,
-    requests::ObjectFilter,
     responses::{Class, View},
 };
 use crossterm::{
@@ -27,7 +26,7 @@ use ratatui::{
 use crate::{
     classes, load_classes,
     names::{self, Named},
-    view_records,
+    view_records::{self, ReferenceFilter},
 };
 
 use self::exit_confirmation::{ExitConfirmation, KeyAction};
@@ -185,7 +184,7 @@ async fn show_views<B: Backend>(
     session: &Session<'_>,
     class_id: &str,
     mut view_short_name: Option<&str>,
-    object_filter: Option<ObjectFilter>,
+    filter: Option<ReferenceFilter<'_>>,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Navigation>
 where
@@ -204,7 +203,7 @@ where
     let mut data = Vec::new();
     let mut position = None;
     loop {
-        let opening = position.is_none() || (object_filter.is_some() && data.is_empty());
+        let opening = position.is_none() || (filter.is_some() && data.is_empty());
         let status = match session.client.class_views_get(session.id, class_id).await {
             Ok(fresh) => {
                 data = fresh;
@@ -228,8 +227,7 @@ where
             && let [view] = data.as_slice()
             && (initial_query.is_none() || initial_view.is_some())
         {
-            return show_records(terminal, session, class_id, view, object_filter, read_event)
-                .await;
+            return show_records(terminal, session, class_id, view, filter, read_event).await;
         }
         loop {
             let action = match initial_view.take() {
@@ -245,8 +243,7 @@ where
             match action {
                 ListAction::Open(view) => {
                     if matches!(
-                        show_records(terminal, session, class_id, view, object_filter, read_event)
-                            .await?,
+                        show_records(terminal, session, class_id, view, filter, read_event).await?,
                         Navigation::Quit
                     ) {
                         return Ok(Navigation::Quit);
@@ -268,7 +265,7 @@ async fn show_records<B: Backend>(
     session: &Session<'_>,
     class_id: &str,
     view: &View,
-    object_filter: Option<ObjectFilter>,
+    filter: Option<ReferenceFilter<'_>>,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Navigation>
 where
@@ -289,7 +286,7 @@ where
             class_id,
             view,
             session.rows_limit,
-            object_filter,
+            filter,
         )
         .await
         {
@@ -313,17 +310,14 @@ where
                 records::Action::Refresh => break,
                 records::Action::Back => return Ok(Navigation::Back),
                 records::Action::Quit => return Ok(Navigation::Quit),
-                records::Action::OpenReference {
-                    class_id,
-                    object_filter,
-                } => {
+                records::Action::OpenReference { class_id, filter } => {
                     if matches!(
                         Box::pin(show_views(
                             terminal,
                             session,
-                            &class_id,
+                            class_id,
                             None,
-                            Some(object_filter),
+                            Some(filter),
                             read_event,
                         ))
                         .await?,
@@ -1345,6 +1339,88 @@ mod tests {
     const REFERENCE_TARGET_VIEW: &str = r#"<View ID="43" ShortName="LINK" Name="Связанный объект" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>"#;
     const REFERENCE_TARGET_COLUMNS: &str = r#"<Response><Columns><Column Name="Value" Position="1" IsInvisible="0" Width="12" Align="1" Qual="" Alias="" Base="STRING" IsSizeable="1" AbilityPerformOperation="false"/></Columns></Response>"#;
     const REFERENCE_TARGET_ROWS: &str = r#"<Response><ViewData><Row><RowItem ColumnName="C_1" Value="Object found"/></Row></ViewData></Response>"#;
+
+    #[tokio::test]
+    async fn collection_reference_opens_a_sole_view_with_the_original_id() {
+        let columns = REFERENCE_SOURCE[1].replacen(r#"Base="STRING""#, r#"Base="COLLECTION""#, 1);
+        let rows = REFERENCE_SOURCE[2].replace("invalid", "   ");
+        let target_views = format!("<Response><Views>{REFERENCE_TARGET_VIEW}</Views></Response>");
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                columns.as_str(),
+                rows.as_str(),
+                target_views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+            ],
+            [
+                KeyCode::Right,
+                KeyCode::Enter,
+                KeyCode::Down,
+                KeyCode::Enter,
+            ]
+            .map(key_event),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 6, "{output}");
+        assert!(!requests[2].contains("CollectionFilter"));
+        assert!(requests[3].contains(r#"ClassID="TARGET""#));
+        assert!(requests[5].contains(r#"ClassID="TARGET""#));
+        assert!(requests[5].contains(r#"ViewShortName="LINK""#));
+        assert!(
+            requests[5].contains(r#"<CollectionFilter CollectionID="00123"/>"#),
+            "{}",
+            requests[5]
+        );
+        assert!(!requests[5].contains("ObjectFilter"));
+        assert!(output.contains("Object found"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn collection_reference_preserves_the_filter_on_refresh_and_the_source_cell_on_back() {
+        let columns = REFERENCE_SOURCE[1].replacen(r#"Base="STRING""#, r#"Base="COLLECTION""#, 1);
+        let rows = REFERENCE_SOURCE[2].replace("00123", "items-123");
+        let target_views = format!(
+            r#"<Response><Views><View ID="44" ShortName="OTHER" Name="Другое" IsDefault="1" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>{REFERENCE_TARGET_VIEW}</Views></Response>"#
+        );
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                columns.as_str(),
+                rows.as_str(),
+                target_views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+                target_views.as_str(),
+            ],
+            [
+                KeyCode::Down,
+                KeyCode::Right,
+                KeyCode::Enter,
+                KeyCode::Down,
+                KeyCode::Enter,
+            ]
+            .map(key_event)
+            .into_iter()
+            .chain([refresh_event()])
+            .chain([KeyCode::Esc, KeyCode::Esc, KeyCode::Enter].map(key_event)),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 9, "{output}");
+        for request in [&requests[5], &requests[7]] {
+            assert!(request.contains(r#"ClassID="TARGET""#));
+            assert!(request.contains(r#"ViewShortName="LINK""#));
+            assert!(request.contains(r#"<CollectionFilter CollectionID="items-123"/>"#));
+            assert!(!request.contains("ObjectFilter"));
+        }
+        assert_eq!(requests[8], requests[3]);
+        assert!(output.contains("Связанный объект"), "{output}");
+    }
 
     #[tokio::test]
     async fn reference_opens_a_sole_view_with_the_selected_object() {
