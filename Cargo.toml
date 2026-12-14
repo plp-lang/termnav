@@ -5,11 +5,11 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-as2mca-api = "0.3"
+as2mca-api = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.29"
 csv = "1"
-quick-xml = "0.41"
+quick-xml = "0.42"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
 rpassword = "7"
 serde = { version = "1", features = ["derive"] }
