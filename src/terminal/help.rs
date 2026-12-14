@@ -15,6 +15,7 @@ pub(super) const HINT: &str = "h — горячие клавиши";
 pub(super) struct KeyRepeats {
     help_down: bool,
     info_down: bool,
+    enter_down: bool,
     escape_down: bool,
     refresh_down: bool,
     overwrite_down: bool,
@@ -35,6 +36,7 @@ impl KeyRepeats {
         let down = match key.code {
             KeyCode::Char('h' | 'H' | 'р' | 'Р') => &mut self.help_down,
             KeyCode::Char('i' | 'I' | 'ш' | 'Ш') => &mut self.info_down,
+            KeyCode::Enter => &mut self.enter_down,
             KeyCode::Esc => &mut self.escape_down,
             KeyCode::Char('r' | 'R' | 'к' | 'К')
                 if refresh_key(key) || key.kind == KeyEventKind::Release =>
@@ -114,6 +116,7 @@ impl Page {
             Self::Records => &[&[
                 "↑/↓ — Выбрать запись",
                 "←/→ — Выбрать колонку",
+                "Enter — Открыть связанный объект",
                 "I — Инспектор колонок",
                 "e — Экспортировать записи",
                 "Esc или q — Вернуться к списку представлений",

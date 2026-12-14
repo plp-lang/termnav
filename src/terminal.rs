@@ -6,6 +6,7 @@ use std::{
 
 use as2mca_api::{
     client::Client,
+    requests::ObjectFilter,
     responses::{Class, View},
 };
 use crossterm::{
@@ -141,8 +142,9 @@ pub(crate) async fn show_classes(
                             show_views(
                                 &mut terminal,
                                 &session,
-                                class,
+                                &class.id,
                                 initial_view_name,
+                                None,
                                 &mut read_event
                             )
                             .await?,
@@ -181,14 +183,15 @@ struct Session<'a> {
 async fn show_views<B: Backend>(
     terminal: &mut Terminal<B>,
     session: &Session<'_>,
-    class: &Class,
+    class_id: &str,
     mut view_short_name: Option<&str>,
+    object_filter: Option<ObjectFilter>,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Navigation>
 where
     B::Error: Send + Sync + 'static,
 {
-    let [class_name, _] = names::cells(class);
+    let class_name = names::single_line(class_id);
     show_loading(
         terminal,
         &format!("Загрузка представлений: {class_name}"),
@@ -201,7 +204,8 @@ where
     let mut data = Vec::new();
     let mut position = None;
     loop {
-        let status = match session.client.class_views_get(session.id, &class.id).await {
+        let opening = position.is_none() || (object_filter.is_some() && data.is_empty());
+        let status = match session.client.class_views_get(session.id, class_id).await {
             Ok(fresh) => {
                 data = fresh;
                 None
@@ -212,7 +216,6 @@ where
             ),
         };
         let mut views = List::new(data.iter().collect());
-        let opening = position.is_none();
         if let Some(position) = position {
             views.restore(position);
         } else if let Some(index) = data.iter().position(|view| view.is_default) {
@@ -225,7 +228,8 @@ where
             && let [view] = data.as_slice()
             && (initial_query.is_none() || initial_view.is_some())
         {
-            return show_records(terminal, session, &class.id, view, read_event).await;
+            return show_records(terminal, session, class_id, view, object_filter, read_event)
+                .await;
         }
         loop {
             let action = match initial_view.take() {
@@ -241,7 +245,8 @@ where
             match action {
                 ListAction::Open(view) => {
                     if matches!(
-                        show_records(terminal, session, &class.id, view, read_event).await?,
+                        show_records(terminal, session, class_id, view, object_filter, read_event)
+                            .await?,
                         Navigation::Quit
                     ) {
                         return Ok(Navigation::Quit);
@@ -263,6 +268,7 @@ async fn show_records<B: Backend>(
     session: &Session<'_>,
     class_id: &str,
     view: &View,
+    object_filter: Option<ObjectFilter>,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Navigation>
 where
@@ -283,6 +289,7 @@ where
             class_id,
             view,
             session.rows_limit,
+            object_filter,
         )
         .await
         {
@@ -293,18 +300,39 @@ where
             Err(error) => Some(error.to_string().replace(char::is_control, " ")),
         };
         let result = data.as_ref().ok_or(error.as_deref().unwrap_or_default());
-        match records::browse(
-            terminal,
-            &view_name,
-            result,
-            error.as_deref(),
-            &mut position,
-            &session.connection,
-            &mut *read_event,
-        )? {
-            records::Action::Refresh => {}
-            records::Action::Back => return Ok(Navigation::Back),
-            records::Action::Quit => return Ok(Navigation::Quit),
+        loop {
+            match records::browse(
+                terminal,
+                &view_name,
+                result,
+                error.as_deref(),
+                &mut position,
+                &session.connection,
+                &mut *read_event,
+            )? {
+                records::Action::Refresh => break,
+                records::Action::Back => return Ok(Navigation::Back),
+                records::Action::Quit => return Ok(Navigation::Quit),
+                records::Action::OpenReference {
+                    class_id,
+                    object_filter,
+                } => {
+                    if matches!(
+                        Box::pin(show_views(
+                            terminal,
+                            session,
+                            &class_id,
+                            None,
+                            Some(object_filter),
+                            read_event,
+                        ))
+                        .await?,
+                        Navigation::Quit
+                    ) {
+                        return Ok(Navigation::Quit);
+                    }
+                }
+            }
         }
     }
 }
@@ -980,7 +1008,7 @@ where
                 list.editing = true;
                 continue;
             }
-            (KeyCode::Enter, _) => {
+            (KeyCode::Enter, _) if key.kind == KeyEventKind::Press => {
                 if let Some(index) = list.state.selected() {
                     list.editing = false;
                     return Ok(ListAction::Open(list.visible[index]));
@@ -1298,19 +1326,145 @@ mod tests {
         assert!(help.contains("I, Esc или q — Закрыть инспектор"), "{help}");
     }
 
+    const REFERENCE_SOURCE: [&str; 3] = [
+        r#"<Response><Views><View ID="42" ShortName="SOURCE" Name="Источник" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/></Views></Response>"#,
+        concat!(
+            "<Response><Columns>",
+            r#"<Column Name="Link" Position="9" IsInvisible="0" TargetClassID="TARGET" Width="12" Align="1" Qual="" Alias="" Base="STRING" IsSizeable="1" AbilityPerformOperation="false"/>"#,
+            r#"<Column Name="Hidden" Position="1" IsInvisible="2" TargetClassID="HIDDEN" Width="12" Align="1" Qual="" Alias="" Base="STRING" IsSizeable="1" AbilityPerformOperation="false"/>"#,
+            r#"<Column Name="Text" Position="3" IsInvisible="0" Width="12" Align="1" Qual="" Alias="" Base="STRING" IsSizeable="1" AbilityPerformOperation="false"/>"#,
+            "</Columns></Response>",
+        ),
+        concat!(
+            "<Response><ViewData>",
+            r#"<Row><RowItem ColumnName="REF2" Value="invalid"/></Row>"#,
+            r#"<Row><RowItem ColumnName="REF1" Value="999"/><RowItem ColumnName="REF2" Value="00123"/><RowItem ColumnName="C_2" Value="Link text"/></Row>"#,
+            "</ViewData></Response>",
+        ),
+    ];
+    const REFERENCE_TARGET_VIEW: &str = r#"<View ID="43" ShortName="LINK" Name="Связанный объект" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>"#;
+    const REFERENCE_TARGET_COLUMNS: &str = r#"<Response><Columns><Column Name="Value" Position="1" IsInvisible="0" Width="12" Align="1" Qual="" Alias="" Base="STRING" IsSizeable="1" AbilityPerformOperation="false"/></Columns></Response>"#;
+    const REFERENCE_TARGET_ROWS: &str = r#"<Response><ViewData><Row><RowItem ColumnName="C_1" Value="Object found"/></Row></ViewData></Response>"#;
+
+    #[tokio::test]
+    async fn reference_opens_a_sole_view_with_the_selected_object() {
+        let target_views = format!("<Response><Views>{REFERENCE_TARGET_VIEW}</Views></Response>");
+        let (_, output, requests) = open_views_recording_requests(
+            REFERENCE_SOURCE.into_iter().chain([
+                target_views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+            ]),
+            [
+                KeyCode::Right,
+                KeyCode::Enter,
+                KeyCode::Down,
+                KeyCode::Left,
+                KeyCode::Enter,
+                KeyCode::Right,
+                KeyCode::Char('I'),
+                KeyCode::Enter,
+                KeyCode::Esc,
+                KeyCode::Enter,
+            ]
+            .map(key_event),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 6, "{output}");
+        assert!(!requests[2].contains("ObjectFilter"));
+        assert!(requests[3].contains(r#"ClassID="TARGET""#));
+        assert!(requests[5].contains(r#"ClassID="TARGET""#));
+        assert!(requests[5].contains(r#"ViewShortName="LINK""#));
+        assert!(requests[5].contains(r#"<ObjectFilter ObjectID="123""#));
+        assert!(output.contains("Object found"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn reference_opens_a_sole_view_after_retrying_the_view_list() {
+        let target_views = format!("<Response><Views>{REFERENCE_TARGET_VIEW}</Views></Response>");
+        let (_, output, requests) = open_views_recording_requests(
+            REFERENCE_SOURCE.into_iter().chain([
+                "<Response><ViewData/></Response>",
+                target_views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+            ]),
+            [KeyCode::Down, KeyCode::Right, KeyCode::Enter]
+                .map(key_event)
+                .into_iter()
+                .chain([refresh_event()]),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 7, "{output}");
+        assert!(requests[6].contains(r#"<ObjectFilter ObjectID="123""#));
+        assert!(output.contains("Object found"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn reference_preserves_the_filter_on_refresh_and_the_source_cell_on_back() {
+        let target_views = format!(
+            r#"<Response><Views><View ID="44" ShortName="OTHER" Name="Другое" IsDefault="1" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/>{REFERENCE_TARGET_VIEW}</Views></Response>"#
+        );
+        let (_, output, requests) = open_views_recording_requests(
+            REFERENCE_SOURCE.into_iter().chain([
+                target_views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+                target_views.as_str(),
+            ]),
+            [
+                KeyCode::Down,
+                KeyCode::Right,
+                KeyCode::Enter,
+                KeyCode::Down,
+                KeyCode::Enter,
+            ]
+            .map(key_event)
+            .into_iter()
+            .chain([refresh_event()])
+            .chain([KeyCode::Esc, KeyCode::Esc, KeyCode::Enter].map(key_event)),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 9, "{output}");
+        for request in [&requests[5], &requests[7]] {
+            assert!(request.contains(r#"ClassID="TARGET""#));
+            assert!(request.contains(r#"ViewShortName="LINK""#));
+            assert!(request.contains(r#"<ObjectFilter ObjectID="123""#));
+        }
+        assert_eq!(requests[8], requests[3]);
+        assert!(output.contains("Связанный объект"), "{output}");
+    }
+
     async fn open_views_with_keys<const N: usize, const K: usize>(
         responses: [&'static str; N],
         input: [KeyCode; K],
     ) -> (io::Result<Navigation>, String) {
+        let (navigation, output, _) =
+            open_views_recording_requests(responses, input.map(key_event)).await;
+        (navigation, output)
+    }
+
+    async fn open_views_recording_requests<'a>(
+        responses: impl IntoIterator<Item = &'a str>,
+        input: impl IntoIterator<Item = Event>,
+    ) -> (io::Result<Navigation>, String, Vec<String>) {
         use std::{
             io::{BufRead, BufReader, Read},
-            net::TcpListener,
+            net::{TcpListener, TcpStream},
             thread,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = Client::new(format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = Client::new(format!("http://{address}/")).unwrap();
+        let responses: Vec<_> = responses.into_iter().map(str::to_owned).collect();
         let server = thread::spawn(move || {
+            let mut requests = Vec::new();
             for response in responses {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
@@ -1318,6 +1472,10 @@ mod tests {
                     .unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut content_length = 0;
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
                 loop {
                     let mut line = String::new();
                     assert_ne!(reader.read_line(&mut line).unwrap(), 0);
@@ -1330,7 +1488,9 @@ mod tests {
                         content_length = value.trim().parse().unwrap();
                     }
                 }
-                reader.read_exact(&mut vec![0; content_length]).unwrap();
+                let mut request = vec![0; content_length];
+                reader.read_exact(&mut request).unwrap();
+                requests.push(String::from_utf8(request).unwrap());
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",
@@ -1338,6 +1498,7 @@ mod tests {
                 )
                 .unwrap();
             }
+            requests
         });
         let session = Session {
             client: &client,
@@ -1348,23 +1509,17 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(240, 8)).unwrap();
         let mut input = input.into_iter();
 
-        let navigation = show_views(
-            &mut terminal,
-            &session,
-            &class("ACCOUNT", "Счета"),
-            None,
-            &mut |_| {
-                input
-                    .next()
-                    .map(key_event)
-                    .map(Some)
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
-            },
-        )
+        let navigation = show_views(&mut terminal, &session, "ACCOUNT", None, None, &mut |_| {
+            input
+                .next()
+                .map(Some)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+        })
         .await;
 
-        server.join().unwrap();
-        (navigation, terminal_text(&terminal))
+        // Unblock accept if navigation ended before sending all expected requests.
+        drop(TcpStream::connect(address));
+        (navigation, terminal_text(&terminal), server.join().unwrap())
     }
 
     #[test]

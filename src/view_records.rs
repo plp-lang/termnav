@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use as2mca_api::{
     client::Client,
     error::Error as ApiError,
-    requests::ViewDataGetCancelable,
+    requests::{ObjectFilter, ViewDataGetCancelable},
     responses::{Column, Invisible, Row, RowItem, View},
 };
 use thiserror::Error;
@@ -41,6 +41,7 @@ pub(crate) async fn load(
     class_id: &str,
     view: &View,
     rows_limit: i64,
+    object_filter: Option<ObjectFilter>,
 ) -> Result<ViewRecords, Error> {
     let columns = client
         .view_columns_get(session_id, view.id)
@@ -52,6 +53,7 @@ pub(crate) async fn load(
             class_id,
             view_short_name: &view.short_name,
             rows_limit: Some(rows_limit),
+            object_filter,
             ..Default::default()
         })
         .await
@@ -94,6 +96,29 @@ impl ViewRecords {
             rows,
             columns,
         }
+    }
+
+    pub(crate) fn reference_at(&self, row: usize, column: usize) -> Option<(&str, ObjectFilter)> {
+        let record = self.rows.get(row)?;
+        let metadata = self
+            .columns
+            .iter()
+            .filter(|column| column.is_invisible == Invisible::Visible)
+            .nth(column)?;
+        let class_id = metadata.target_class_id.as_deref()?;
+        if class_id.trim().is_empty() {
+            return None;
+        }
+
+        // REF ordinals, like C_ ordinals, count only visible columns.
+        let reference = record.items.iter().rfind(|item| {
+            item.column_name
+                .strip_prefix("REF")
+                .and_then(|ordinal| ordinal.parse::<usize>().ok())
+                == Some(column + 1)
+        })?;
+        let object_id = reference.value.trim().parse().ok()?;
+        Some((class_id, ObjectFilter { object_id }))
     }
 
     pub(crate) fn write_tsv(&self, mut output: impl Write) -> io::Result<()> {

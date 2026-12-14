@@ -3,7 +3,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossterm::event::{Event, KeyCode, KeyEventKind};
+use as2mca_api::requests::ObjectFilter;
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame, Terminal,
     backend::Backend,
@@ -31,6 +32,10 @@ pub(super) enum Action {
     Back,
     Quit,
     Refresh,
+    OpenReference {
+        class_id: String,
+        object_filter: ObjectFilter,
+    },
 }
 
 #[derive(Default)]
@@ -241,6 +246,20 @@ where
             continue;
         }
         match key.code {
+            KeyCode::Enter
+                if key.kind == KeyEventKind::Press
+                    && key.modifiers == KeyModifiers::NONE
+                    && let Ok((records, grid)) = &grid
+                    && let Some(row) = grid.state.selected()
+                    && let Some((class_id, object_filter)) =
+                        records.reference_at(row, grid.column) =>
+            {
+                *position = grid.position();
+                return Ok(Action::OpenReference {
+                    class_id: class_id.to_owned(),
+                    object_filter,
+                });
+            }
             _ if back_key(key) => return Ok(Action::Back),
             _ if refresh_key(key) => {
                 if let Ok((_, grid)) = &grid {

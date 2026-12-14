@@ -230,7 +230,7 @@ async fn run_mode(
                 });
             };
             let records =
-                view_records::load(client, session_id, &class_id, view, rows_limit).await?;
+                view_records::load(client, session_id, &class_id, view, rows_limit, None).await?;
             let stdout = io::stdout().lock();
             match output {
                 Some(format) => format.write(&records, stdout),
