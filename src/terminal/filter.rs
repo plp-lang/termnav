@@ -124,6 +124,10 @@ where
             continue;
         }
         if back_key(key) && (key.code == KeyCode::Esc || !editor.mode.is_text()) {
+            if key.code == KeyCode::Esc && !matches!(editor.mode, Mode::Navigate) {
+                editor.mode = Mode::Navigate;
+                continue;
+            }
             return Ok(Action::Cancel);
         }
         if matches!(editor.mode, Mode::Navigate) && opens(key) {
@@ -366,7 +370,7 @@ impl<'a> Editor<'a> {
                     self.error = None;
                 }
             }
-            KeyCode::F(4) if key.kind == KeyEventKind::Press => {
+            KeyCode::Char('r' | 'R' | 'к' | 'К') if letter_shortcut(key) => {
                 *self = Self::new(
                     self.columns,
                     ColumnFilters::new(self.columns.len()),
@@ -878,6 +882,67 @@ mod tests {
     }
 
     #[test]
+    fn escape_returns_from_value_editing_to_the_filter() {
+        for base in [ColumnBase::String, ColumnBase::Boolean] {
+            let columns = [("Value".into(), base)];
+            let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+            let mut keys = [
+                KeyCode::Enter,
+                KeyCode::Down,
+                KeyCode::Esc,
+                KeyCode::Char('f'),
+            ]
+            .into_iter();
+            let action = edit(
+                &mut terminal,
+                Source {
+                    title: "View",
+                    columns: &columns,
+                    connection: "",
+                    error: None,
+                },
+                ColumnFilters::new(1),
+                0,
+                None,
+                &mut |_| {
+                    let code = keys.next().expect("expected the filter to apply");
+                    Ok(Some(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))))
+                },
+            )
+            .unwrap();
+            assert!(matches!(action, Action::Apply(_, None)), "{base:?}");
+        }
+    }
+
+    #[test]
+    fn reset_shortcut_clears_every_column_in_both_layouts() {
+        let columns = [
+            ("Text".into(), ColumnBase::String),
+            ("Flag".into(), ColumnBase::Boolean),
+        ];
+        for (ch, modifiers) in [
+            ('r', KeyModifiers::NONE),
+            ('R', KeyModifiers::SHIFT),
+            ('к', KeyModifiers::NONE),
+            ('К', KeyModifiers::SHIFT),
+        ] {
+            let draft = ColumnFilters(vec![
+                vec![
+                    Condition::new(Operator::Equal, "one"),
+                    Condition::new(Operator::Equal, "two"),
+                ],
+                vec![Condition::new(Operator::IsNull, "")],
+            ]);
+            let mut editor = Editor::new(&columns, draft.clone(), 1, None);
+            editor.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+            assert_eq!(editor.draft.0, draft.0);
+            editor.handle_key(KeyEvent::new(KeyCode::Char(ch), modifiers));
+            assert_eq!(editor.draft.0[0], [Condition::new(Operator::Like, "")]);
+            assert_eq!(editor.draft.0[1], [Condition::new(Operator::Equal, "")]);
+        }
+    }
+
+    #[test]
     fn holding_add_does_not_insert_the_shortcut_into_the_new_value() {
         let columns = [("Text".into(), ColumnBase::String)];
         for ch in ['a', 'Ф'] {
@@ -918,7 +983,7 @@ mod tests {
     #[test]
     fn confirming_like_text_adds_one_suffix_to_nonempty_patterns() {
         let columns = [("Text".into(), ColumnBase::String)];
-        for (input, expected) in [("afdc", "afdc%"), ("abc%", "abc%"), ("", "")] {
+        for (input, expected) in [("afdcrRкК", "afdcrRкК%"), ("abc%", "abc%"), ("", "")] {
             let mut editor = Editor::new(&columns, ColumnFilters::new(1), 0, None);
             let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
             editor.handle_key(enter);

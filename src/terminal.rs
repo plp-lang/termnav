@@ -345,7 +345,11 @@ where
 {
     match session.client.class_views_get(session.id, class_id).await {
         Ok(views) => {
-            if let [view] = views.as_slice() {
+            let view = match views.as_slice() {
+                [view] => Some(view),
+                _ => views.iter().find(|view| view.is_default),
+            };
+            if let Some(view) = view {
                 return filter_before_open(
                     terminal, session, class_id, view, None, status, read_event,
                 )
@@ -1836,8 +1840,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn class_filter_requires_exactly_one_view() {
+    async fn class_filter_opens_the_default_view_when_there_are_several() {
+        let views = reference_views_with_default();
+        let (navigation, output, requests) = record_navigation_requests(
+            [views.as_str(), REFERENCE_TARGET_COLUMNS],
+            [key_event(KeyCode::Esc)],
+            true,
+        )
+        .await;
+        assert!(matches!(navigation, Ok(Navigation::Back)), "{output}");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[1].contains("ViewColumnsGet"));
+        assert!(requests[1].contains(r#"ViewID="43""#), "{requests:?}");
+        assert!(output.contains("Фильтр: Связанный объект"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn class_filter_without_a_default_requires_exactly_one_view() {
         let multiple = reference_views_with_default();
+        let multiple = multiple.replace(r#"IsDefault="1""#, r#"IsDefault="0""#);
         for views in ["<Response><Views/></Response>", multiple.as_str()] {
             let (navigation, _, requests) = record_navigation_requests([views], [], true).await;
             assert!(matches!(navigation, Ok(Navigation::Back)));
@@ -1883,7 +1904,7 @@ mod tests {
                 key_event(KeyCode::Char('f')),
                 key_event(KeyCode::Char('f')),
                 key_event(KeyCode::Char('f')),
-                key_event(KeyCode::F(4)),
+                key_event(KeyCode::Char('r')),
                 key_event(KeyCode::Enter),
                 key_event(KeyCode::Char('X')),
                 key_event(KeyCode::Enter),
