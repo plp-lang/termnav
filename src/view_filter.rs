@@ -3,6 +3,10 @@ use as2mca_api::{
     responses::ColumnBase,
 };
 
+pub(crate) fn supports_case_sensitivity(base: ColumnBase) -> bool {
+    matches!(base, ColumnBase::String | ColumnBase::Memo)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Operator {
     #[default]
@@ -29,7 +33,7 @@ impl Operator {
     pub(crate) fn choices(base: ColumnBase) -> &'static [Self] {
         use Operator::*;
         match base {
-            ColumnBase::Boolean => &[Equal, IsNull],
+            ColumnBase::Boolean => &[Equal, IsNull, IsNotNull],
             ColumnBase::Date | ColumnBase::Number => &[
                 Less,
                 Greater,
@@ -142,6 +146,7 @@ impl ColumnFilters {
     ) -> Result<Option<UserFilter>, InvalidCondition> {
         let mut filters = Vec::new();
         for (column, (filter, &base)) in self.0.iter().zip(bases).enumerate() {
+            let use_simple_filter = filter.case_sensitive || !supports_case_sensitivity(base);
             let mut alternatives = Vec::new();
             for (index, condition) in filter.conditions.iter().enumerate() {
                 let operator = condition.operator;
@@ -155,7 +160,7 @@ impl ColumnFilters {
                 })?;
                 let column_name = format!("C_{}", column + 1);
                 let operator_name = operator.label().into();
-                alternatives.push(if filter.case_sensitive {
+                alternatives.push(if use_simple_filter {
                     Filter::Simple(SimpleFilter {
                         column_name,
                         operator: operator_name,
@@ -197,8 +202,11 @@ fn normalize(condition: &Condition, base: ColumnBase) -> Result<Option<String>, 
     }
     let value = condition.value.trim();
     let normalized = match base {
-        ColumnBase::Boolean if matches!(value, "true" | "false") => value.into(),
-        ColumnBase::Boolean => return Err("Выберите true, false или null"),
+        ColumnBase::Boolean => match value {
+            "true" => "1".into(),
+            "false" => "0".into(),
+            _ => return Err("Выберите «Да», «Нет» или «Без условия»"),
+        },
         ColumnBase::Date if valid_date(value) => value.into(),
         ColumnBase::Date => return Err("Введите дату: ДД.ММ.ГГГГ [чч:мм:сс]"),
         ColumnBase::Number => decimal(value).ok_or("Введите число, например 20.5")?,
@@ -282,13 +290,20 @@ mod tests {
 
     #[test]
     fn serializes_and_of_column_or_groups() {
-        let columns = [ColumnBase::String, ColumnBase::Number];
+        let columns = [
+            ColumnBase::String,
+            ColumnBase::Number,
+            ColumnBase::Reference,
+            ColumnBase::Memo,
+        ];
         let mut draft = ColumnFilters::new(columns.len());
         draft.0[0].conditions = vec![
             Condition::new(Operator::Like, "а&%"),
             Condition::new(Operator::Equal, "б"),
         ];
         draft.0[1].conditions = vec![Condition::new(Operator::Less, "9007199254740993,5")];
+        draft.0[2].conditions = vec![Condition::new(Operator::Equal, "Link text")];
+        draft.0[3].conditions = vec![Condition::new(Operator::Equal, "Memo text")];
         let filter = draft.to_request(&columns).unwrap().unwrap();
         let xml = quick_xml::se::to_string(&ViewDataGetCancelable {
             user_filter: Some(filter.as_borrowed()),
@@ -300,7 +315,9 @@ mod tests {
                 "<UserFilter><AND><OR>",
                 "<CaseInsensitiveFilter ColumnName=\"C_1\" Operator=\"LIKE\" Value=\"А&amp;%\"/>",
                 "<CaseInsensitiveFilter ColumnName=\"C_1\" Operator=\"=\" Value=\"Б\"/></OR>",
-                "<CaseInsensitiveFilter ColumnName=\"C_2\" Operator=\"&lt;\" Value=\"9007199254740993.5\"/>",
+                "<SimpleFilter ColumnName=\"C_2\" Operator=\"&lt;\" Value=\"9007199254740993.5\"/>",
+                "<SimpleFilter ColumnName=\"C_3\" Operator=\"=\" Value=\"Link text\"/>",
+                "<CaseInsensitiveFilter ColumnName=\"C_4\" Operator=\"=\" Value=\"MEMO TEXT\"/>",
                 "</AND></UserFilter>"
             )),
             "{xml}"
@@ -311,14 +328,39 @@ mod tests {
     fn empty_and_null_values_are_distinct() {
         let columns = [ColumnBase::Boolean];
         let mut draft = ColumnFilters::new(1);
+        draft.0[0].conditions = vec![Condition::new(Operator::Equal, "")];
         assert!(draft.to_request(&columns).unwrap().is_none());
-        draft.0[0].conditions = vec![Condition::new(Operator::IsNull, "")];
-        let filter = draft.to_request(&columns).unwrap().unwrap();
-        let xml = quick_xml::se::to_string(&filter.as_borrowed()).unwrap();
-        assert!(
-            xml.contains("<CaseInsensitiveFilter ColumnName=\"C_1\" Operator=\"IS NULL\"/>"),
-            "{xml}"
-        );
+        for (operator, label) in [
+            (Operator::IsNull, "IS NULL"),
+            (Operator::IsNotNull, "IS NOT NULL"),
+        ] {
+            draft.0[0].conditions = vec![Condition::new(operator, "true")];
+            let filter = draft.to_request(&columns).unwrap().unwrap();
+            let xml = quick_xml::se::to_string(&filter.as_borrowed()).unwrap();
+            assert!(
+                xml.contains(&format!(
+                    "<SimpleFilter ColumnName=\"C_1\" Operator=\"{label}\"/>"
+                )),
+                "{xml}"
+            );
+        }
+    }
+
+    #[test]
+    fn boolean_equality_serializes_numeric_values() {
+        let columns = [ColumnBase::Boolean];
+        let mut draft = ColumnFilters::new(1);
+        for (value, expected) in [("true", "1"), ("false", "0")] {
+            draft.0[0].conditions = vec![Condition::new(Operator::Equal, value)];
+            let filter = draft.to_request(&columns).unwrap().unwrap();
+            let xml = quick_xml::se::to_string(&filter.as_borrowed()).unwrap();
+            assert!(
+                xml.contains(&format!(
+                    "<SimpleFilter ColumnName=\"C_1\" Operator=\"=\" Value=\"{expected}\"/>"
+                )),
+                "{xml}"
+            );
+        }
     }
 
     #[test]
@@ -330,6 +372,11 @@ mod tests {
             assert!(draft.to_request(&columns).is_err(), "{date}");
         }
         draft.0[0].conditions = vec![Condition::new(Operator::Equal, "29.02.2024")];
-        assert!(draft.to_request(&columns).is_ok());
+        let filter = draft.to_request(&columns).unwrap().unwrap();
+        let xml = quick_xml::se::to_string(&filter.as_borrowed()).unwrap();
+        assert!(
+            xml.contains("<SimpleFilter ColumnName=\"C_1\" Operator=\"=\" Value=\"29.02.2024\"/>"),
+            "{xml}"
+        );
     }
 }
