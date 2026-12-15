@@ -3,7 +3,10 @@ use std::io::{self, Write};
 use as2mca_api::{
     client::Client,
     error::Error as ApiError,
-    requests::{CollectionFilter, ObjectFilter, ViewDataCountGetCancelable, ViewDataGetCancelable},
+    requests::{
+        CollectionFilter, ObjectFilter, ViewDataCountGetCancelable, ViewDataGetCancelable,
+        owned::UserFilter,
+    },
     responses::{Column, ColumnBase, Invisible, Row, RowItem, View},
 };
 use thiserror::Error;
@@ -61,12 +64,35 @@ pub(crate) async fn load(
     rows_limit: i64,
     filter: Option<ReferenceFilter<'_>>,
 ) -> Result<ViewRecords, Error> {
-    let columns = client
+    let columns = load_columns(client, session_id, view).await?;
+    let rows = load_rows(client, session_id, class_id, view, rows_limit, filter, None).await?;
+    Ok(ViewRecords::new(columns, rows))
+}
+
+pub(crate) async fn load_columns(
+    client: &Client,
+    session_id: &str,
+    view: &View,
+) -> Result<Vec<Column>, Error> {
+    let mut columns = client
         .view_columns_get(session_id, view.id)
         .await
         .map_err(Error::Columns)?;
+    columns.sort_by_key(|column| column.position);
+    Ok(columns)
+}
+
+pub(crate) async fn load_rows(
+    client: &Client,
+    session_id: &str,
+    class_id: &str,
+    view: &View,
+    rows_limit: i64,
+    filter: Option<ReferenceFilter<'_>>,
+    user_filter: Option<&UserFilter>,
+) -> Result<Vec<Row>, Error> {
     let (object_filter, collection_filter) = reference_filters(filter);
-    let rows = client
+    client
         .view_data_get_cancelable(&ViewDataGetCancelable {
             session_id,
             class_id,
@@ -74,11 +100,11 @@ pub(crate) async fn load(
             rows_limit: Some(rows_limit),
             object_filter,
             collection_filter,
+            user_filter: user_filter.map(UserFilter::as_borrowed),
             ..Default::default()
         })
         .await
-        .map_err(Error::Rows)?;
-    Ok(ViewRecords::new(columns, rows))
+        .map_err(Error::Rows)
 }
 
 pub(crate) async fn count(
@@ -87,6 +113,7 @@ pub(crate) async fn count(
     class_id: &str,
     view: &View,
     filter: Option<ReferenceFilter<'_>>,
+    user_filter: Option<&UserFilter>,
 ) -> Result<i64, Error> {
     let (object_filter, collection_filter) = reference_filters(filter);
     client
@@ -96,6 +123,7 @@ pub(crate) async fn count(
             view_short_name: &view.short_name,
             object_filter,
             collection_filter,
+            user_filter: user_filter.map(UserFilter::as_borrowed),
             ..Default::default()
         })
         .await
@@ -103,17 +131,24 @@ pub(crate) async fn count(
 }
 
 impl ViewRecords {
-    fn new(mut columns: Vec<Column>, rows: Vec<Row>) -> Self {
-        columns.sort_by_key(|column| column.position);
+    pub(crate) fn new(columns: Vec<Column>, rows: Vec<Row>) -> Self {
         let headers: Vec<_> = columns
             .iter()
             .filter(|column| column.is_invisible == Invisible::Visible)
             .map(|column| column.name.clone())
             .collect();
-        let rows = rows
-            .into_iter()
+        let rows = Self::record_rows(rows, headers.len());
+        Self {
+            headers,
+            rows,
+            columns,
+        }
+    }
+
+    fn record_rows(rows: Vec<Row>, width: usize) -> Vec<ViewRecord> {
+        rows.into_iter()
             .map(|row| {
-                let mut cells = vec![String::new(); headers.len()];
+                let mut cells = vec![String::new(); width];
                 for item in &row.row_item {
                     // C_n is the one-based ordinal among visible columns, not Position.
                     let cell = item
@@ -131,12 +166,21 @@ impl ViewRecords {
                     items: row.row_item,
                 }
             })
-            .collect();
-        Self {
-            headers,
-            rows,
-            columns,
-        }
+            .collect()
+    }
+
+    pub(crate) fn set_rows(&mut self, rows: Vec<Row>) {
+        self.rows = Self::record_rows(rows, self.headers.len());
+    }
+
+    pub(crate) fn cell(&self, row: usize, column: usize) -> Option<&str> {
+        let name = format!("C_{}", column + 1);
+        self.rows
+            .get(row)?
+            .items
+            .iter()
+            .rfind(|item| item.column_name == name)
+            .map(|item| item.value.as_str())
     }
 
     pub(crate) fn reference_at(

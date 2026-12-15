@@ -17,6 +17,9 @@ pub(super) struct KeyRepeats {
     help_down: bool,
     info_down: bool,
     count_down: bool,
+    filter_down: bool,
+    filter_add_down: bool,
+    filter_actions_down: [bool; 4],
     enter_down: bool,
     escape_down: bool,
     refresh_down: bool,
@@ -39,6 +42,9 @@ impl KeyRepeats {
             KeyCode::Char('h' | 'H' | 'р' | 'Р') => &mut self.help_down,
             KeyCode::Char('i' | 'I' | 'ш' | 'Ш') => &mut self.info_down,
             KeyCode::Char('n' | 'N' | 'т' | 'Т') => &mut self.count_down,
+            KeyCode::Char('f' | 'F' | 'а' | 'А') => &mut self.filter_down,
+            KeyCode::Char('a' | 'A' | 'ф' | 'Ф') => &mut self.filter_add_down,
+            KeyCode::F(number @ 2..=5) => &mut self.filter_actions_down[usize::from(number - 2)],
             KeyCode::Enter => &mut self.enter_down,
             KeyCode::Esc => &mut self.escape_down,
             KeyCode::Char('r' | 'R' | 'к' | 'К')
@@ -71,6 +77,7 @@ pub(super) enum Page {
     Views,
     Records,
     RecordInfo,
+    Filter,
 }
 
 const MENU: &[&str] = &[
@@ -98,6 +105,7 @@ impl Page {
                 &[
                     "↑/↓ — Выбрать класс",
                     "Enter — Открыть список представлений",
+                    "f — Фильтр, если у класса одно представление",
                     "I — Все поля класса · ←/→ — Прокрутка колонок",
                 ],
                 MENU,
@@ -111,6 +119,7 @@ impl Page {
                 &[
                     "↑/↓ — Выбрать представление",
                     "Enter — Открыть записи",
+                    "f — Задать фильтр и открыть записи",
                     "I — Все поля представления · ←/→ — Прокрутка колонок",
                 ],
                 SEARCH,
@@ -121,6 +130,7 @@ impl Page {
                 "←/→ — Выбрать колонку",
                 "Enter — Открыть ссылку, коллекцию или значение",
                 "I — Инспектор колонок",
+                "f — Фильтр по колонкам",
                 "e — Экспортировать записи",
                 "n — Показать количество записей · повторное n — закрыть окно",
                 "Esc или q — Вернуться к списку представлений",
@@ -129,8 +139,21 @@ impl Page {
                 "I, Esc или q — Закрыть инспектор",
                 "↑/↓ — Прокрутка строк · ←/→ — Прокрутка колонок",
             ]],
+            Self::Filter => &[&[
+                "↑/↓/←/→ — Перейти к ячейке",
+                "Enter — Изменить значение, выбрать сравнение или раскрыть имя",
+                "↑/↓, Enter — Выбрать пункт в меню",
+                "a / ф — Добавить ИЛИ и сразу начать ввод · Enter на + — Добавить ИЛИ",
+                "d / в — Удалить последнее ИЛИ · c / с — Очистить текущую колонку",
+                "Delete — Удалить выбранное значение · F4 — Сбросить все колонки",
+                "f / а — Применить фильтр",
+                "Esc или q (вне ввода) — Выйти без применения",
+                "DATE — ДД.ММ.ГГГГ [чч:мм:сс]",
+                "LIKE — % добавляется в конце при подтверждении значения",
+            ]],
         };
-        let refresh = (!matches!(self, Self::RecordInfo)).then_some("Ctrl+R — Обновить данные");
+        let refresh = (!matches!(self, Self::RecordInfo | Self::Filter))
+            .then_some("Ctrl+R — Обновить данные");
         sections
             .iter()
             .copied()

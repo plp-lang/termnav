@@ -16,7 +16,7 @@ use ratatui::{
 use super::{
     COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, back_key, count_key,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    export_dialog, help, info, interrupted, move_selection, refresh_key, render_footer,
+    export_dialog, filter, help, info, interrupted, move_selection, refresh_key, render_footer,
     render_scrolling_cell,
 };
 use crate::{
@@ -28,14 +28,18 @@ const MAX_COLUMN_WIDTH: usize = 24;
 const GRID_AXIS_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
 const SELECTED_CELL_STYLE: Style =
     GRID_AXIS_STYLE.add_modifier(Modifier::REVERSED.union(Modifier::UNDERLINED));
-const RECORDS_HINT: &str = "e · h · n — экспорт, справка, количество записей";
-const EMPTY_RECORDS_HINT: &str = "e · h · n | Нет записей";
+const RECORDS_HINT: &str = "f · e · h · n — фильтр, экспорт, справка, подсчёт";
+const EMPTY_RECORDS_HINT: &str = "f · e · h · n | Нет записей";
 
 pub(super) enum Action<'a> {
     Back,
     Quit,
     Refresh,
     Count,
+    Filter {
+        row: Option<usize>,
+        column: usize,
+    },
     OpenReference {
         class_id: &'a str,
         filter: ReferenceFilter<'a>,
@@ -44,16 +48,24 @@ pub(super) enum Action<'a> {
 
 #[derive(Default)]
 pub(super) struct Position {
-    row: usize,
+    pub(super) row: usize,
     offset: usize,
-    column: usize,
+    pub(super) column: usize,
     first_column: usize,
+}
+
+impl Position {
+    pub(super) fn reset_row(&mut self) {
+        self.row = 0;
+        self.offset = 0;
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Messages<'a> {
     pub(super) status: Option<&'a str>,
     pub(super) count: Option<&'a str>,
+    pub(super) filtered: bool,
 }
 
 pub(super) fn browse<'a, B: Backend>(
@@ -68,7 +80,12 @@ pub(super) fn browse<'a, B: Backend>(
 where
     B::Error: Send + Sync + 'static,
 {
-    let heading = format!("Записи: {title}");
+    let filter_status = if messages.filtered {
+        " · Фильтр активен"
+    } else {
+        ""
+    };
+    let heading = format!("Записи: {title}{filter_status}");
     let mut grid = records.map(|records| {
         (
             records,
@@ -256,6 +273,16 @@ where
             continue;
         }
         match key.code {
+            _ if filter::opens(key)
+                && let Ok((_, grid)) = &grid
+                && !grid.widths.is_empty() =>
+            {
+                *position = grid.position();
+                return Ok(Action::Filter {
+                    row: grid.state.selected(),
+                    column: grid.column,
+                });
+            }
             _ if count_key(key)
                 && let Ok((_, grid)) = &grid =>
             {
@@ -332,13 +359,17 @@ impl Grid {
         }
     }
 
-    fn position(&self) -> Position {
+    pub(super) fn position(&self) -> Position {
         Position {
             row: self.state.selected().unwrap_or_default(),
             offset: self.state.offset(),
             column: self.column,
             first_column: self.first_column,
         }
+    }
+
+    pub(super) fn selected_width(&self, width: u16) -> u16 {
+        self.widths[self.column].min(width)
     }
 
     pub(super) fn move_selection(&mut self, key: KeyCode, row_count: usize) {

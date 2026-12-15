@@ -2,6 +2,7 @@ mod classes;
 mod export;
 mod names;
 mod terminal;
+mod view_filter;
 mod view_records;
 
 use std::{io, process::ExitCode};

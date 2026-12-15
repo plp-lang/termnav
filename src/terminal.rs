@@ -6,7 +6,8 @@ use std::{
 
 use as2mca_api::{
     client::Client,
-    responses::{Class, View},
+    requests::owned::UserFilter,
+    responses::{Class, Column, ColumnBase, Invisible, View},
 };
 use crossterm::{
     cursor::Show,
@@ -26,13 +27,15 @@ use ratatui::{
 use crate::{
     classes, load_classes,
     names::{self, Named},
-    view_records::{self, ReferenceFilter},
+    view_filter::{ColumnFilters, Condition},
+    view_records::{self, ReferenceFilter, ViewRecords},
 };
 
 use self::exit_confirmation::{ExitConfirmation, KeyAction};
 
 mod exit_confirmation;
 mod export_dialog;
+mod filter;
 mod help;
 mod info;
 mod records;
@@ -152,6 +155,21 @@ pub(crate) async fn show_classes(
                             return Ok(());
                         }
                     }
+                    ListAction::Filter(class) => {
+                        if matches!(
+                            filter_class(
+                                &mut terminal,
+                                &session,
+                                &class.id,
+                                &mut classes.status,
+                                &mut read_event,
+                            )
+                            .await?,
+                            Navigation::Quit
+                        ) {
+                            return Ok(());
+                        }
+                    }
                     ListAction::Refresh => {
                         position = classes.position();
                         break;
@@ -230,7 +248,7 @@ where
             _ => None,
         };
         if opening && let Some(view) = direct_view {
-            return show_records(terminal, session, class_id, view, filter, read_event).await;
+            return show_records(terminal, session, class_id, view, filter, None, read_event).await;
         }
         loop {
             let action = match initial_view.take() {
@@ -246,7 +264,25 @@ where
             match action {
                 ListAction::Open(view) => {
                     if matches!(
-                        show_records(terminal, session, class_id, view, filter, read_event).await?,
+                        show_records(terminal, session, class_id, view, filter, None, read_event)
+                            .await?,
+                        Navigation::Quit
+                    ) {
+                        return Ok(Navigation::Quit);
+                    }
+                }
+                ListAction::Filter(view) => {
+                    if matches!(
+                        filter_before_open(
+                            terminal,
+                            session,
+                            class_id,
+                            view,
+                            filter,
+                            &mut views.status,
+                            read_event,
+                        )
+                        .await?,
                         Navigation::Quit
                     ) {
                         return Ok(Navigation::Quit);
@@ -263,45 +299,216 @@ where
     }
 }
 
+struct InitialFilter {
+    records: ViewRecords,
+    draft: ColumnFilters,
+    request: Option<UserFilter>,
+}
+
+fn filter_columns(columns: &[Column]) -> Vec<(String, ColumnBase)> {
+    visible_columns(columns)
+        .map(|column| (column.name.clone(), column.base))
+        .collect()
+}
+
+fn visible_columns(columns: &[Column]) -> impl Iterator<Item = &Column> {
+    columns
+        .iter()
+        .filter(|column| column.is_invisible == Invisible::Visible)
+}
+
+fn same_filter_columns(previous: &[Column], current: &[Column]) -> bool {
+    visible_columns(previous)
+        .map(column_identity)
+        .eq(visible_columns(current).map(column_identity))
+}
+
+fn column_identity(column: &Column) -> (u32, &str, &str, &str, ColumnBase) {
+    (
+        column.position,
+        &column.name,
+        &column.qual,
+        &column.alias,
+        column.base,
+    )
+}
+
+async fn filter_class<B: Backend>(
+    terminal: &mut Terminal<B>,
+    session: &Session<'_>,
+    class_id: &str,
+    status: &mut Option<String>,
+    read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
+) -> io::Result<Navigation>
+where
+    B::Error: Send + Sync + 'static,
+{
+    match session.client.class_views_get(session.id, class_id).await {
+        Ok(views) => {
+            if let [view] = views.as_slice() {
+                return filter_before_open(
+                    terminal, session, class_id, view, None, status, read_event,
+                )
+                .await;
+            }
+        }
+        Err(error) => {
+            *status = Some(
+                names::single_line(&format!("Не удалось загрузить представления: {error}"))
+                    .into_owned(),
+            );
+        }
+    }
+    Ok(Navigation::Back)
+}
+
+async fn filter_before_open<B: Backend>(
+    terminal: &mut Terminal<B>,
+    session: &Session<'_>,
+    class_id: &str,
+    view: &View,
+    reference: Option<ReferenceFilter<'_>>,
+    status: &mut Option<String>,
+    read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
+) -> io::Result<Navigation>
+where
+    B::Error: Send + Sync + 'static,
+{
+    let columns = match view_records::load_columns(session.client, session.id, view).await {
+        Ok(columns) => columns,
+        Err(error) => {
+            *status = Some(names::single_line(&error.to_string()).into_owned());
+            return Ok(Navigation::Back);
+        }
+    };
+    let [_, title] = names::cells(view);
+    let visible = filter_columns(&columns);
+    let mut draft = ColumnFilters::new(visible.len());
+    let mut error: Option<String> = None;
+    loop {
+        let filter::Action::Apply(next, request) = filter::edit(
+            terminal,
+            filter::Source {
+                title: &title,
+                columns: &visible,
+                connection: &session.connection,
+                error: error.as_deref(),
+            },
+            draft,
+            0,
+            None,
+            read_event,
+        )?
+        else {
+            return Ok(Navigation::Back);
+        };
+        show_loading(
+            terminal,
+            &format!("Загрузка записей: {title}"),
+            &session.connection,
+        )?;
+        match view_records::load_rows(
+            session.client,
+            session.id,
+            class_id,
+            view,
+            session.rows_limit,
+            reference,
+            request.as_ref(),
+        )
+        .await
+        {
+            Ok(rows) => {
+                return show_records(
+                    terminal,
+                    session,
+                    class_id,
+                    view,
+                    reference,
+                    Some(InitialFilter {
+                        records: ViewRecords::new(columns, rows),
+                        draft: next,
+                        request,
+                    }),
+                    read_event,
+                )
+                .await;
+            }
+            Err(load_error) => {
+                draft = next;
+                error = Some(names::single_line(&load_error.to_string()).into_owned());
+            }
+        }
+    }
+}
+
 async fn show_records<B: Backend>(
     terminal: &mut Terminal<B>,
     session: &Session<'_>,
     class_id: &str,
     view: &View,
-    filter: Option<ReferenceFilter<'_>>,
+    reference: Option<ReferenceFilter<'_>>,
+    initial: Option<InitialFilter>,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Navigation>
 where
     B::Error: Send + Sync + 'static,
 {
     let [_, view_name] = names::cells(view);
-    show_loading(
-        terminal,
-        &format!("Загрузка записей: {view_name}"),
-        &session.connection,
-    )?;
-    let mut data = None;
+    let (mut first_records, mut applied, mut request) = match initial {
+        Some(initial) => (Some(initial.records), initial.draft, initial.request),
+        None => (None, ColumnFilters::default(), None),
+    };
+    let mut data: Option<ViewRecords> = None;
     let mut position = records::Position::default();
+    let mut changed_columns = None;
     loop {
-        let error = match view_records::load(
-            session.client,
-            session.id,
-            class_id,
-            view,
-            session.rows_limit,
-            filter,
-        )
-        .await
-        {
-            Ok(fresh) => {
-                data = Some(fresh);
-                None
+        let mut error = None;
+        if let Some(records) = first_records.take() {
+            data = Some(records);
+        } else {
+            show_loading(
+                terminal,
+                &format!("Загрузка записей: {view_name}"),
+                &session.connection,
+            )?;
+            match view_records::load_columns(session.client, session.id, view).await {
+                Ok(columns)
+                    if request.is_some()
+                        && data.as_ref().is_some_and(|previous| {
+                            !same_filter_columns(&previous.columns, &columns)
+                        }) =>
+                {
+                    changed_columns = Some(columns);
+                    error = Some("Колонки изменились · f — задать фильтр заново".into());
+                }
+                Ok(columns) => {
+                    changed_columns = None;
+                    match view_records::load_rows(
+                        session.client,
+                        session.id,
+                        class_id,
+                        view,
+                        session.rows_limit,
+                        reference,
+                        request.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(rows) => data = Some(ViewRecords::new(columns, rows)),
+                        Err(load_error) => {
+                            error = Some(names::single_line(&load_error.to_string()).into_owned())
+                        }
+                    }
+                }
+                Err(load_error) => {
+                    error = Some(names::single_line(&load_error.to_string()).into_owned())
+                }
             }
-            Err(error) => Some(error.to_string().replace(char::is_control, " ")),
-        };
-        let result = data.as_ref().ok_or(error.as_deref().unwrap_or_default());
+        }
         let mut count_message: Option<String> = None;
         loop {
+            let result = data.as_ref().ok_or(error.as_deref().unwrap_or_default());
             let action = records::browse(
                 terminal,
                 &view_name,
@@ -309,6 +516,7 @@ where
                 records::Messages {
                     status: error.as_deref(),
                     count: count_message.take().as_deref(),
+                    filtered: request.is_some(),
                 },
                 &mut position,
                 &session.connection,
@@ -318,13 +526,81 @@ where
                 records::Action::Refresh => break,
                 records::Action::Back => return Ok(Navigation::Back),
                 records::Action::Quit => return Ok(Navigation::Quit),
+                records::Action::Filter { row, column } => {
+                    let Some(records) = data.as_mut() else {
+                        continue;
+                    };
+                    let columns =
+                        filter_columns(changed_columns.as_deref().unwrap_or(&records.columns));
+                    let (draft, column, seed) = if changed_columns.is_some() {
+                        (ColumnFilters::new(columns.len()), 0, None)
+                    } else {
+                        let seed = row.and_then(|row| {
+                            Condition::from_cell(columns[column].1, records.cell(row, column))
+                        });
+                        (applied.clone(), column, seed)
+                    };
+                    let filter::Action::Apply(draft, next_request) = filter::edit(
+                        terminal,
+                        filter::Source {
+                            title: &view_name,
+                            columns: &columns,
+                            connection: &session.connection,
+                            error: None,
+                        },
+                        draft,
+                        column,
+                        seed,
+                        read_event,
+                    )?
+                    else {
+                        continue;
+                    };
+                    show_loading(
+                        terminal,
+                        &format!("Загрузка записей: {view_name}"),
+                        &session.connection,
+                    )?;
+                    match view_records::load_rows(
+                        session.client,
+                        session.id,
+                        class_id,
+                        view,
+                        session.rows_limit,
+                        reference,
+                        next_request.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(rows) => {
+                            if let Some(columns) = changed_columns.take() {
+                                *records = ViewRecords::new(columns, rows);
+                            } else {
+                                records.set_rows(rows);
+                            }
+                            applied = draft;
+                            request = next_request;
+                            position.reset_row();
+                            error = None;
+                        }
+                        Err(load_error) => {
+                            error = Some(names::single_line(&load_error.to_string()).into_owned())
+                        }
+                    }
+                }
                 records::Action::Count => {
+                    if changed_columns.is_some() {
+                        count_message =
+                            Some("Колонки изменились · сначала задайте фильтр заново".into());
+                        continue;
+                    }
                     let message = match view_records::count(
                         session.client,
                         session.id,
                         class_id,
                         view,
-                        filter,
+                        reference,
+                        request.as_ref(),
                     )
                     .await
                     {
@@ -429,6 +705,7 @@ enum ListPage<'a> {
 
 enum ListAction<'a, T> {
     Open(&'a T),
+    Filter(&'a T),
     Refresh,
     Back,
     Quit,
@@ -915,7 +1192,7 @@ where
             } else if list.editing {
                 "Enter — открыть выбранное · Esc — сбросить"
             } else {
-                help::HINT
+                "h — горячие клавиши · f — фильтр"
             };
             render_footer(frame, footer, hint, connection);
             let mut popup_area = area;
@@ -981,6 +1258,12 @@ where
         }
         if refresh_key(key) {
             return Ok(ListAction::Refresh);
+        }
+        if !list.editing && filter::opens(key) {
+            if let Some(index) = list.state.selected() {
+                return Ok(ListAction::Filter(list.visible[index]));
+            }
+            continue;
         }
         if !list.editing && info::opens(key) {
             list.expanded = !list.expanded;
@@ -1376,6 +1659,290 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn record_filter_uses_the_selected_visible_cell_and_applies_to_count() {
+        let rows = REFERENCE_SOURCE[2].replace("Link text", "A_B%");
+        let keys = [
+            key_event(KeyCode::Down),
+            key_event(KeyCode::Right),
+            key_event(KeyCode::Char('А')),
+            key_event(KeyCode::Char('А')),
+            key_event(KeyCode::Char('n')),
+        ];
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                &rows,
+                "<Response><ViewData/></Response>",
+                r#"<Response><CountCancelable Value="0"/></Response>"#,
+            ],
+            keys,
+        )
+        .await;
+        assert_eq!(requests.len(), 5, "{output}");
+        for request in &requests[3..] {
+            assert!(request.contains(r#"<UserFilter><AND><SimpleFilter ColumnName="C_2" Operator="=" Value="A_B%"/></AND></UserFilter>"#), "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn view_list_filter_only_fetches_rows_after_apply() {
+        let views = reference_views_with_default();
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+            ],
+            [
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Esc),
+                key_event(KeyCode::Char('а')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('X')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('F')),
+            ],
+        )
+        .await;
+        assert_eq!(requests.len(), 4, "{output}");
+        assert!(
+            requests[1..3]
+                .iter()
+                .all(|request| request.contains("ViewColumnsGet"))
+        );
+        assert!(requests[3].contains("ViewDataGetCancelable"));
+        assert!(requests[3].contains(r#"ColumnName="C_1" Operator="LIKE" Value="X%""#));
+    }
+
+    #[tokio::test]
+    async fn filter_grid_selects_an_operator_and_adds_an_alternative_with_enter() {
+        let views = reference_views_with_default();
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+            ],
+            [
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Left),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Home),
+                key_event(KeyCode::Down),
+                key_event(KeyCode::Up),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Right),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('X')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Right),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('Y')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('а')),
+            ],
+        )
+        .await;
+        assert_eq!(requests.len(), 3, "{output}");
+        assert!(
+            requests[2].contains(concat!(
+                "<UserFilter><AND><OR>",
+                "<CaseInsensitiveFilter ColumnName=\"C_1\" Operator=\"LIKE\" Value=\"X%\"/>",
+                "<CaseInsensitiveFilter ColumnName=\"C_1\" Operator=\"LIKE\" Value=\"Y%\"/>",
+                "</OR></AND></UserFilter>",
+            )),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn filter_help_closes_before_q_cancels_the_draft() {
+        let views = reference_views_with_default();
+        let (navigation, _, requests) = open_views_recording_requests(
+            [views.as_str(), REFERENCE_TARGET_COLUMNS],
+            [
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Char('h')),
+                key_event(KeyCode::Char('q')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('X')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('q')),
+                key_event(KeyCode::Esc),
+            ],
+        )
+        .await;
+        assert!(matches!(navigation, Ok(Navigation::Back)));
+        assert_eq!(requests.len(), 2, "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn rejected_first_filter_can_be_corrected_without_leaving_editor() {
+        let views = reference_views_with_default();
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                "not XML",
+                REFERENCE_TARGET_ROWS,
+            ],
+            [
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('X')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Home),
+                key_event(KeyCode::Delete),
+                key_event(KeyCode::Char('Y')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('f')),
+            ],
+        )
+        .await;
+        assert_eq!(requests.len(), 4, "{output}");
+        assert!(requests[2].contains(r#"Value="X%""#));
+        assert!(requests[3].contains(r#"Value="Y%""#));
+        assert!(output.contains("Object found"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_a_changed_visible_column_mapping() {
+        let changed = REFERENCE_SOURCE[1].replace(r#"IsInvisible="2""#, r#"IsInvisible="0""#);
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                REFERENCE_SOURCE[2],
+                REFERENCE_SOURCE[2],
+                changed.as_str(),
+                REFERENCE_SOURCE[2],
+            ],
+            [
+                key_event(KeyCode::Down),
+                key_event(KeyCode::Right),
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Char('f')),
+                Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            ],
+        )
+        .await;
+        assert_eq!(requests.len(), 5, "{output}");
+        assert!(output.contains("Колонки изменились"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn class_filter_requires_exactly_one_view() {
+        let multiple = reference_views_with_default();
+        for views in ["<Response><Views/></Response>", multiple.as_str()] {
+            let (navigation, _, requests) = record_navigation_requests([views], [], true).await;
+            assert!(matches!(navigation, Ok(Navigation::Back)));
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            assert!(requests[0].contains("ClassViewsGet"));
+        }
+        let (navigation, output, requests) = record_navigation_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                REFERENCE_SOURCE[2],
+            ],
+            [
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('X')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Esc),
+            ],
+            true,
+        )
+        .await;
+        assert!(matches!(navigation, Ok(Navigation::Back)), "{output}");
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[1].contains("ViewColumnsGet"));
+        assert!(requests[2].contains(r#"ColumnName="C_1" Operator="LIKE" Value="X%""#));
+    }
+
+    #[tokio::test]
+    async fn failed_filter_keeps_the_previous_filter_for_count() {
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                REFERENCE_SOURCE[2],
+                "<Response><ViewData/></Response>",
+                "not XML",
+                r#"<Response><CountCancelable Value="0"/></Response>"#,
+            ],
+            [
+                key_event(KeyCode::Down),
+                key_event(KeyCode::Right),
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::F(4)),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('X')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Char('n')),
+            ],
+        )
+        .await;
+        assert_eq!(requests.len(), 6, "{output}");
+        assert!(
+            requests[4].contains(r#"ColumnName="C_1" Operator="LIKE" Value="X%""#),
+            "{requests:?}"
+        );
+        assert!(
+            requests[5].contains(r#"ColumnName="C_2" Operator="=" Value="Link text""#),
+            "{requests:?}"
+        );
+        assert!(output.contains("Количество записей: 0"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_the_user_and_reference_filters() {
+        let target_views = format!("<Response><Views>{REFERENCE_TARGET_VIEW}</Views></Response>");
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                REFERENCE_SOURCE[2],
+                target_views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+                REFERENCE_TARGET_ROWS,
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+            ],
+            [
+                key_event(KeyCode::Down),
+                key_event(KeyCode::Right),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Char('f')),
+                Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            ],
+        )
+        .await;
+        assert_eq!(requests.len(), 9, "{output}");
+        for request in [&requests[6], &requests[8]] {
+            assert!(
+                request.contains(r#"<ObjectFilter ObjectID="123""#),
+                "{request}"
+            );
+            assert!(
+                request.contains(r#"ColumnName="C_1" Operator="=" Value="Object found""#),
+                "{request}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn record_count_uses_the_view_filter() {
         let count = KeyCode::Char('n');
         let empty_rows = "<Response><ViewData/></Response>";
@@ -1752,6 +2319,14 @@ mod tests {
         responses: impl IntoIterator<Item = &'a str>,
         input: impl IntoIterator<Item = Event>,
     ) -> (io::Result<Navigation>, String, Vec<String>) {
+        record_navigation_requests(responses, input, false).await
+    }
+
+    async fn record_navigation_requests<'a>(
+        responses: impl IntoIterator<Item = &'a str>,
+        input: impl IntoIterator<Item = Event>,
+        filter_from_class: bool,
+    ) -> (io::Result<Navigation>, String, Vec<String>) {
         use std::{
             io::{BufRead, BufReader, Read},
             net::{TcpListener, TcpStream},
@@ -1808,13 +2383,32 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(240, 8)).unwrap();
         let mut input = input.into_iter();
 
-        let navigation = show_views(&mut terminal, &session, "ACCOUNT", None, None, &mut |_| {
+        let mut read_event = |_| {
             input
                 .next()
                 .map(Some)
                 .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
-        })
-        .await;
+        };
+        let navigation = if filter_from_class {
+            filter_class(
+                &mut terminal,
+                &session,
+                "ACCOUNT",
+                &mut None,
+                &mut read_event,
+            )
+            .await
+        } else {
+            show_views(
+                &mut terminal,
+                &session,
+                "ACCOUNT",
+                None,
+                None,
+                &mut read_event,
+            )
+            .await
+        };
 
         // Unblock accept if navigation ended before sending all expected requests.
         drop(TcpStream::connect(address));

@@ -1,0 +1,973 @@
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+
+use as2mca_api::{requests::owned::UserFilter, responses::ColumnBase};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::{
+    Frame, Terminal,
+    backend::Backend,
+    layout::{Constraint, Layout, Rect},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Clear, Paragraph},
+};
+
+use super::{
+    NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, back_key,
+    exit_confirmation::{ExitConfirmation, KeyAction},
+    help, interrupted,
+    records::{Grid, Position, ScrollTarget},
+    render_footer,
+};
+use crate::{
+    names::single_line,
+    view_filter::{ColumnFilters, Condition, Operator},
+};
+
+const NAME: usize = 1;
+const COMPARISON: usize = 3;
+const FIRST_VALUE: usize = 4;
+const SELECTED: Style = Style::new().add_modifier(Modifier::REVERSED);
+
+pub(super) enum Action {
+    Cancel,
+    Apply(ColumnFilters, Option<UserFilter>),
+}
+
+pub(super) struct Source<'a> {
+    pub(super) title: &'a str,
+    pub(super) columns: &'a [(String, ColumnBase)],
+    pub(super) connection: &'a str,
+    pub(super) error: Option<&'a str>,
+}
+
+pub(super) fn opens(key: KeyEvent) -> bool {
+    letter_shortcut(key) && matches!(key.code, KeyCode::Char('f' | 'F' | 'а' | 'А'))
+}
+
+fn letter_shortcut(key: KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+}
+
+fn is_add_key(code: KeyCode) -> bool {
+    matches!(code, KeyCode::Char('a' | 'A' | 'ф' | 'Ф'))
+}
+
+pub(super) fn edit<B: Backend>(
+    terminal: &mut Terminal<B>,
+    source: Source<'_>,
+    draft: ColumnFilters,
+    row: usize,
+    seed: Option<Condition>,
+    read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
+) -> io::Result<Action>
+where
+    B::Error: Send + Sync + 'static,
+{
+    let mut editor = Editor::new(source.columns, draft, row, seed);
+    editor.error = source.error;
+    let bases: Vec<_> = source.columns.iter().map(|(_, base)| *base).collect();
+    let mut exit = ExitConfirmation::default();
+    let mut popup: Option<help::Popup<'_>> = None;
+    let mut scroll_target = None;
+    let mut scroll_step = 0;
+    let mut scroll_deadline = Instant::now();
+    loop {
+        let mut next_target = None;
+        terminal
+            .draw(|frame| {
+                next_target = editor.render(frame, &source, scroll_target, scroll_step);
+                if let Some(popup) = &mut popup {
+                    popup.render(frame, frame.area());
+                }
+                exit.render(frame, frame.area());
+            })
+            .map_err(io::Error::other)?;
+        let next_target = next_target.filter(|_| popup.is_none() && !exit.is_open());
+        if next_target != scroll_target {
+            scroll_target = next_target;
+            scroll_step = 0;
+            scroll_deadline = Instant::now() + NAME_SCROLL_DELAY;
+        }
+        let timeout =
+            scroll_target.map(|_| scroll_deadline.saturating_duration_since(Instant::now()));
+        let Some(event) = read_event(timeout)? else {
+            scroll_step += 1;
+            scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
+            continue;
+        };
+        let Event::Key(key) = event else {
+            if matches!(event, Event::Resize(..)) {
+                scroll_target = None;
+            }
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        match exit.handle_key(key, false) {
+            KeyAction::Interrupt | KeyAction::Quit => return Err(interrupted()),
+            KeyAction::Handled => continue,
+            KeyAction::Pass => {}
+        }
+        if let Some(window) = &mut popup {
+            if window.handle_key(key) {
+                popup = None;
+            }
+            continue;
+        }
+        if !editor.mode.is_text() && help::Popup::opens(key) {
+            popup = Some(help::Popup::new(help::Page::Filter));
+            continue;
+        }
+        if back_key(key) && (key.code == KeyCode::Esc || !editor.mode.is_text()) {
+            return Ok(Action::Cancel);
+        }
+        if matches!(editor.mode, Mode::Navigate) && opens(key) {
+            let mut draft = editor.draft.clone();
+            for (conditions, base) in draft.0.iter_mut().zip(&bases) {
+                if *base != ColumnBase::Boolean && !conditions[0].operator.needs_value() {
+                    conditions.truncate(1);
+                    conditions[0].value.clear();
+                }
+            }
+            match draft.to_request(&bases) {
+                Ok(request) => {
+                    for conditions in &mut draft.0 {
+                        conditions.retain(Condition::is_active);
+                    }
+                    return Ok(Action::Apply(draft, request));
+                }
+                Err(error) => {
+                    editor.row = error.column;
+                    editor.cell = FIRST_VALUE + error.condition;
+                    editor.error = Some(error.message);
+                }
+            }
+        } else if matches!(editor.mode, Mode::Navigate)
+            && editor.cell == NAME
+            && key.code == KeyCode::Enter
+            && letter_shortcut(key)
+            && let Some((name, _)) = source.columns.get(editor.row)
+        {
+            popup = Some(help::Popup::value("Имя колонки", name));
+        } else {
+            editor.handle_key(key);
+        }
+    }
+}
+
+#[derive(Default)]
+enum Mode {
+    #[default]
+    Navigate,
+    Text {
+        cursor: usize,
+        from_add: bool,
+    },
+    Menu {
+        choices: Vec<Choice>,
+        selected: usize,
+    },
+}
+
+impl Mode {
+    fn is_text(&self) -> bool {
+        matches!(self, Self::Text { .. })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Choice {
+    Operator(Operator),
+    Boolean(&'static str),
+}
+
+impl Choice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Operator(operator) => operator.label(),
+            Self::Boolean("") => "Без условия",
+            Self::Boolean(value) => value,
+        }
+    }
+}
+
+struct Editor<'a> {
+    columns: &'a [(String, ColumnBase)],
+    draft: ColumnFilters,
+    row: usize,
+    cell: usize,
+    position: Position,
+    mode: Mode,
+    error: Option<&'a str>,
+}
+
+impl<'a> Editor<'a> {
+    fn new(
+        columns: &'a [(String, ColumnBase)],
+        mut draft: ColumnFilters,
+        row: usize,
+        seed: Option<Condition>,
+    ) -> Self {
+        draft.0.resize_with(columns.len(), Vec::new);
+        let row = row.min(columns.len().saturating_sub(1));
+        let mut cell = FIRST_VALUE;
+        if let Some((conditions, seed)) = draft.0.get_mut(row).zip(seed) {
+            // Opening the editor must not broaden an already filtered row.
+            if conditions.is_empty() {
+                conditions.push(seed);
+            } else if let Some(index) = conditions.iter().position(|condition| *condition == seed) {
+                cell += index;
+            }
+        }
+        for (conditions, &(_, base)) in draft.0.iter_mut().zip(columns) {
+            if conditions.is_empty() {
+                conditions.push(Condition::new(Operator::default_for(base), ""));
+            }
+        }
+        let mut editor = Self {
+            columns,
+            draft,
+            row,
+            cell,
+            position: Position::default(),
+            mode: Mode::Navigate,
+            error: None,
+        };
+        if !columns.is_empty() {
+            editor.cell = editor.cell.min(editor.last_cell(row));
+        }
+        editor
+    }
+
+    fn operator(&self, row: usize) -> Operator {
+        if self.columns[row].1 == ColumnBase::Boolean {
+            Operator::Equal
+        } else {
+            self.draft.0[row][0].operator
+        }
+    }
+
+    fn last_cell(&self, row: usize) -> usize {
+        if self.operator(row).needs_value() {
+            FIRST_VALUE + self.draft.0[row].len()
+        } else {
+            COMPARISON
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        if self.columns.is_empty()
+            || !matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+        {
+            return;
+        }
+        self.mode = match std::mem::take(&mut self.mode) {
+            Mode::Navigate => self.navigate(key),
+            Mode::Text {
+                mut cursor,
+                mut from_add,
+            } => {
+                let condition = &mut self.draft.0[self.row][self.cell - FIRST_VALUE];
+                if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press {
+                    if condition.operator == Operator::Like
+                        && !condition.value.is_empty()
+                        && !condition.value.ends_with('%')
+                    {
+                        condition.value.push('%');
+                    }
+                    Mode::Navigate
+                } else {
+                    // Ignore repeats from the shortcut that opened this field.
+                    if !from_add || !is_add_key(key.code) || key.kind != KeyEventKind::Repeat {
+                        if is_add_key(key.code) {
+                            from_add = false;
+                        }
+                        edit_text(&mut condition.value, &mut cursor, key.code);
+                        self.error = None;
+                    }
+                    Mode::Text { cursor, from_add }
+                }
+            }
+            Mode::Menu {
+                choices,
+                mut selected,
+            } => {
+                match key.code {
+                    KeyCode::Up => selected = selected.saturating_sub(1),
+                    KeyCode::Down => selected = (selected + 1).min(choices.len() - 1),
+                    KeyCode::Home => selected = 0,
+                    KeyCode::End => selected = choices.len() - 1,
+                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                        self.commit_choice(choices[selected]);
+                        return;
+                    }
+                    _ => {}
+                }
+                Mode::Menu { choices, selected }
+            }
+        };
+    }
+
+    fn navigate(&mut self, key: KeyEvent) -> Mode {
+        match key.code {
+            KeyCode::Left => self.cell = self.cell.saturating_sub(1),
+            KeyCode::Right => self.cell = (self.cell + 1).min(self.last_cell(self.row)),
+            KeyCode::Up | KeyCode::Down => {
+                self.row = if key.code == KeyCode::Up {
+                    self.row.saturating_sub(1)
+                } else {
+                    (self.row + 1).min(self.columns.len() - 1)
+                };
+                self.cell = self.cell.min(self.last_cell(self.row));
+            }
+            KeyCode::Enter if key.kind == KeyEventKind::Press => return self.activate_cell(),
+            code if is_add_key(code) && letter_shortcut(key) => {
+                if self.add_alternative() {
+                    let mut mode = self.activate_cell();
+                    if let Mode::Text { from_add, .. } = &mut mode {
+                        *from_add = true;
+                    }
+                    return mode;
+                }
+            }
+            KeyCode::Char('d' | 'D' | 'в' | 'В') if letter_shortcut(key) => {
+                let values = &mut self.draft.0[self.row];
+                if values.len() > 1 {
+                    values.pop();
+                    self.cell = self.cell.min(FIRST_VALUE + values.len() - 1);
+                    self.error = None;
+                }
+            }
+            KeyCode::Char('c' | 'C' | 'с' | 'С') if letter_shortcut(key) => {
+                let mut operator = self.operator(self.row);
+                if !operator.needs_value() {
+                    operator = Operator::default_for(self.columns[self.row].1);
+                }
+                let values = &mut self.draft.0[self.row];
+                values.truncate(1);
+                values[0] = Condition::new(operator, "");
+                self.cell = FIRST_VALUE;
+                self.error = None;
+            }
+            KeyCode::Delete | KeyCode::F(3) if key.kind == KeyEventKind::Press => {
+                if (FIRST_VALUE..self.last_cell(self.row)).contains(&self.cell) {
+                    let operator = self.operator(self.row);
+                    let values = &mut self.draft.0[self.row];
+                    if values.len() == 1 {
+                        values[0] = Condition::new(operator, "");
+                    } else {
+                        values.remove(self.cell - FIRST_VALUE);
+                    }
+                    self.error = None;
+                }
+            }
+            KeyCode::F(4) if key.kind == KeyEventKind::Press => {
+                *self = Self::new(
+                    self.columns,
+                    ColumnFilters::new(self.columns.len()),
+                    0,
+                    None,
+                );
+            }
+            _ => {}
+        }
+        Mode::Navigate
+    }
+
+    fn add_alternative(&mut self) -> bool {
+        let operator = self.operator(self.row);
+        if !operator.needs_value() {
+            return false;
+        }
+        let values = &mut self.draft.0[self.row];
+        self.cell = FIRST_VALUE + values.len();
+        values.push(Condition::new(operator, ""));
+        self.error = None;
+        true
+    }
+
+    fn activate_cell(&mut self) -> Mode {
+        let base = self.columns[self.row].1;
+        let operator = self.operator(self.row);
+        match self.cell {
+            COMPARISON => {
+                let options = if base == ColumnBase::Boolean {
+                    &[Operator::Equal]
+                } else {
+                    Operator::choices(base)
+                };
+                let selected = options
+                    .iter()
+                    .position(|&option| option == operator)
+                    .unwrap_or(0);
+                Mode::Menu {
+                    choices: options.iter().copied().map(Choice::Operator).collect(),
+                    selected,
+                }
+            }
+            FIRST_VALUE.. if self.cell == self.last_cell(self.row) => {
+                self.add_alternative();
+                Mode::Navigate
+            }
+            FIRST_VALUE.. => {
+                let condition = &self.draft.0[self.row][self.cell - FIRST_VALUE];
+                if base == ColumnBase::Boolean {
+                    let values = ["", "true", "false", "null"];
+                    let selected = values
+                        .iter()
+                        .position(|&value| value == boolean_text(condition))
+                        .unwrap_or(0);
+                    Mode::Menu {
+                        choices: values.into_iter().map(Choice::Boolean).collect(),
+                        selected,
+                    }
+                } else {
+                    Mode::Text {
+                        cursor: condition.value.len(),
+                        from_add: false,
+                    }
+                }
+            }
+            _ => Mode::Navigate,
+        }
+    }
+
+    fn commit_choice(&mut self, choice: Choice) {
+        match choice {
+            Choice::Operator(operator) if self.columns[self.row].1 != ColumnBase::Boolean => {
+                for condition in &mut self.draft.0[self.row] {
+                    condition.operator = operator;
+                }
+            }
+            Choice::Operator(_) => {}
+            Choice::Boolean("null") => {
+                self.draft.0[self.row][self.cell - FIRST_VALUE] =
+                    Condition::new(Operator::IsNull, "");
+            }
+            Choice::Boolean(value) => {
+                self.draft.0[self.row][self.cell - FIRST_VALUE] =
+                    Condition::new(Operator::Equal, value);
+            }
+        }
+        self.error = None;
+    }
+
+    fn render(
+        &mut self,
+        frame: &mut Frame,
+        source: &Source<'_>,
+        scroll_target: Option<ScrollTarget>,
+        scroll_step: usize,
+    ) -> Option<ScrollTarget> {
+        let status_height = u16::from(self.error.is_some());
+        let show_title = frame.area().height >= 4 + status_height;
+        let [title, body, status, footer] = Layout::vertical([
+            Constraint::Length(u16::from(show_title)),
+            Constraint::Fill(1),
+            Constraint::Length(status_height),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
+        frame.render_widget(Paragraph::new(format!("Фильтр: {}", source.title)), title);
+        if let Some(error) = self.error {
+            frame.render_widget(Paragraph::new(error), status);
+        }
+        render_footer(frame, footer, help::HINT, source.connection);
+        let target = if self.columns.is_empty() {
+            frame.render_widget(Paragraph::new("Нет отображаемых колонок"), body);
+            None
+        } else {
+            self.render_grid(frame, body, scroll_target, scroll_step)
+        };
+        if let Mode::Menu { choices, selected } = &self.mode {
+            render_menu(frame, choices, *selected);
+        }
+        target
+    }
+
+    fn render_grid(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        scroll_target: Option<ScrollTarget>,
+        scroll_step: usize,
+    ) -> Option<ScrollTarget> {
+        let last_cell = (0..self.columns.len())
+            .map(|row| self.last_cell(row))
+            .max()
+            .unwrap_or(COMPARISON);
+        let mut headers = ["№", "Имя колонки", "Base", "Сравнение", "Значение"]
+            .map(String::from)
+            .to_vec();
+        if last_cell > FIRST_VALUE {
+            headers.extend((1..last_cell - FIRST_VALUE).map(|index| format!("ИЛИ {index}")));
+            headers.push("Добавить".into());
+        }
+        let mut rows: Vec<_> = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(row, (name, base))| {
+                let operator = self.operator(row);
+                let mut cells = vec![
+                    format!("C_{}", row + 1),
+                    name.clone(),
+                    base_name(*base).into(),
+                    operator.label().into(),
+                ];
+                if operator.needs_value() {
+                    for condition in &self.draft.0[row] {
+                        let value = if *base == ColumnBase::Boolean {
+                            boolean_text(condition)
+                        } else {
+                            &condition.value
+                        };
+                        cells.push(value.into());
+                    }
+                    cells.push("+".into());
+                }
+                cells.resize_with(headers.len(), String::new);
+                cells
+            })
+            .collect();
+        self.position.row = self.row;
+        self.position.column = self.cell;
+        let mut grid = Grid::new(&headers, &rows, &self.position);
+        if let Mode::Text { cursor, .. } = self.mode {
+            let value = &mut rows[self.row][self.cell];
+            *value = cursor_text(value, cursor, grid.selected_width(area.width));
+        }
+        let target = grid.render(frame, area, &headers, &rows, scroll_target, scroll_step);
+        self.position = grid.position();
+        target.filter(|_| self.cell == NAME)
+    }
+}
+
+fn boolean_text(condition: &Condition) -> &str {
+    if condition.operator == Operator::IsNull {
+        "null"
+    } else {
+        &condition.value
+    }
+}
+
+fn base_name(base: ColumnBase) -> &'static str {
+    match base {
+        ColumnBase::Memo => "MEMO",
+        ColumnBase::Date => "DATE",
+        ColumnBase::String => "STRING",
+        ColumnBase::Number => "NUMBER",
+        ColumnBase::Boolean => "BOOLEAN",
+        ColumnBase::Reference => "REFERENCE",
+        ColumnBase::Collection => "COLLECTION",
+        ColumnBase::Ole => "OLE",
+        ColumnBase::Null => "NULL",
+        ColumnBase::State => "STATE",
+    }
+}
+
+fn render_menu(frame: &mut Frame, choices: &[Choice], selected: usize) {
+    let area = frame.area();
+    if area.is_empty() {
+        return;
+    }
+    let width = area.width.min(28);
+    let bordered = width > 2 && area.height > 2;
+    let border = if bordered { 2 } else { 0 };
+    let visible = choices.len().min(usize::from(area.height - border));
+    let height = u16::try_from(visible).unwrap_or_default() + border;
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let first = (selected + 1).saturating_sub(visible);
+    let lines = choices
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(visible)
+        .map(|(index, choice)| {
+            Line::styled(
+                choice.label(),
+                if index == selected {
+                    SELECTED
+                } else {
+                    Style::default()
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut menu = Paragraph::new(lines);
+    if bordered {
+        let title = match choices[0] {
+            Choice::Operator(_) => " Тип сравнения ",
+            Choice::Boolean(_) => " Значение ",
+        };
+        menu = menu.block(Block::bordered().title(title));
+    }
+    frame.render_widget(Clear, popup);
+    frame.render_widget(menu, popup);
+}
+
+fn edit_text(value: &mut String, cursor: &mut usize, code: KeyCode) {
+    let previous = value[..*cursor]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(index, _)| index);
+    let next = value[*cursor..]
+        .chars()
+        .next()
+        .map_or(*cursor, |ch| *cursor + ch.len_utf8());
+    match code {
+        KeyCode::Char(ch) if !ch.is_control() => {
+            value.insert(*cursor, ch);
+            *cursor += ch.len_utf8();
+        }
+        KeyCode::Backspace => {
+            value.drain(previous..*cursor);
+            *cursor = previous;
+        }
+        KeyCode::Delete => {
+            value.drain(*cursor..next);
+        }
+        KeyCode::Left => *cursor = previous,
+        KeyCode::Right => *cursor = next,
+        KeyCode::Home => *cursor = 0,
+        KeyCode::End => *cursor = value.len(),
+        _ => {}
+    }
+}
+
+fn cursor_text(value: &str, cursor: usize, width: u16) -> String {
+    let (prefix, suffix) = value.split_at(cursor);
+    let prefix = single_line(prefix);
+    let span = Span::raw(prefix.as_ref());
+    let mut visible = span.width();
+    let mut start = 0;
+    for grapheme in span.styled_graphemes(Style::default()) {
+        if visible < usize::from(width.max(1)) {
+            break;
+        }
+        visible = visible.saturating_sub(Span::raw(grapheme.symbol).width());
+        start += grapheme.symbol.len();
+    }
+    format!("{}▏{}", &prefix[start..], single_line(suffix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn filter_shortcut_accepts_both_layouts_and_only_presses() {
+        for ch in ['f', 'F', 'а', 'А'] {
+            for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+                assert!(opens(KeyEvent::new(KeyCode::Char(ch), modifiers)));
+            }
+            assert!(!opens(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::CONTROL
+            )));
+            assert!(!opens(KeyEvent::new_with_kind(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat
+            )));
+        }
+    }
+
+    #[test]
+    fn seed_keeps_full_value_and_selects_its_grid_row_without_editing() {
+        let columns = [
+            ("Text".into(), ColumnBase::String),
+            ("Name".into(), ColumnBase::String),
+        ];
+        let mut editor = Editor::new(
+            &columns,
+            ColumnFilters::new(2),
+            1,
+            Some(Condition::new(Operator::Equal, "A long cell value")),
+        );
+        assert_eq!((editor.row, editor.cell), (1, FIRST_VALUE));
+        editor.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        assert_eq!(editor.draft.0[1][0].value, "A long cell value");
+    }
+
+    #[test]
+    fn short_terminal_shows_the_selected_row_and_error() {
+        let columns = [("Date".into(), ColumnBase::Date)];
+        let mut editor = Editor::new(
+            &columns,
+            ColumnFilters::new(1),
+            0,
+            Some(Condition::new(Operator::Equal, "31.02.2026")),
+        );
+        editor.error = Some("Дата недействительна");
+        let source = Source {
+            title: "View",
+            columns: &columns,
+            connection: "",
+            error: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 4)).unwrap();
+        terminal
+            .draw(|frame| {
+                editor.render(frame, &source, None, 0);
+            })
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("C_1"), "{screen}");
+        assert!(screen.contains("31.02.2026"), "{screen}");
+        assert!(screen.contains("Дата недействительна"), "{screen}");
+    }
+
+    #[test]
+    fn grid_shows_alternatives_in_one_row_and_centers_the_operator_menu() {
+        let columns = [("Полное имя".into(), ColumnBase::String)];
+        let draft = ColumnFilters(vec![vec![
+            Condition::new(Operator::Like, "Первое"),
+            Condition::new(Operator::Like, "Второе"),
+        ]]);
+        let mut editor = Editor::new(&columns, draft, 0, None);
+        let source = Source {
+            title: "View",
+            columns: &columns,
+            connection: "",
+            error: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal
+            .draw(|frame| {
+                editor.render(frame, &source, None, 0);
+            })
+            .unwrap();
+        let row = |backend: &TestBackend, y: u16| {
+            (0..80)
+                .map(|x| backend.buffer()[(x, y)].symbol())
+                .collect::<String>()
+        };
+        let header = row(terminal.backend(), 1);
+        for text in ["№", "Имя колонки", "Base", "Сравнение", "Значение", "ИЛИ 1"]
+        {
+            assert!(header.contains(text), "{header}");
+        }
+        let grid_row = row(terminal.backend(), 2);
+        for text in [
+            "C_1",
+            "Полное имя",
+            "STRING",
+            "LIKE",
+            "Первое",
+            "Второе",
+            "+",
+        ] {
+            assert!(grid_row.contains(text), "{grid_row}");
+        }
+        assert_eq!(row(terminal.backend(), 19).trim_end(), help::HINT);
+        for key in [KeyCode::Left, KeyCode::Enter] {
+            editor.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+        }
+        terminal
+            .draw(|frame| {
+                editor.render(frame, &source, None, 0);
+            })
+            .unwrap();
+        let top = row(terminal.backend(), 4);
+        assert!(top.starts_with(&" ".repeat(26)), "{top}");
+        assert!(top.contains("Тип сравнения"), "{top}");
+    }
+
+    #[test]
+    fn seeding_does_not_add_an_alternative_to_an_existing_comparison() {
+        let columns = [("Text".into(), ColumnBase::String)];
+        let editor = Editor::new(
+            &columns,
+            ColumnFilters(vec![vec![Condition::new(Operator::NotEqual, "A")]]),
+            0,
+            Some(Condition::new(Operator::Equal, "B")),
+        );
+        assert_eq!(editor.draft.0[0], [Condition::new(Operator::NotEqual, "A")]);
+    }
+
+    #[test]
+    fn plus_keeps_both_preceding_values_visible_when_they_fit() {
+        let columns = [("Name".into(), ColumnBase::String)];
+        let source = Source {
+            title: "View",
+            columns: &columns,
+            connection: "",
+            error: None,
+        };
+        let mut editor = Editor::new(
+            &columns,
+            ColumnFilters(vec![
+                ["One", "Two", "Three"]
+                    .map(|value| Condition::new(Operator::Equal, value))
+                    .to_vec(),
+            ]),
+            0,
+            None,
+        );
+        editor.cell = editor.last_cell(0);
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        terminal
+            .draw(|frame| {
+                editor.render(frame, &source, None, 0);
+            })
+            .unwrap();
+        let row: String = (0..80)
+            .map(|x| terminal.backend().buffer()[(x, 2)].symbol())
+            .collect();
+        for value in ["Two", "Three", "+"] {
+            assert!(row.contains(value), "{row}");
+        }
+    }
+
+    #[test]
+    fn alternative_shortcuts_work_in_both_layouts_and_only_on_the_focused_row() {
+        let columns = [
+            ("Current".into(), ColumnBase::String),
+            ("Other".into(), ColumnBase::String),
+        ];
+        for (add, delete, clear) in [
+            ('a', 'd', 'c'),
+            ('A', 'D', 'C'),
+            ('ф', 'в', 'с'),
+            ('Ф', 'В', 'С'),
+        ] {
+            let mut editor = Editor::new(
+                &columns,
+                ColumnFilters(vec![
+                    vec![Condition::new(Operator::Like, "one")],
+                    vec![Condition::new(Operator::Like, "other")],
+                ]),
+                0,
+                None,
+            );
+            let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            editor.handle_key(key(add));
+            assert_eq!((editor.draft.0[0].len(), editor.cell), (2, FIRST_VALUE + 1));
+            editor.handle_key(key('X'));
+            editor.handle_key(enter);
+            assert_eq!(editor.draft.0[0][1].value, "X%");
+            editor.handle_key(key(delete));
+            editor.handle_key(key(delete));
+            assert_eq!(editor.draft.0[0][0].value, "one");
+            assert_eq!((editor.draft.0[0].len(), editor.cell), (1, FIRST_VALUE));
+            editor.handle_key(key(add));
+            editor.handle_key(enter);
+            editor.handle_key(key(clear));
+            assert_eq!(editor.draft.0[0], [Condition::new(Operator::Like, "")]);
+            assert_eq!(editor.draft.0[1], [Condition::new(Operator::Like, "other")]);
+        }
+    }
+
+    #[test]
+    fn holding_add_does_not_insert_the_shortcut_into_the_new_value() {
+        let columns = [("Text".into(), ColumnBase::String)];
+        for ch in ['a', 'Ф'] {
+            let mut editor = Editor::new(&columns, ColumnFilters::new(1), 0, None);
+            let mut repeats = help::KeyRepeats::default();
+            for kind in [
+                KeyEventKind::Press,
+                KeyEventKind::Press,
+                KeyEventKind::Release,
+                KeyEventKind::Press,
+            ] {
+                let event = Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Char(ch),
+                    KeyModifiers::NONE,
+                    kind,
+                ));
+                if let Event::Key(key) = repeats.normalize(event)
+                    && key.kind != KeyEventKind::Release
+                {
+                    editor.handle_key(key);
+                }
+            }
+            assert_eq!(editor.draft.0[0].len(), 2);
+            assert_eq!(editor.draft.0[0][1].value, ch.to_string());
+        }
+    }
+
+    #[test]
+    fn adding_a_boolean_alternative_opens_its_value_picker() {
+        let columns = [("Flag".into(), ColumnBase::Boolean)];
+        let mut editor = Editor::new(&columns, ColumnFilters::new(1), 0, None);
+        for code in [KeyCode::Char('a'), KeyCode::Down, KeyCode::Enter] {
+            editor.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        assert_eq!(editor.draft.0[0][1].value, "true");
+    }
+
+    #[test]
+    fn confirming_like_text_adds_one_suffix_to_nonempty_patterns() {
+        let columns = [("Text".into(), ColumnBase::String)];
+        for (input, expected) in [("afdc", "afdc%"), ("abc%", "abc%"), ("", "")] {
+            let mut editor = Editor::new(&columns, ColumnFilters::new(1), 0, None);
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            editor.handle_key(enter);
+            for ch in input.chars() {
+                editor.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            }
+            editor.handle_key(enter);
+            assert_eq!(
+                editor.draft.0[0][0],
+                Condition::new(Operator::Like, expected)
+            );
+        }
+    }
+
+    #[test]
+    fn focused_long_name_scrolls_and_enter_opens_its_full_value() {
+        let name = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let columns = [(name.into(), ColumnBase::String)];
+        let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        let mut stage = 0;
+        let action = edit(
+            &mut terminal,
+            Source {
+                title: "View",
+                columns: &columns,
+                connection: "",
+                error: None,
+            },
+            ColumnFilters::new(1),
+            0,
+            None,
+            &mut |timeout| {
+                stage += 1;
+                if stage == 4 {
+                    assert!(timeout.is_some());
+                    return Ok(None);
+                }
+                let code = match stage {
+                    1..=3 => KeyCode::Left,
+                    5 => KeyCode::Enter,
+                    6 => KeyCode::Esc,
+                    7 => KeyCode::Char('А'),
+                    _ => panic!("closing the value popup should return to the editor"),
+                };
+                Ok(Some(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))))
+            },
+        )
+        .unwrap();
+        assert!(matches!(action, Action::Apply(_, None)));
+        assert_eq!(stage, 7);
+    }
+}
