@@ -23,12 +23,13 @@ use super::{
 };
 use crate::{
     names::single_line,
-    view_filter::{ColumnFilters, Condition, Operator},
+    view_filter::{ColumnFilter, ColumnFilters, Condition, Operator},
 };
 
 const NAME: usize = 1;
-const COMPARISON: usize = 3;
-const FIRST_VALUE: usize = 4;
+const CASE_SENSITIVE: usize = 3;
+const COMPARISON: usize = 4;
+const FIRST_VALUE: usize = 5;
 const SELECTED: Style = Style::new().add_modifier(Modifier::REVERSED);
 
 pub(super) enum Action {
@@ -132,7 +133,8 @@ where
         }
         if matches!(editor.mode, Mode::Navigate) && opens(key) {
             let mut draft = editor.draft.clone();
-            for (conditions, base) in draft.0.iter_mut().zip(&bases) {
+            for (filter, base) in draft.0.iter_mut().zip(&bases) {
+                let conditions = &mut filter.conditions;
                 if *base != ColumnBase::Boolean && !conditions[0].operator.needs_value() {
                     conditions.truncate(1);
                     conditions[0].value.clear();
@@ -140,8 +142,8 @@ where
             }
             match draft.to_request(&bases) {
                 Ok(request) => {
-                    for conditions in &mut draft.0 {
-                        conditions.retain(Condition::is_active);
+                    for filter in &mut draft.0 {
+                        filter.conditions.retain(Condition::is_active);
                     }
                     return Ok(Action::Apply(draft, request));
                 }
@@ -217,10 +219,11 @@ impl<'a> Editor<'a> {
         row: usize,
         seed: Option<Condition>,
     ) -> Self {
-        draft.0.resize_with(columns.len(), Vec::new);
+        draft.0.resize_with(columns.len(), ColumnFilter::default);
         let row = row.min(columns.len().saturating_sub(1));
         let mut cell = FIRST_VALUE;
-        if let Some((conditions, seed)) = draft.0.get_mut(row).zip(seed) {
+        if let Some((filter, seed)) = draft.0.get_mut(row).zip(seed) {
+            let conditions = &mut filter.conditions;
             // Opening the editor must not broaden an already filtered row.
             if conditions.is_empty() {
                 conditions.push(seed);
@@ -228,7 +231,8 @@ impl<'a> Editor<'a> {
                 cell += index;
             }
         }
-        for (conditions, &(_, base)) in draft.0.iter_mut().zip(columns) {
+        for (filter, &(_, base)) in draft.0.iter_mut().zip(columns) {
+            let conditions = &mut filter.conditions;
             if conditions.is_empty() {
                 conditions.push(Condition::new(Operator::default_for(base), ""));
             }
@@ -252,13 +256,13 @@ impl<'a> Editor<'a> {
         if self.columns[row].1 == ColumnBase::Boolean {
             Operator::Equal
         } else {
-            self.draft.0[row][0].operator
+            self.draft.0[row].conditions[0].operator
         }
     }
 
     fn last_cell(&self, row: usize) -> usize {
         if self.operator(row).needs_value() {
-            FIRST_VALUE + self.draft.0[row].len()
+            FIRST_VALUE + self.draft.0[row].conditions.len()
         } else {
             COMPARISON
         }
@@ -276,7 +280,7 @@ impl<'a> Editor<'a> {
                 mut cursor,
                 mut from_add,
             } => {
-                let condition = &mut self.draft.0[self.row][self.cell - FIRST_VALUE];
+                let condition = &mut self.draft.0[self.row].conditions[self.cell - FIRST_VALUE];
                 if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press {
                     if condition.operator == Operator::Like
                         && !condition.value.is_empty()
@@ -329,6 +333,13 @@ impl<'a> Editor<'a> {
                 };
                 self.cell = self.cell.min(self.last_cell(self.row));
             }
+            KeyCode::Enter | KeyCode::Char(' ')
+                if self.cell == CASE_SENSITIVE && key.kind == KeyEventKind::Press =>
+            {
+                let filter = &mut self.draft.0[self.row];
+                filter.case_sensitive = !filter.case_sensitive;
+                self.error = None;
+            }
             KeyCode::Enter if key.kind == KeyEventKind::Press => return self.activate_cell(),
             code if is_add_key(code) && letter_shortcut(key) => {
                 if self.add_alternative() {
@@ -340,7 +351,7 @@ impl<'a> Editor<'a> {
                 }
             }
             KeyCode::Char('d' | 'D' | 'в' | 'В') if letter_shortcut(key) => {
-                let values = &mut self.draft.0[self.row];
+                let values = &mut self.draft.0[self.row].conditions;
                 if values.len() > 1 {
                     values.pop();
                     self.cell = self.cell.min(FIRST_VALUE + values.len() - 1);
@@ -352,7 +363,7 @@ impl<'a> Editor<'a> {
                 if !operator.needs_value() {
                     operator = Operator::default_for(self.columns[self.row].1);
                 }
-                let values = &mut self.draft.0[self.row];
+                let values = &mut self.draft.0[self.row].conditions;
                 values.truncate(1);
                 values[0] = Condition::new(operator, "");
                 self.cell = FIRST_VALUE;
@@ -361,7 +372,7 @@ impl<'a> Editor<'a> {
             KeyCode::Delete | KeyCode::F(3) if key.kind == KeyEventKind::Press => {
                 if (FIRST_VALUE..self.last_cell(self.row)).contains(&self.cell) {
                     let operator = self.operator(self.row);
-                    let values = &mut self.draft.0[self.row];
+                    let values = &mut self.draft.0[self.row].conditions;
                     if values.len() == 1 {
                         values[0] = Condition::new(operator, "");
                     } else {
@@ -388,7 +399,7 @@ impl<'a> Editor<'a> {
         if !operator.needs_value() {
             return false;
         }
-        let values = &mut self.draft.0[self.row];
+        let values = &mut self.draft.0[self.row].conditions;
         self.cell = FIRST_VALUE + values.len();
         values.push(Condition::new(operator, ""));
         self.error = None;
@@ -419,7 +430,7 @@ impl<'a> Editor<'a> {
                 Mode::Navigate
             }
             FIRST_VALUE.. => {
-                let condition = &self.draft.0[self.row][self.cell - FIRST_VALUE];
+                let condition = &self.draft.0[self.row].conditions[self.cell - FIRST_VALUE];
                 if base == ColumnBase::Boolean {
                     let values = ["", "true", "false", "null"];
                     let selected = values
@@ -444,17 +455,17 @@ impl<'a> Editor<'a> {
     fn commit_choice(&mut self, choice: Choice) {
         match choice {
             Choice::Operator(operator) if self.columns[self.row].1 != ColumnBase::Boolean => {
-                for condition in &mut self.draft.0[self.row] {
+                for condition in &mut self.draft.0[self.row].conditions {
                     condition.operator = operator;
                 }
             }
             Choice::Operator(_) => {}
             Choice::Boolean("null") => {
-                self.draft.0[self.row][self.cell - FIRST_VALUE] =
+                self.draft.0[self.row].conditions[self.cell - FIRST_VALUE] =
                     Condition::new(Operator::IsNull, "");
             }
             Choice::Boolean(value) => {
-                self.draft.0[self.row][self.cell - FIRST_VALUE] =
+                self.draft.0[self.row].conditions[self.cell - FIRST_VALUE] =
                     Condition::new(Operator::Equal, value);
             }
         }
@@ -505,9 +516,16 @@ impl<'a> Editor<'a> {
             .map(|row| self.last_cell(row))
             .max()
             .unwrap_or(COMPARISON);
-        let mut headers = ["№", "Имя колонки", "Base", "Сравнение", "Значение"]
-            .map(String::from)
-            .to_vec();
+        let mut headers = [
+            "№",
+            "Имя колонки",
+            "Base",
+            "Учитывать регистр",
+            "Тип сравнения",
+            "Значение",
+        ]
+        .map(String::from)
+        .to_vec();
         if last_cell > FIRST_VALUE {
             headers.extend((1..last_cell - FIRST_VALUE).map(|index| format!("ИЛИ {index}")));
             headers.push("Добавить".into());
@@ -518,14 +536,21 @@ impl<'a> Editor<'a> {
             .enumerate()
             .map(|(row, (name, base))| {
                 let operator = self.operator(row);
+                let filter = &self.draft.0[row];
+                let checkbox = if filter.case_sensitive {
+                    "[✓]"
+                } else {
+                    "[ ]"
+                };
                 let mut cells = vec![
                     format!("C_{}", row + 1),
                     name.clone(),
                     base_name(*base).into(),
+                    checkbox.into(),
                     operator.label().into(),
                 ];
                 if operator.needs_value() {
-                    for condition in &self.draft.0[row] {
+                    for condition in &filter.conditions {
                         let value = if *base == ColumnBase::Boolean {
                             boolean_text(condition)
                         } else {
@@ -702,7 +727,7 @@ mod tests {
         );
         assert_eq!((editor.row, editor.cell), (1, FIRST_VALUE));
         editor.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
-        assert_eq!(editor.draft.0[1][0].value, "A long cell value");
+        assert_eq!(editor.draft.0[1].conditions[0].value, "A long cell value");
     }
 
     #[test]
@@ -742,7 +767,7 @@ mod tests {
     #[test]
     fn grid_shows_alternatives_in_one_row_and_centers_the_operator_menu() {
         let columns = [("Полное имя".into(), ColumnBase::String)];
-        let draft = ColumnFilters(vec![vec![
+        let draft = draft_with_conditions([vec![
             Condition::new(Operator::Like, "Первое"),
             Condition::new(Operator::Like, "Второе"),
         ]]);
@@ -753,27 +778,39 @@ mod tests {
             connection: "",
             error: None,
         };
-        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let width = 120;
+        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
         terminal
             .draw(|frame| {
                 editor.render(frame, &source, None, 0);
             })
             .unwrap();
         let row = |backend: &TestBackend, y: u16| {
-            (0..80)
+            (0..width)
                 .map(|x| backend.buffer()[(x, y)].symbol())
                 .collect::<String>()
         };
         let header = row(terminal.backend(), 1);
-        for text in ["№", "Имя колонки", "Base", "Сравнение", "Значение", "ИЛИ 1"]
-        {
-            assert!(header.contains(text), "{header}");
-        }
+        let headers = [
+            "№",
+            "Имя колонки",
+            "Base",
+            "Учитывать регистр",
+            "Тип сравнения",
+            "Значение",
+            "ИЛИ 1",
+        ];
+        let positions = headers.map(|text| header.find(text).unwrap_or_else(|| panic!("{header}")));
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "{header}"
+        );
         let grid_row = row(terminal.backend(), 2);
         for text in [
             "C_1",
             "Полное имя",
             "STRING",
+            "[ ]",
             "LIKE",
             "Первое",
             "Второе",
@@ -782,7 +819,16 @@ mod tests {
             assert!(grid_row.contains(text), "{grid_row}");
         }
         assert_eq!(row(terminal.backend(), 19).trim_end(), help::HINT);
-        for key in [KeyCode::Left, KeyCode::Enter] {
+        for key in [KeyCode::Left, KeyCode::Left, KeyCode::Enter] {
+            editor.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+        }
+        terminal
+            .draw(|frame| {
+                editor.render(frame, &source, None, 0);
+            })
+            .unwrap();
+        assert!(row(terminal.backend(), 2).contains("[✓]"));
+        for key in [KeyCode::Right, KeyCode::Enter] {
             editor.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
         }
         terminal
@@ -791,7 +837,7 @@ mod tests {
             })
             .unwrap();
         let top = row(terminal.backend(), 4);
-        assert!(top.starts_with(&" ".repeat(26)), "{top}");
+        assert!(top.starts_with(&" ".repeat(46)), "{top}");
         assert!(top.contains("Тип сравнения"), "{top}");
     }
 
@@ -800,11 +846,14 @@ mod tests {
         let columns = [("Text".into(), ColumnBase::String)];
         let editor = Editor::new(
             &columns,
-            ColumnFilters(vec![vec![Condition::new(Operator::NotEqual, "A")]]),
+            draft_with_conditions([vec![Condition::new(Operator::NotEqual, "A")]]),
             0,
             Some(Condition::new(Operator::Equal, "B")),
         );
-        assert_eq!(editor.draft.0[0], [Condition::new(Operator::NotEqual, "A")]);
+        assert_eq!(
+            editor.draft.0[0].conditions,
+            [Condition::new(Operator::NotEqual, "A")]
+        );
     }
 
     #[test]
@@ -818,11 +867,9 @@ mod tests {
         };
         let mut editor = Editor::new(
             &columns,
-            ColumnFilters(vec![
-                ["One", "Two", "Three"]
-                    .map(|value| Condition::new(Operator::Equal, value))
-                    .to_vec(),
-            ]),
+            draft_with_conditions([["One", "Two", "Three"]
+                .map(|value| Condition::new(Operator::Equal, value))
+                .to_vec()]),
             0,
             None,
         );
@@ -855,7 +902,7 @@ mod tests {
         ] {
             let mut editor = Editor::new(
                 &columns,
-                ColumnFilters(vec![
+                draft_with_conditions([
                     vec![Condition::new(Operator::Like, "one")],
                     vec![Condition::new(Operator::Like, "other")],
                 ]),
@@ -865,19 +912,31 @@ mod tests {
             let key = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
             let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
             editor.handle_key(key(add));
-            assert_eq!((editor.draft.0[0].len(), editor.cell), (2, FIRST_VALUE + 1));
+            assert_eq!(
+                (editor.draft.0[0].conditions.len(), editor.cell),
+                (2, FIRST_VALUE + 1)
+            );
             editor.handle_key(key('X'));
             editor.handle_key(enter);
-            assert_eq!(editor.draft.0[0][1].value, "X%");
+            assert_eq!(editor.draft.0[0].conditions[1].value, "X%");
             editor.handle_key(key(delete));
             editor.handle_key(key(delete));
-            assert_eq!(editor.draft.0[0][0].value, "one");
-            assert_eq!((editor.draft.0[0].len(), editor.cell), (1, FIRST_VALUE));
+            assert_eq!(editor.draft.0[0].conditions[0].value, "one");
+            assert_eq!(
+                (editor.draft.0[0].conditions.len(), editor.cell),
+                (1, FIRST_VALUE)
+            );
             editor.handle_key(key(add));
             editor.handle_key(enter);
             editor.handle_key(key(clear));
-            assert_eq!(editor.draft.0[0], [Condition::new(Operator::Like, "")]);
-            assert_eq!(editor.draft.0[1], [Condition::new(Operator::Like, "other")]);
+            assert_eq!(
+                editor.draft.0[0].conditions,
+                [Condition::new(Operator::Like, "")]
+            );
+            assert_eq!(
+                editor.draft.0[1].conditions,
+                [Condition::new(Operator::Like, "other")]
+            );
         }
     }
 
@@ -926,19 +985,27 @@ mod tests {
             ('к', KeyModifiers::NONE),
             ('К', KeyModifiers::SHIFT),
         ] {
-            let draft = ColumnFilters(vec![
+            let mut draft = draft_with_conditions([
                 vec![
                     Condition::new(Operator::Equal, "one"),
                     Condition::new(Operator::Equal, "two"),
                 ],
                 vec![Condition::new(Operator::IsNull, "")],
             ]);
+            draft.0[0].case_sensitive = true;
             let mut editor = Editor::new(&columns, draft.clone(), 1, None);
             editor.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
             assert_eq!(editor.draft.0, draft.0);
             editor.handle_key(KeyEvent::new(KeyCode::Char(ch), modifiers));
-            assert_eq!(editor.draft.0[0], [Condition::new(Operator::Like, "")]);
-            assert_eq!(editor.draft.0[1], [Condition::new(Operator::Equal, "")]);
+            assert_eq!(
+                editor.draft.0[0].conditions,
+                [Condition::new(Operator::Like, "")]
+            );
+            assert_eq!(
+                editor.draft.0[1].conditions,
+                [Condition::new(Operator::Equal, "")]
+            );
+            assert!(!editor.draft.0[0].case_sensitive);
         }
     }
 
@@ -965,8 +1032,8 @@ mod tests {
                     editor.handle_key(key);
                 }
             }
-            assert_eq!(editor.draft.0[0].len(), 2);
-            assert_eq!(editor.draft.0[0][1].value, ch.to_string());
+            assert_eq!(editor.draft.0[0].conditions.len(), 2);
+            assert_eq!(editor.draft.0[0].conditions[1].value, ch.to_string());
         }
     }
 
@@ -977,7 +1044,7 @@ mod tests {
         for code in [KeyCode::Char('a'), KeyCode::Down, KeyCode::Enter] {
             editor.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
         }
-        assert_eq!(editor.draft.0[0][1].value, "true");
+        assert_eq!(editor.draft.0[0].conditions[1].value, "true");
     }
 
     #[test]
@@ -992,7 +1059,7 @@ mod tests {
             }
             editor.handle_key(enter);
             assert_eq!(
-                editor.draft.0[0][0],
+                editor.draft.0[0].conditions[0],
                 Condition::new(Operator::Like, expected)
             );
         }
@@ -1017,15 +1084,15 @@ mod tests {
             None,
             &mut |timeout| {
                 stage += 1;
-                if stage == 4 {
+                if stage == 5 {
                     assert!(timeout.is_some());
                     return Ok(None);
                 }
                 let code = match stage {
-                    1..=3 => KeyCode::Left,
-                    5 => KeyCode::Enter,
-                    6 => KeyCode::Esc,
-                    7 => KeyCode::Char('А'),
+                    1..=4 => KeyCode::Left,
+                    6 => KeyCode::Enter,
+                    7 => KeyCode::Esc,
+                    8 => KeyCode::Char('А'),
                     _ => panic!("closing the value popup should return to the editor"),
                 };
                 Ok(Some(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))))
@@ -1033,6 +1100,17 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(action, Action::Apply(_, None)));
-        assert_eq!(stage, 7);
+        assert_eq!(stage, 8);
+    }
+
+    fn draft_with_conditions<const N: usize>(rows: [Vec<Condition>; N]) -> ColumnFilters {
+        ColumnFilters(
+            rows.into_iter()
+                .map(|conditions| ColumnFilter {
+                    conditions,
+                    ..Default::default()
+                })
+                .collect(),
+        )
     }
 }

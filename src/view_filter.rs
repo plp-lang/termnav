@@ -115,8 +115,14 @@ impl Condition {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ColumnFilter {
+    pub(crate) conditions: Vec<Condition>,
+    pub(crate) case_sensitive: bool,
+}
+
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ColumnFilters(pub(crate) Vec<Vec<Condition>>);
+pub(crate) struct ColumnFilters(pub(crate) Vec<ColumnFilter>);
 
 #[derive(Debug)]
 pub(crate) struct InvalidCondition {
@@ -127,7 +133,7 @@ pub(crate) struct InvalidCondition {
 
 impl ColumnFilters {
     pub(crate) fn new(columns: usize) -> Self {
-        Self(vec![Vec::new(); columns])
+        Self(vec![ColumnFilter::default(); columns])
     }
 
     pub(crate) fn to_request(
@@ -135,9 +141,9 @@ impl ColumnFilters {
         bases: &[ColumnBase],
     ) -> Result<Option<UserFilter>, InvalidCondition> {
         let mut filters = Vec::new();
-        for (column, (conditions, &base)) in self.0.iter().zip(bases).enumerate() {
+        for (column, (filter, &base)) in self.0.iter().zip(bases).enumerate() {
             let mut alternatives = Vec::new();
-            for (index, condition) in conditions.iter().enumerate() {
+            for (index, condition) in filter.conditions.iter().enumerate() {
                 let operator = condition.operator;
                 if !condition.is_active() {
                     continue;
@@ -149,19 +155,18 @@ impl ColumnFilters {
                 })?;
                 let column_name = format!("C_{}", column + 1);
                 let operator_name = operator.label().into();
-                alternatives.push(match operator {
-                    Operator::Like | Operator::NotLike => {
-                        Filter::CaseInsensitive(CaseInsensitiveFilter {
-                            column_name,
-                            operator: operator_name,
-                            value,
-                        })
-                    }
-                    _ => Filter::Simple(SimpleFilter {
+                alternatives.push(if filter.case_sensitive {
+                    Filter::Simple(SimpleFilter {
                         column_name,
                         operator: operator_name,
                         value,
-                    }),
+                    })
+                } else {
+                    Filter::CaseInsensitive(CaseInsensitiveFilter {
+                        column_name,
+                        operator: operator_name,
+                        value: value.map(|value| value.to_uppercase()),
+                    })
                 });
             }
             if let Some(filter) = group(alternatives, Filter::Or) {
@@ -279,11 +284,11 @@ mod tests {
     fn serializes_and_of_column_or_groups() {
         let columns = [ColumnBase::String, ColumnBase::Number];
         let mut draft = ColumnFilters::new(columns.len());
-        draft.0[0] = vec![
-            Condition::new(Operator::Like, "A&%"),
-            Condition::new(Operator::Equal, "B"),
+        draft.0[0].conditions = vec![
+            Condition::new(Operator::Like, "а&%"),
+            Condition::new(Operator::Equal, "б"),
         ];
-        draft.0[1] = vec![Condition::new(Operator::Less, "9007199254740993,5")];
+        draft.0[1].conditions = vec![Condition::new(Operator::Less, "9007199254740993,5")];
         let filter = draft.to_request(&columns).unwrap().unwrap();
         let xml = quick_xml::se::to_string(&ViewDataGetCancelable {
             user_filter: Some(filter.as_borrowed()),
@@ -293,9 +298,9 @@ mod tests {
         assert!(
             xml.contains(concat!(
                 "<UserFilter><AND><OR>",
-                "<CaseInsensitiveFilter ColumnName=\"C_1\" Operator=\"LIKE\" Value=\"A&amp;%\"/>",
-                "<SimpleFilter ColumnName=\"C_1\" Operator=\"=\" Value=\"B\"/></OR>",
-                "<SimpleFilter ColumnName=\"C_2\" Operator=\"&lt;\" Value=\"9007199254740993.5\"/>",
+                "<CaseInsensitiveFilter ColumnName=\"C_1\" Operator=\"LIKE\" Value=\"А&amp;%\"/>",
+                "<CaseInsensitiveFilter ColumnName=\"C_1\" Operator=\"=\" Value=\"Б\"/></OR>",
+                "<CaseInsensitiveFilter ColumnName=\"C_2\" Operator=\"&lt;\" Value=\"9007199254740993.5\"/>",
                 "</AND></UserFilter>"
             )),
             "{xml}"
@@ -307,11 +312,11 @@ mod tests {
         let columns = [ColumnBase::Boolean];
         let mut draft = ColumnFilters::new(1);
         assert!(draft.to_request(&columns).unwrap().is_none());
-        draft.0[0] = vec![Condition::new(Operator::IsNull, "")];
+        draft.0[0].conditions = vec![Condition::new(Operator::IsNull, "")];
         let filter = draft.to_request(&columns).unwrap().unwrap();
         let xml = quick_xml::se::to_string(&filter.as_borrowed()).unwrap();
         assert!(
-            xml.contains("<SimpleFilter ColumnName=\"C_1\" Operator=\"IS NULL\"/>"),
+            xml.contains("<CaseInsensitiveFilter ColumnName=\"C_1\" Operator=\"IS NULL\"/>"),
             "{xml}"
         );
     }
@@ -321,10 +326,10 @@ mod tests {
         let columns = [ColumnBase::Date];
         let mut draft = ColumnFilters::new(1);
         for date in ["31.02.2026", "29.02.2026", "29.02.2024 24:00:00"] {
-            draft.0[0] = vec![Condition::new(Operator::Equal, date)];
+            draft.0[0].conditions = vec![Condition::new(Operator::Equal, date)];
             assert!(draft.to_request(&columns).is_err(), "{date}");
         }
-        draft.0[0] = vec![Condition::new(Operator::Equal, "29.02.2024")];
+        draft.0[0].conditions = vec![Condition::new(Operator::Equal, "29.02.2024")];
         assert!(draft.to_request(&columns).is_ok());
     }
 }

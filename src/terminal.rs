@@ -1664,7 +1664,7 @@ mod tests {
 
     #[tokio::test]
     async fn record_filter_uses_the_selected_visible_cell_and_applies_to_count() {
-        let rows = REFERENCE_SOURCE[2].replace("Link text", "A_B%");
+        let rows = REFERENCE_SOURCE[2].replace("Link text", "a_B%");
         let keys = [
             key_event(KeyCode::Down),
             key_event(KeyCode::Right),
@@ -1685,7 +1685,7 @@ mod tests {
         .await;
         assert_eq!(requests.len(), 5, "{output}");
         for request in &requests[3..] {
-            assert!(request.contains(r#"<UserFilter><AND><SimpleFilter ColumnName="C_2" Operator="=" Value="A_B%"/></AND></UserFilter>"#), "{request}");
+            assert!(request.contains(r#"<UserFilter><AND><CaseInsensitiveFilter ColumnName="C_2" Operator="=" Value="A_B%"/></AND></UserFilter>"#), "{request}");
         }
     }
 
@@ -1704,7 +1704,7 @@ mod tests {
                 key_event(KeyCode::Esc),
                 key_event(KeyCode::Char('а')),
                 key_event(KeyCode::Enter),
-                key_event(KeyCode::Char('X')),
+                key_event(KeyCode::Char('x')),
                 key_event(KeyCode::Enter),
                 key_event(KeyCode::Char('F')),
             ],
@@ -1717,7 +1717,11 @@ mod tests {
                 .all(|request| request.contains("ViewColumnsGet"))
         );
         assert!(requests[3].contains("ViewDataGetCancelable"));
-        assert!(requests[3].contains(r#"ColumnName="C_1" Operator="LIKE" Value="X%""#));
+        assert!(
+            requests[3].contains(
+                r#"<CaseInsensitiveFilter ColumnName="C_1" Operator="LIKE" Value="X%"/>"#
+            )
+        );
     }
 
     #[tokio::test]
@@ -1732,6 +1736,9 @@ mod tests {
             [
                 key_event(KeyCode::Char('f')),
                 key_event(KeyCode::Left),
+                key_event(KeyCode::Left),
+                key_event(KeyCode::Char(' ')),
+                key_event(KeyCode::Right),
                 key_event(KeyCode::Enter),
                 key_event(KeyCode::Home),
                 key_event(KeyCode::Down),
@@ -1739,12 +1746,12 @@ mod tests {
                 key_event(KeyCode::Enter),
                 key_event(KeyCode::Right),
                 key_event(KeyCode::Enter),
-                key_event(KeyCode::Char('X')),
+                key_event(KeyCode::Char('x')),
                 key_event(KeyCode::Enter),
                 key_event(KeyCode::Right),
                 key_event(KeyCode::Enter),
                 key_event(KeyCode::Enter),
-                key_event(KeyCode::Char('Y')),
+                key_event(KeyCode::Char('y')),
                 key_event(KeyCode::Enter),
                 key_event(KeyCode::Char('а')),
             ],
@@ -1754,8 +1761,8 @@ mod tests {
         assert!(
             requests[2].contains(concat!(
                 "<UserFilter><AND><OR>",
-                "<CaseInsensitiveFilter ColumnName=\"C_1\" Operator=\"LIKE\" Value=\"X%\"/>",
-                "<CaseInsensitiveFilter ColumnName=\"C_1\" Operator=\"LIKE\" Value=\"Y%\"/>",
+                "<SimpleFilter ColumnName=\"C_1\" Operator=\"LIKE\" Value=\"x%\"/>",
+                "<SimpleFilter ColumnName=\"C_1\" Operator=\"LIKE\" Value=\"y%\"/>",
                 "</OR></AND></UserFilter>",
             )),
             "{requests:?}"
@@ -1919,7 +1926,9 @@ mod tests {
             "{requests:?}"
         );
         assert!(
-            requests[5].contains(r#"ColumnName="C_2" Operator="=" Value="Link text""#),
+            requests[5].contains(
+                r#"<CaseInsensitiveFilter ColumnName="C_2" Operator="=" Value="LINK TEXT"/>"#
+            ),
             "{requests:?}"
         );
         assert!(output.contains("Количество записей: 0"), "{output}");
@@ -1945,6 +1954,9 @@ mod tests {
                 key_event(KeyCode::Right),
                 key_event(KeyCode::Enter),
                 key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Left),
+                key_event(KeyCode::Left),
+                key_event(KeyCode::Enter),
                 key_event(KeyCode::Char('f')),
                 Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
             ],
@@ -1957,7 +1969,9 @@ mod tests {
                 "{request}"
             );
             assert!(
-                request.contains(r#"ColumnName="C_1" Operator="=" Value="Object found""#),
+                request.contains(
+                    r#"<SimpleFilter ColumnName="C_1" Operator="=" Value="Object found"/>"#
+                ),
                 "{request}"
             );
         }
