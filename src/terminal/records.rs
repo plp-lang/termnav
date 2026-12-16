@@ -1,5 +1,4 @@
 use std::{
-    cell,
     collections::{HashMap, HashSet},
     io,
     time::{Duration, Instant},
@@ -37,8 +36,9 @@ const GRID_AXIS_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
 const SELECTED_CELL_STYLE: Style =
     GRID_AXIS_STYLE.add_modifier(Modifier::REVERSED.union(Modifier::UNDERLINED));
 const MARKED_STYLE: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
-const RECORDS_HINT: &str = "f · e · h · n | Tab — режим · Space — отметка";
-const HOLD_RECORDS_HINT: &str = "f · e · h · n | Tab — режим · Space + стрелки — выделить подряд";
+const RECORDS_HINT: &str = "f · e · h · n | Tab — режим · Space — начать выделение";
+const SELECTING_HINT: &str = "Выделение включено · Space — завершить";
+const DESELECTING_HINT: &str = "Снятие выделения · Space — завершить";
 const EMPTY_RECORDS_HINT: &str = "f · e · h · n | Нет записей · Tab — режим";
 
 pub(super) enum Action<'a> {
@@ -86,6 +86,12 @@ enum Focus {
     Headers,
 }
 
+#[derive(Clone, Copy)]
+enum MarkAction {
+    Add,
+    Remove,
+}
+
 #[derive(Default)]
 struct Selection {
     focus: Focus,
@@ -108,26 +114,12 @@ impl Selection {
         };
     }
 
-    fn toggle_mark(&mut self, grid: &Grid) {
-        match self.focus {
-            Focus::Rows => {
-                if let Some(row) = grid.state.selected()
-                    && !self.rows.remove(&row)
-                {
-                    self.rows.insert(row);
-                }
-            }
-            Focus::Headers => {
-                if let Some(index) = self
-                    .columns
-                    .iter()
-                    .position(|&column| column == grid.column)
-                {
-                    self.columns.remove(index);
-                } else {
-                    self.columns.push(grid.column);
-                }
-            }
+    fn start_marking(&mut self, index: usize) -> MarkAction {
+        if self.unmark(index) {
+            MarkAction::Remove
+        } else {
+            self.mark(index);
+            MarkAction::Add
         }
     }
 
@@ -148,47 +140,24 @@ impl Selection {
         }
     }
 
+    fn unmark(&mut self, index: usize) -> bool {
+        match self.focus {
+            Focus::Rows => self.rows.remove(&index),
+            Focus::Headers => {
+                let Some(position) = self.columns.iter().position(|&column| column == index) else {
+                    return false;
+                };
+                self.columns.remove(position);
+                true
+            }
+        }
+    }
+
     fn clear_marks(&mut self) -> bool {
         let had_marks = !self.rows.is_empty() || !self.columns.is_empty();
         self.rows.clear();
         self.columns.clear();
         had_marks
-    }
-}
-
-#[derive(Default)]
-enum SpaceHold {
-    #[default]
-    Idle,
-    // A terminal can accept the protocol but omit Space releases.
-    Pending(Vec<usize>),
-    Confirmed,
-}
-
-impl SpaceHold {
-    fn extend(&mut self, selection: &mut Selection, from: usize, to: usize) {
-        match self {
-            Self::Idle => {}
-            Self::Pending(visited) => {
-                for index in [from, to] {
-                    if !visited.contains(&index) {
-                        visited.push(index);
-                    }
-                }
-            }
-            Self::Confirmed => {
-                selection.mark(from);
-                selection.mark(to);
-            }
-        }
-    }
-
-    fn finish(&mut self, selection: &mut Selection) {
-        if let Self::Pending(visited) = std::mem::take(self) {
-            for index in visited {
-                selection.mark(index);
-            }
-        }
     }
 }
 
@@ -199,7 +168,7 @@ struct GridKeyboard {
 
 impl GridKeyboard {
     fn enable(&mut self) {
-        // Plain-text keys such as Space need all-key reporting to send releases.
+        // Report repeats for plain-text shortcuts such as Space.
         let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
             | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
             | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
@@ -227,8 +196,7 @@ pub(super) struct Messages<'a> {
     pub(super) status: Option<&'a str>,
     pub(super) count: Option<&'a str>,
     pub(super) filtered: bool,
-    pub(super) key_release_events: bool,
-    pub(super) keyboard_enhancement: Option<&'a cell::Cell<bool>>,
+    pub(super) keyboard_enhancement: bool,
 }
 
 pub(super) fn browse<'a, B: Backend>(
@@ -259,9 +227,9 @@ where
     let mut details: Option<info::Table> = None;
     let mut export: Option<export_dialog::Dialog> = None;
     let mut exit = ExitConfirmation::default();
-    let mut space_hold = SpaceHold::Idle;
+    let mut marking = None;
     let mut keyboard = GridKeyboard::default();
-    if messages.keyboard_enhancement.is_some() {
+    if messages.keyboard_enhancement {
         keyboard.enable();
     }
     let mut export_status = None;
@@ -269,8 +237,6 @@ where
     let mut scroll_step = 0;
     let mut scroll_deadline = Instant::now();
     loop {
-        let releases_confirmed = messages.key_release_events
-            || (keyboard.active && messages.keyboard_enhancement.is_some_and(cell::Cell::get));
         let mut next_target = None;
         terminal
             .draw(|frame| {
@@ -320,12 +286,15 @@ where
                             *grid.state.offset_mut() = offset;
                             grid.first_column = first_column;
                         }
-                        if records.rows.is_empty() {
-                            EMPTY_RECORDS_HINT
-                        } else if releases_confirmed {
-                            HOLD_RECORDS_HINT
-                        } else {
-                            RECORDS_HINT
+                        match marking {
+                            Some(MarkAction::Add) => SELECTING_HINT,
+                            Some(MarkAction::Remove) => DESELECTING_HINT,
+                            None if records.rows.is_empty()
+                                && position.selection.focus == Focus::Rows =>
+                            {
+                                EMPTY_RECORDS_HINT
+                            }
+                            None => RECORDS_HINT,
                         }
                     }
                     (_, Err(message)) => {
@@ -336,7 +305,7 @@ where
                         help::HINT
                     }
                 };
-                let hint = if grid.is_ok() && details.is_none() {
+                let hint = if marking.is_none() && grid.is_ok() && details.is_none() {
                     export_status.as_deref().or(messages.status).unwrap_or(hint)
                 } else {
                     hint
@@ -381,20 +350,12 @@ where
         let Event::Key(key) = input else {
             match input {
                 Event::Resize(..) => scroll_target = None,
-                Event::FocusLost => space_hold = SpaceHold::Idle,
+                Event::FocusLost => marking = None,
                 _ => {}
             }
             continue;
         };
         if key.kind == KeyEventKind::Release {
-            if key.code == KeyCode::Char(' ') {
-                if keyboard.active
-                    && let Some(releases) = messages.keyboard_enhancement
-                {
-                    releases.set(true);
-                }
-                space_hold.finish(&mut position.selection);
-            }
             continue;
         }
         if key.kind == KeyEventKind::Repeat && key.code == KeyCode::Esc {
@@ -404,7 +365,7 @@ where
             KeyAction::Quit => return Ok(Action::Quit),
             KeyAction::Interrupt => return Err(interrupted()),
             KeyAction::Handled => {
-                space_hold = SpaceHold::Idle;
+                marking = None;
                 if !exit.is_open() {
                     scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
                 }
@@ -421,7 +382,7 @@ where
                 export_dialog::Action::Cancel => {}
             }
             export = None;
-            if messages.keyboard_enhancement.is_some() {
+            if messages.keyboard_enhancement {
                 keyboard.enable();
             }
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
@@ -435,7 +396,7 @@ where
             continue;
         }
         if help::Popup::opens(key) {
-            space_hold = SpaceHold::Idle;
+            marking = None;
             let page = if details.is_some() {
                 help::Page::RecordInfo
             } else {
@@ -463,12 +424,12 @@ where
                 .map(|row| records.rows[row].items.as_slice())
                 .unwrap_or_default();
             details = Some(info::record(&records.columns, items)?);
-            space_hold = SpaceHold::Idle;
+            marking = None;
             scroll_target = None;
             continue;
         }
         if records.is_ok() && export_dialog::Dialog::opens(key) {
-            space_hold = SpaceHold::Idle;
+            marking = None;
             keyboard.disable()?;
             export = Some(export_dialog::Dialog::new(title));
             export_status = None;
@@ -507,7 +468,7 @@ where
                     .get(grid.column)
                     .zip(records.rows[row].cells.get(grid.column))
                 {
-                    space_hold = SpaceHold::Idle;
+                    marking = None;
                     popup = Some(help::Popup::value(title, value));
                 }
             }
@@ -515,7 +476,7 @@ where
                 if !position.selection.clear_marks() {
                     return Ok(Action::Back);
                 }
-                space_hold = SpaceHold::Idle;
+                marking = None;
             }
             _ if refresh_key(key) => {
                 if let Ok((_, grid)) = &grid {
@@ -528,20 +489,17 @@ where
                     let selection = &mut position.selection;
                     match code {
                         KeyCode::Tab if key.kind == KeyEventKind::Press => {
-                            space_hold = SpaceHold::Idle;
+                            marking = None;
                             selection.switch_focus();
                         }
                         KeyCode::Char(' ')
-                            if key.kind == KeyEventKind::Press && !grid.widths.is_empty() =>
+                            if key.kind == KeyEventKind::Press
+                                && !grid.widths.is_empty()
+                                && let Some(index) = selection.focused_index(grid) =>
                         {
-                            selection.toggle_mark(grid);
-                            space_hold = if releases_confirmed {
-                                SpaceHold::Confirmed
-                            } else if keyboard.active {
-                                SpaceHold::Pending(Vec::new())
-                            } else {
-                                SpaceHold::Idle
-                            };
+                            if marking.take().is_none() {
+                                marking = Some(selection.start_marking(index));
+                            }
                         }
                         KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
                             if !grid.widths.is_empty()
@@ -550,11 +508,16 @@ where
                         {
                             let previous = selection.focused_index(grid);
                             grid.move_selection(code, records.rows.len());
-                            if let (Some(from), Some(to)) =
-                                (previous, selection.focused_index(grid))
-                                && from != to
+                            if let Some(index) = selection.focused_index(grid)
+                                && Some(index) != previous
                             {
-                                space_hold.extend(selection, from, to);
+                                match marking {
+                                    Some(MarkAction::Add) => selection.mark(index),
+                                    Some(MarkAction::Remove) => {
+                                        selection.unmark(index);
+                                    }
+                                    None => {}
+                                }
                             }
                         }
                         _ => {}
@@ -799,22 +762,4 @@ fn column_width(value: &str) -> u16 {
     Span::raw(single_line(value))
         .width()
         .clamp(1, MAX_COLUMN_WIDTH) as u16
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unconfirmed_space_hold_only_marks_visited_rows_on_release() {
-        let mut selection = Selection::default();
-        let mut hold = SpaceHold::Pending(Vec::new());
-
-        hold.extend(&mut selection, 1, 2);
-        hold.extend(&mut selection, 2, 3);
-        assert!(selection.rows.is_empty());
-
-        hold.finish(&mut selection);
-        assert_eq!(selection.rows, HashSet::from([1, 2, 3]));
-    }
 }

@@ -1,5 +1,4 @@
 use std::{
-    cell::Cell,
     collections::HashMap,
     io::{self, IsTerminal, Write},
     time::{Duration, Instant},
@@ -98,12 +97,11 @@ pub(crate) async fn show_classes(
         let connection = format!("{username} · {url}").replace(char::is_control, " ");
         let mut terminal = Terminal::new(CrosstermBackend::new(&mut output))?;
         show_loading(&mut terminal, "Загрузка классов", &connection)?;
-        let keyboard_enhancement = (!cfg!(windows)
-            && terminal::supports_keyboard_enhancement().unwrap_or(false))
-        .then(|| {
+        let keyboard_enhancement =
+            !cfg!(windows) && terminal::supports_keyboard_enhancement().unwrap_or(false);
+        if keyboard_enhancement {
             focus_reporting = execute!(io::stderr(), EnableFocusChange).is_ok();
-            Cell::new(false)
-        });
+        }
         let session = Session {
             client,
             id: session_id,
@@ -214,7 +212,7 @@ struct Session<'a> {
     id: &'a str,
     rows_limit: i64,
     connection: String,
-    keyboard_enhancement: Option<Cell<bool>>,
+    keyboard_enhancement: bool,
 }
 
 async fn show_views<B: Backend>(
@@ -547,8 +545,7 @@ where
                     status: error.as_deref(),
                     count: count_message.take().as_deref(),
                     filtered: request.is_some(),
-                    key_release_events: cfg!(windows),
-                    keyboard_enhancement: session.keyboard_enhancement.as_ref(),
+                    keyboard_enhancement: session.keyboard_enhancement,
                 },
                 &mut position,
                 &session.connection,
@@ -2498,7 +2495,7 @@ mod tests {
             id: "sess",
             rows_limit: 10,
             connection: String::new(),
-            keyboard_enhancement: None,
+            keyboard_enhancement: false,
         };
         let mut terminal = Terminal::new(TestBackend::new(240, 8)).unwrap();
         let mut input = input.into_iter();
@@ -2868,7 +2865,7 @@ mod tests {
     }
 
     #[test]
-    fn records_extend_row_marks_until_space_release() {
+    fn records_extend_row_marks_until_second_space_press() {
         use KeyCode::{Char, Down, Right, Up};
         use KeyEventKind::{Release, Repeat};
         let data = selection_records(4);
@@ -2877,11 +2874,12 @@ mod tests {
             [
                 key_event(Char(' ')),
                 key_kind(Char(' '), Repeat),
+                key_kind(Char(' '), Release),
                 key_event(Down),
                 key_kind(Down, Repeat),
                 key_event(Up),
                 key_event(Right),
-                key_kind(Char(' '), Release),
+                key_event(Char(' ')),
                 key_event(Down),
                 key_event(Down),
                 key_event(Char('n')),
@@ -2898,18 +2896,19 @@ mod tests {
     #[test]
     fn records_extend_header_marks_in_visit_order() {
         use KeyCode::{Char, Left, Right, Tab};
-        let data = selection_records(1);
+        let data = selection_records(0);
         let (_, _, terminal) = browse_selection(
             &data,
             [
                 key_event(Tab),
                 key_event(Right),
                 key_event(Char(' ')),
-                key_event(Right),
-                key_event(Right),
-                key_event(Left),
-                key_event(Left),
                 key_kind(Char(' '), KeyEventKind::Release),
+                key_event(Right),
+                key_event(Right),
+                key_event(Left),
+                key_event(Left),
+                key_event(Char(' ')),
                 key_event(Char('n')),
             ],
         );
@@ -2918,6 +2917,87 @@ mod tests {
         for label in ["[1] Second", "[2] Third", "[3] First"] {
             assert!(text.contains(label), "{text}");
         }
+    }
+
+    #[test]
+    fn records_two_space_presses_toggle_only_the_current_mark() {
+        use KeyCode::{Char, Down};
+        let data = selection_records(2);
+        let space = Char(' ');
+        for (presses, expected) in [(2, Color::Cyan), (4, Color::Reset)] {
+            let (_, _, terminal) = browse_selection(
+                &data,
+                std::iter::repeat_n(space, presses)
+                    .chain([Down, Char('n')])
+                    .map(key_event),
+            );
+            let buffer = terminal.backend().buffer();
+            assert_eq!([2, 3].map(|y| buffer[(0, y)].bg), [expected, Color::Reset]);
+        }
+    }
+
+    #[test]
+    fn records_remove_visited_row_marks_until_second_space_press() {
+        use KeyCode::{Char, Down, Up};
+        let data = selection_records(4);
+        let space = Char(' ');
+        let (_, _, terminal) = browse_selection(
+            &data,
+            [
+                space,
+                Down,
+                Down,
+                Down,
+                space,
+                Up,
+                space,
+                Up,
+                Up,
+                Down,
+                space,
+                Down,
+                Down,
+                Char('n'),
+            ]
+            .map(key_event),
+        );
+
+        let buffer = terminal.backend().buffer();
+        assert_eq!(
+            [2, 3, 4, 5].map(|y| buffer[(0, y)].bg),
+            [Color::Reset, Color::Reset, Color::Reset, Color::Cyan],
+        );
+    }
+
+    #[test]
+    fn records_remove_visited_header_marks_and_renumber_the_rest() {
+        use KeyCode::{Char, Left, Right, Tab};
+        let data = selection_records(0);
+        let space = Char(' ');
+        let (_, _, terminal) = browse_selection(
+            &data,
+            [
+                Tab,
+                space,
+                Right,
+                Right,
+                space,
+                Left,
+                space,
+                Left,
+                space,
+                Right,
+                Right,
+                Char('n'),
+            ]
+            .map(key_event),
+        );
+
+        let text = terminal_text(&terminal);
+        assert!(
+            text.contains("[1] Third") && !text.contains("[2]"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -3017,10 +3097,7 @@ mod tests {
             &mut terminal,
             "DETAIL",
             Ok(data),
-            records::Messages {
-                key_release_events: true,
-                ..Default::default()
-            },
+            records::Messages::default(),
             &mut position,
             "",
             |_| {
@@ -3072,13 +3149,17 @@ mod tests {
             &[
                 Right,
                 Char(' '),
+                Char(' '),
                 Down,
                 Down,
+                Char(' '),
                 Char(' '),
                 Tab,
                 Up,
                 Char(' '),
+                Char(' '),
                 Left,
+                Char(' '),
                 Char(' '),
                 Tab,
                 Char('n'),
@@ -4027,7 +4108,7 @@ mod tests {
             assert!(text.contains("Ctrl+R — Обновить данные"), "{text}");
             assert!(text.contains("Tab — Переключить режим"), "{text}");
             assert!(
-                text.contains("Space — Отметить или снять отметку"),
+                text.contains("Space — Включить или завершить выделение"),
                 "{text}"
             );
             assert!(text.contains("i — Инспектор колонок"), "{text}");
