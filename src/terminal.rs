@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::HashMap,
     io::{self, IsTerminal, Write},
     time::{Duration, Instant},
@@ -11,7 +12,10 @@ use as2mca_api::{
 };
 use crossterm::{
     cursor::Show,
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableFocusChange, EnableFocusChange, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers,
+    },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -86,18 +90,27 @@ pub(crate) async fn show_classes(
     username: &str,
     url: &str,
 ) -> io::Result<()> {
-    let session = Session {
-        client,
-        id: session_id,
-        rows_limit,
-        connection: format!("{username} · {url}").replace(char::is_control, " "),
-    };
     let mut output = io::stderr();
     terminal::enable_raw_mode()?;
+    let mut focus_reporting = false;
     let result = async {
         execute!(output, EnterAlternateScreen)?;
+        let connection = format!("{username} · {url}").replace(char::is_control, " ");
         let mut terminal = Terminal::new(CrosstermBackend::new(&mut output))?;
-        show_loading(&mut terminal, "Загрузка классов", &session.connection)?;
+        show_loading(&mut terminal, "Загрузка классов", &connection)?;
+        let keyboard_enhancement = (!cfg!(windows)
+            && terminal::supports_keyboard_enhancement().unwrap_or(false))
+        .then(|| {
+            focus_reporting = execute!(io::stderr(), EnableFocusChange).is_ok();
+            Cell::new(false)
+        });
+        let session = Session {
+            client,
+            id: session_id,
+            rows_limit,
+            connection,
+            keyboard_enhancement,
+        };
         let mut key_repeats = help::KeyRepeats::default();
         let mut read_event = |timeout| {
             wait_event(timeout).map(|input| {
@@ -180,9 +193,15 @@ pub(crate) async fn show_classes(
         }
     }
     .await;
+    let restore_focus = focus_reporting
+        .then(|| execute!(output, DisableFocusChange))
+        .transpose();
     let restore_screen = execute!(output, LeaveAlternateScreen, Show);
     let restore_input = terminal::disable_raw_mode();
-    result.and(restore_screen).and(restore_input)
+    result
+        .and(restore_focus.map(|_| ()))
+        .and(restore_screen)
+        .and(restore_input)
 }
 
 enum Navigation {
@@ -195,6 +214,7 @@ struct Session<'a> {
     id: &'a str,
     rows_limit: i64,
     connection: String,
+    keyboard_enhancement: Option<Cell<bool>>,
 }
 
 async fn show_views<B: Backend>(
@@ -499,7 +519,13 @@ where
                     )
                     .await
                     {
-                        Ok(rows) => data = Some(ViewRecords::new(columns, rows)),
+                        Ok(rows) => {
+                            let same_columns = data.as_ref().is_some_and(|previous| {
+                                same_filter_columns(&previous.columns, &columns)
+                            });
+                            position.records_replaced(same_columns);
+                            data = Some(ViewRecords::new(columns, rows));
+                        }
                         Err(load_error) => {
                             error = Some(names::single_line(&load_error.to_string()).into_owned())
                         }
@@ -521,6 +547,8 @@ where
                     status: error.as_deref(),
                     count: count_message.take().as_deref(),
                     filtered: request.is_some(),
+                    key_release_events: cfg!(windows),
+                    keyboard_enhancement: session.keyboard_enhancement.as_ref(),
                 },
                 &mut position,
                 &session.connection,
@@ -577,6 +605,7 @@ where
                     .await
                     {
                         Ok(rows) => {
+                            position.records_replaced(changed_columns.is_none());
                             if let Some(columns) = changed_columns.take() {
                                 *records = ViewRecords::new(columns, rows);
                             } else {
@@ -1455,7 +1484,7 @@ mod tests {
         classes,
         view_records::{ViewRecord, ViewRecords},
     };
-    use ratatui::backend::TestBackend;
+    use ratatui::{backend::TestBackend, style::Color};
 
     fn record(cells: Vec<String>) -> ViewRecord {
         ViewRecord {
@@ -1633,7 +1662,7 @@ mod tests {
         let (_, help) =
             open_views_with_keys(responses, [KeyCode::Char('I'), KeyCode::Char('h')]).await;
         assert!(help.contains("Горячие клавиши"), "{help}");
-        assert!(help.contains("I, Esc или q — Закрыть инспектор"), "{help}");
+        assert!(help.contains("i, Esc или q — Закрыть инспектор"), "{help}");
     }
 
     const REFERENCE_SOURCE: [&str; 3] = [
@@ -1667,7 +1696,9 @@ mod tests {
         let rows = REFERENCE_SOURCE[2].replace("Link text", "a_B%");
         let keys = [
             key_event(KeyCode::Down),
+            key_event(KeyCode::Tab),
             key_event(KeyCode::Right),
+            key_event(KeyCode::Tab),
             key_event(KeyCode::Char('А')),
             key_event(KeyCode::Char('А')),
             key_event(KeyCode::Char('n')),
@@ -1835,7 +1866,9 @@ mod tests {
             ],
             [
                 key_event(KeyCode::Down),
+                key_event(KeyCode::Tab),
                 key_event(KeyCode::Right),
+                key_event(KeyCode::Tab),
                 key_event(KeyCode::Char('f')),
                 key_event(KeyCode::Char('f')),
                 Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
@@ -1907,7 +1940,9 @@ mod tests {
             ],
             [
                 key_event(KeyCode::Down),
+                key_event(KeyCode::Tab),
                 key_event(KeyCode::Right),
+                key_event(KeyCode::Tab),
                 key_event(KeyCode::Char('f')),
                 key_event(KeyCode::Char('f')),
                 key_event(KeyCode::Char('f')),
@@ -1951,7 +1986,9 @@ mod tests {
             ],
             [
                 key_event(KeyCode::Down),
+                key_event(KeyCode::Tab),
                 key_event(KeyCode::Right),
+                key_event(KeyCode::Tab),
                 key_event(KeyCode::Enter),
                 key_event(KeyCode::Char('f')),
                 key_event(KeyCode::Left),
@@ -2040,7 +2077,15 @@ mod tests {
                     REFERENCE_TARGET_ROWS,
                     r#"<Response><CountCancelable Value="123"/></Response>"#,
                 ],
-                [KeyCode::Down, KeyCode::Right, KeyCode::Enter, count].map(key_event),
+                [
+                    KeyCode::Down,
+                    KeyCode::Tab,
+                    KeyCode::Right,
+                    KeyCode::Tab,
+                    KeyCode::Enter,
+                    count,
+                ]
+                .map(key_event),
             )
             .await;
 
@@ -2079,7 +2124,10 @@ mod tests {
                 ]),
                 [
                     key_event(KeyCode::Down),
+                    key_event(KeyCode::Tab),
+                    release(KeyCode::Tab),
                     key_event(KeyCode::Right),
+                    key_event(KeyCode::Tab),
                     key_event(count),
                     key_event(count),
                     release(count),
@@ -2119,7 +2167,14 @@ mod tests {
     async fn enter_toggles_the_record_value_popup_for_an_unusable_reference() {
         let enter = KeyCode::Enter;
         let events = [
+            key_event(KeyCode::Tab),
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Tab,
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
             key_event(KeyCode::Right),
+            key_event(KeyCode::Tab),
             key_event(enter),
             key_event(enter),
             Event::Key(KeyEvent::new_with_kind(
@@ -2130,7 +2185,7 @@ mod tests {
             key_event(enter),
         ];
 
-        for (event_count, popup_visible) in [(3, true), (5, false)] {
+        for (event_count, popup_visible) in [(6, true), (8, false)] {
             let mut key_repeats = help::KeyRepeats::default();
             let (_, output, requests) = open_views_recording_requests(
                 REFERENCE_SOURCE,
@@ -2162,7 +2217,9 @@ mod tests {
                 REFERENCE_TARGET_ROWS,
             ],
             [
+                KeyCode::Tab,
                 KeyCode::Right,
+                KeyCode::Tab,
                 KeyCode::Enter,
                 KeyCode::Esc,
                 KeyCode::Down,
@@ -2205,11 +2262,17 @@ mod tests {
                 REFERENCE_TARGET_COLUMNS,
                 REFERENCE_TARGET_ROWS,
             ],
-            [KeyCode::Down, KeyCode::Right, KeyCode::Enter]
-                .map(key_event)
-                .into_iter()
-                .chain([refresh_event()])
-                .chain([KeyCode::Esc, KeyCode::Enter].map(key_event)),
+            [
+                KeyCode::Down,
+                KeyCode::Tab,
+                KeyCode::Right,
+                KeyCode::Tab,
+                KeyCode::Enter,
+            ]
+            .map(key_event)
+            .into_iter()
+            .chain([refresh_event()])
+            .chain([KeyCode::Esc, KeyCode::Enter].map(key_event)),
         )
         .await;
 
@@ -2234,14 +2297,20 @@ mod tests {
                 REFERENCE_TARGET_ROWS,
             ]),
             [
+                KeyCode::Tab,
                 KeyCode::Right,
+                KeyCode::Tab,
                 KeyCode::Enter,
                 KeyCode::Char('q'),
                 KeyCode::Down,
+                KeyCode::Tab,
                 KeyCode::Left,
+                KeyCode::Tab,
                 KeyCode::Enter,
                 KeyCode::Esc,
+                KeyCode::Tab,
                 KeyCode::Right,
+                KeyCode::Tab,
                 KeyCode::Char('I'),
                 KeyCode::Enter,
                 KeyCode::Esc,
@@ -2270,10 +2339,16 @@ mod tests {
                 REFERENCE_TARGET_COLUMNS,
                 REFERENCE_TARGET_ROWS,
             ]),
-            [KeyCode::Down, KeyCode::Right, KeyCode::Enter]
-                .map(key_event)
-                .into_iter()
-                .chain([refresh_event()]),
+            [
+                KeyCode::Down,
+                KeyCode::Tab,
+                KeyCode::Right,
+                KeyCode::Tab,
+                KeyCode::Enter,
+            ]
+            .map(key_event)
+            .into_iter()
+            .chain([refresh_event()]),
         )
         .await;
 
@@ -2299,7 +2374,9 @@ mod tests {
             ]),
             [
                 KeyCode::Down,
+                KeyCode::Tab,
                 KeyCode::Right,
+                KeyCode::Tab,
                 KeyCode::Enter,
                 KeyCode::Down,
                 KeyCode::Enter,
@@ -2330,7 +2407,14 @@ mod tests {
                 REFERENCE_TARGET_COLUMNS,
                 REFERENCE_TARGET_ROWS,
             ]),
-            [KeyCode::Down, KeyCode::Right, KeyCode::Enter].map(key_event),
+            [
+                KeyCode::Down,
+                KeyCode::Tab,
+                KeyCode::Right,
+                KeyCode::Tab,
+                KeyCode::Enter,
+            ]
+            .map(key_event),
         )
         .await;
 
@@ -2414,6 +2498,7 @@ mod tests {
             id: "sess",
             rows_limit: 10,
             connection: String::new(),
+            keyboard_enhancement: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(240, 8)).unwrap();
         let mut input = input.into_iter();
@@ -2772,6 +2857,262 @@ mod tests {
     }
 
     #[test]
+    fn records_move_across_cells_in_row_mode() {
+        use KeyCode::{Char, Down, Right};
+        let data = selection_records(2);
+        let (action, position, _) =
+            browse_selection(&data, [Right, Down, Char('n')].map(key_event));
+
+        assert!(matches!(action, records::Action::Count));
+        assert_eq!((position.row, position.column), (1, 1));
+    }
+
+    #[test]
+    fn records_extend_row_marks_until_space_release() {
+        use KeyCode::{Char, Down, Right, Up};
+        use KeyEventKind::{Release, Repeat};
+        let data = selection_records(4);
+        let (_, _, terminal) = browse_selection(
+            &data,
+            [
+                key_event(Char(' ')),
+                key_kind(Char(' '), Repeat),
+                key_event(Down),
+                key_kind(Down, Repeat),
+                key_event(Up),
+                key_event(Right),
+                key_kind(Char(' '), Release),
+                key_event(Down),
+                key_event(Down),
+                key_event(Char('n')),
+            ],
+        );
+
+        let buffer = terminal.backend().buffer();
+        assert_eq!(
+            [2, 3, 4, 5].map(|y| buffer[(0, y)].bg),
+            [Color::Cyan, Color::Cyan, Color::Cyan, Color::Reset],
+        );
+    }
+
+    #[test]
+    fn records_extend_header_marks_in_visit_order() {
+        use KeyCode::{Char, Left, Right, Tab};
+        let data = selection_records(1);
+        let (_, _, terminal) = browse_selection(
+            &data,
+            [
+                key_event(Tab),
+                key_event(Right),
+                key_event(Char(' ')),
+                key_event(Right),
+                key_event(Right),
+                key_event(Left),
+                key_event(Left),
+                key_kind(Char(' '), KeyEventKind::Release),
+                key_event(Char('n')),
+            ],
+        );
+
+        let text = terminal_text(&terminal);
+        for label in ["[1] Second", "[2] Third", "[3] First"] {
+            assert!(text.contains(label), "{text}");
+        }
+    }
+
+    #[test]
+    fn records_stop_extending_marks_after_leaving_grid_input() {
+        use KeyCode::{Char, Down, Esc, Tab};
+        let data = selection_records(2);
+        for interruption in [
+            vec![Event::FocusLost],
+            vec![key_event(Tab), key_event(Tab)],
+            vec![key_event(Char('h')), key_event(Esc)],
+            vec![
+                key_event(Char('h')),
+                key_kind(Char(' '), KeyEventKind::Release),
+                key_event(Esc),
+            ],
+        ] {
+            let (_, _, terminal) = browse_selection(
+                &data,
+                [key_event(Char(' '))]
+                    .into_iter()
+                    .chain(interruption)
+                    .chain([Down, Char('n')].map(key_event)),
+            );
+
+            let buffer = terminal.backend().buffer();
+            assert_eq!(
+                [2, 3].map(|y| buffer[(0, y)].bg),
+                [Color::Cyan, Color::Reset]
+            );
+        }
+    }
+
+    #[test]
+    fn records_clear_all_marks_before_going_back() {
+        use KeyCode::{Char, Esc, Tab};
+        let data = selection_records(1);
+        for back in [Char('q'), Esc] {
+            let mut events = [
+                key_event(Char(' ')),
+                key_kind(Char(' '), KeyEventKind::Release),
+                key_event(Tab),
+                key_event(Char(' ')),
+                key_kind(Char(' '), KeyEventKind::Release),
+                key_event(back),
+                key_kind(back, KeyEventKind::Repeat),
+                key_event(back),
+            ]
+            .into_iter();
+            let (action, _, terminal) = browse_selection(&data, &mut events);
+
+            assert!(matches!(action, records::Action::Back));
+            assert_eq!(events.len(), 0, "left the table before the second press");
+            assert!(!terminal_text(&terminal).contains("[1]"));
+            assert_eq!(terminal.backend().buffer()[(0, 2)].bg, Color::Reset);
+        }
+    }
+
+    #[test]
+    fn records_do_not_mark_missing_rows() {
+        use KeyCode::{Char, Down, Esc};
+        let data = selection_records(0);
+        let (action, _, _) = browse_selection(
+            &data,
+            [
+                key_event(Char(' ')),
+                key_event(Down),
+                key_kind(Char(' '), KeyEventKind::Release),
+                key_event(Esc),
+            ],
+        );
+
+        assert!(matches!(action, records::Action::Back));
+    }
+
+    fn selection_records(row_count: usize) -> ViewRecords {
+        ViewRecords {
+            columns: Vec::new(),
+            headers: vec!["First".into(), "Second".into(), "Third".into()],
+            rows: (0..row_count)
+                .map(|_| record(vec!["one".into(), "two".into(), "three".into()]))
+                .collect(),
+        }
+    }
+
+    fn browse_selection(
+        data: &ViewRecords,
+        events: impl IntoIterator<Item = Event>,
+    ) -> (
+        records::Action<'_>,
+        records::Position,
+        Terminal<TestBackend>,
+    ) {
+        let mut terminal = Terminal::new(TestBackend::new(100, 8)).unwrap();
+        let mut position = records::Position::default();
+        let mut events = events.into_iter();
+        let action = records::browse(
+            &mut terminal,
+            "DETAIL",
+            Ok(data),
+            records::Messages {
+                key_release_events: true,
+                ..Default::default()
+            },
+            &mut position,
+            "",
+            |_| {
+                events
+                    .next()
+                    .map(Some)
+                    .ok_or(io::ErrorKind::UnexpectedEof.into())
+            },
+        )
+        .unwrap();
+        (action, position, terminal)
+    }
+
+    fn key_kind(code: KeyCode, kind: KeyEventKind) -> Event {
+        Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind))
+    }
+
+    #[test]
+    fn records_keep_point_marks_and_number_columns_in_marking_order() {
+        let data = ViewRecords {
+            columns: Vec::new(),
+            headers: vec!["First".into(), "Second".into()],
+            rows: (0..3)
+                .map(|_| record(vec!["left".into(), "right".into()]))
+                .collect(),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        let mut position = records::Position::default();
+        let mut browse = |position: &mut records::Position, buttons: &[KeyCode]| {
+            records::browse(
+                &mut terminal,
+                "DETAIL",
+                Ok(&data),
+                records::Messages::default(),
+                position,
+                "",
+                finite_keys(buttons.iter().copied()),
+            )
+            .unwrap();
+            let buffer = terminal.backend().buffer();
+            (
+                terminal_text(&terminal),
+                [buffer[(0, 2)].bg, buffer[(0, 3)].bg, buffer[(0, 4)].bg],
+            )
+        };
+        use KeyCode::{Char, Down, Left, Right, Tab, Up};
+        let (text, row_backgrounds) = browse(
+            &mut position,
+            &[
+                Right,
+                Char(' '),
+                Down,
+                Down,
+                Char(' '),
+                Tab,
+                Up,
+                Char(' '),
+                Left,
+                Char(' '),
+                Tab,
+                Char('n'),
+            ],
+        );
+        assert!(
+            text.contains("[2] First") && text.contains("[1] Second"),
+            "{text}"
+        );
+        assert_eq!(row_backgrounds[0], row_backgrounds[2]);
+        assert_ne!(row_backgrounds[0], row_backgrounds[1]);
+
+        let (text, row_backgrounds) = browse(
+            &mut position,
+            &[Char(' '), Tab, Right, Char(' '), Tab, Char('n')],
+        );
+        assert!(
+            text.contains("[1] First") && !text.contains("[1] Second"),
+            "{text}"
+        );
+        assert_eq!(row_backgrounds[1], row_backgrounds[2]);
+        assert_ne!(row_backgrounds[0], row_backgrounds[1]);
+
+        position.records_replaced(true);
+        let (text, row_backgrounds) = browse(&mut position, &[Char('n')]);
+        assert!(text.contains("[1] First"), "{text}");
+        assert_eq!(row_backgrounds, [Color::Reset; 3]);
+
+        position.records_replaced(false);
+        let (text, _) = browse(&mut position, &[Char('n')]);
+        assert!(!text.contains("[1] First"), "{text}");
+    }
+
+    #[test]
     fn records_refresh_clamps_the_position_to_the_new_table() {
         let mut terminal = Terminal::new(TestBackend::new(15, 5)).unwrap();
         let mut position = records::Position::default();
@@ -2783,8 +3124,10 @@ mod tests {
                 .collect(),
         };
         let mut input = [
+            key_event(KeyCode::Tab),
             key_event(KeyCode::Right),
             key_event(KeyCode::Right),
+            key_event(KeyCode::Tab),
             key_event(KeyCode::Down),
             key_event(KeyCode::Down),
             key_event(KeyCode::Down),
@@ -3403,16 +3746,20 @@ mod tests {
             &mut records::Position::default(),
             "",
             keys([
+                KeyCode::Tab,
                 KeyCode::Right,
                 KeyCode::Right,
+                KeyCode::Tab,
                 KeyCode::Down,
                 KeyCode::Down,
                 KeyCode::Down,
                 KeyCode::Down,
                 KeyCode::Down,
                 KeyCode::Up,
+                KeyCode::Tab,
                 KeyCode::Left,
                 KeyCode::Right,
+                KeyCode::Tab,
                 KeyCode::Esc,
             ]),
         )
@@ -3434,7 +3781,9 @@ mod tests {
         };
         let mut terminal = Terminal::new(TestBackend::new(55, 5)).unwrap();
         let mut events = [
+            Some(key_event(KeyCode::Tab)),
             Some(key_event(KeyCode::Right)),
+            Some(key_event(KeyCode::Tab)),
             None,
             Some(key_event(KeyCode::Esc)),
         ]
@@ -3447,8 +3796,11 @@ mod tests {
             &mut records::Position::default(),
             "",
             |timeout| {
-                assert!(timeout.is_some());
-                Ok(events.next().unwrap())
+                let event = events.next().unwrap();
+                if event.is_none() {
+                    assert!(timeout.is_some());
+                }
+                Ok(event)
             },
         )
         .unwrap();
@@ -3636,11 +3988,11 @@ mod tests {
             assert!(text.contains("h, Esc или q — Закрыть справку"), "{text}");
             match page {
                 ListPage::Classes => {
-                    assert!(text.contains("I — Все поля класса"), "{text}");
+                    assert!(text.contains("i — Инспектор справочников"), "{text}");
                     assert!(text.contains("q — Выйти из приложения"), "{text}");
                 }
                 ListPage::Views { .. } => {
-                    assert!(text.contains("I — Все поля представления"), "{text}");
+                    assert!(text.contains("i — Инспектор представлений"), "{text}");
                     assert!(
                         text.contains("Esc или q — Вернуться к списку справочников"),
                         "{text}"
@@ -3648,11 +4000,10 @@ mod tests {
                     assert!(!text.contains("Выйти из приложения"), "{text}");
                 }
             }
-            assert!(text.contains("Ctrl+C / Ctrl+D — Прервать работу"), "{text}");
             assert!(text.contains("/ — Ввести поисковый запрос"), "{text}");
             assert!(text.contains("Backspace"), "{text}");
             assert_eq!(text.contains("1–9"), matches!(page, ListPage::Classes));
-            assert!(!text.contains("Выбрать колонку"), "{text}");
+            assert!(!text.contains("Tab — Переключить режим"), "{text}");
         }
 
         let empty = ViewRecords {
@@ -3674,12 +4025,13 @@ mod tests {
             let text = terminal_text(&terminal);
             assert!(text.contains("Горячие клавиши"), "{text}");
             assert!(text.contains("Ctrl+R — Обновить данные"), "{text}");
-            assert!(text.contains("Выбрать колонку"), "{text}");
-            assert!(text.contains("I — Инспектор колонок"), "{text}");
+            assert!(text.contains("Tab — Переключить режим"), "{text}");
             assert!(
-                text.contains("Esc или q — Вернуться к списку представлений"),
+                text.contains("Space — Отметить или снять отметку"),
                 "{text}"
             );
+            assert!(text.contains("i — Инспектор колонок"), "{text}");
+            assert!(text.contains("Esc или q — Снять все отметки"), "{text}");
             assert!(!text.contains("Backspace"), "{text}");
             assert!(!text.contains("1–9"), "{text}");
         }
@@ -3735,7 +4087,7 @@ mod tests {
         );
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
         let text = terminal_text(&terminal);
-        assert!(text.contains("Ctrl+D"), "{text}");
+        assert!(text.contains("h, Esc или q — Закрыть справку"), "{text}");
     }
 
     #[test]

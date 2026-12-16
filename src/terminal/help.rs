@@ -21,6 +21,8 @@ pub(super) struct KeyRepeats {
     filter_add_down: bool,
     filter_actions_down: [bool; 4],
     enter_down: bool,
+    tab_down: bool,
+    space_down: bool,
     escape_down: bool,
     refresh_down: bool,
     overwrite_down: bool,
@@ -46,6 +48,8 @@ impl KeyRepeats {
             KeyCode::Char('a' | 'A' | 'ф' | 'Ф') => &mut self.filter_add_down,
             KeyCode::F(number @ 2..=5) => &mut self.filter_actions_down[usize::from(number - 2)],
             KeyCode::Enter => &mut self.enter_down,
+            KeyCode::Tab => &mut self.tab_down,
+            KeyCode::Char(' ') => &mut self.space_down,
             KeyCode::Esc => &mut self.escape_down,
             KeyCode::Char('r' | 'R' | 'к' | 'К')
                 if refresh_key(key) || key.kind == KeyEventKind::Release =>
@@ -92,10 +96,7 @@ const SEARCH: &[&str] = &[
     "Backspace — Удалить символ в запросе",
     "Esc (в поиске) — Сбросить фильтр",
 ];
-const COMMON: &[&str] = &[
-    "h — Открыть справку",
-    "h, Esc или q — Закрыть справку",
-];
+const COMMON: &[&str] = &["h — Открыть справку", "h, Esc или q — Закрыть справку"];
 
 impl Page {
     fn shortcuts(&self) -> impl Iterator<Item = &'static str> {
@@ -125,14 +126,19 @@ impl Page {
                 &["Esc или q — Вернуться к списку справочников"],
             ],
             Self::Records => &[&[
-                "↑/↓ — Выбрать запись",
-                "←/→ — Выбрать колонку",
-                "Enter — Открыть ссылку, коллекцию или значение",
+                "Tab — Переключить режим: строки / заголовки колонок",
+                "↑/↓ (строки) — Перейти к записи",
+                "←/→ (строки) — Перейти к ячейке",
+                "←/→ (колонки) — Перейти к заголовку",
+                "Space — Отметить или снять отметку; колонки нумеруются по порядку отметки",
+                "Удерживать Space + стрелки — Выделить подряд (если терминал сообщает об отпускании клавиш)",
+                "Enter (строки) — Открыть ссылку, коллекцию или значение",
                 "i — Инспектор колонок",
                 "f — Фильтр по колонкам",
                 "e — Экспортировать записи",
                 "n — Количество записей",
-                "Esc или q — Вернуться к списку представлений",
+                "Esc или q — Снять все отметки или, если их нет, вернуться назад",
+                "Если терминал не различает автоповтор, нажимайте Space, Esc и q коротко",
             ]],
             Self::RecordInfo => &[&[
                 "i, Esc или q — Закрыть инспектор",
