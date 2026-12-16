@@ -17,7 +17,7 @@ use ratatui::{
 use super::{
     NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, back_key,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    filter_command, help, interrupted,
+    filter_command, help, interrupted, pipe,
     records::{Grid, Position, ScrollTarget},
     render_footer,
 };
@@ -43,6 +43,7 @@ pub(super) struct Source<'a> {
     pub(super) columns: &'a [(String, ColumnBase)],
     pub(super) connection: &'a str,
     pub(super) error: Option<&'a str>,
+    pub(super) pipe: Option<&'a pipe::Log>,
 }
 
 pub(super) fn opens(key: KeyEvent) -> bool {
@@ -112,6 +113,12 @@ where
             continue;
         };
         if key.kind == KeyEventKind::Release {
+            continue;
+        }
+        if !editor.mode.is_text()
+            && pipe::show_if_requested(source.pipe, key, terminal, read_event)?
+        {
+            scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
             continue;
         }
         match exit.handle_key(key, false) {
@@ -758,6 +765,7 @@ mod tests {
             title: "View",
             columns: &columns,
             connection: "",
+            pipe: None,
             error: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(80, 4)).unwrap();
@@ -791,6 +799,7 @@ mod tests {
             title: "View",
             columns: &columns,
             connection: "",
+            pipe: None,
             error: None,
         };
         let width = 120;
@@ -882,6 +891,7 @@ mod tests {
             title: "View",
             columns: &columns,
             connection: "",
+            pipe: None,
             error: None,
         };
         let mut editor = Editor::new(
@@ -978,6 +988,7 @@ mod tests {
                     title: "View",
                     columns: &columns,
                     connection: "",
+                    pipe: None,
                     error: None,
                 },
                 ColumnFilters::new(1),
@@ -1121,6 +1132,7 @@ mod tests {
                 title: "View",
                 columns: &columns,
                 connection: "",
+                pipe: None,
                 error: None,
             },
             draft,
@@ -1201,6 +1213,7 @@ mod tests {
                 title: "View",
                 columns: &columns,
                 connection: "",
+                pipe: None,
                 error: None,
             },
             ColumnFilters::new(1),

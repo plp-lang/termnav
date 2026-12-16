@@ -4,7 +4,7 @@ use std::{
     process::{Command, Output, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 fn termnav() -> Command {
@@ -14,6 +14,7 @@ fn termnav() -> Command {
         .env_remove("TERMNAV_USERNAME")
         .env_remove("TERMNAV_PASSWORD")
         .env_remove("TERMNAV_ROWS_LIMIT")
+        .env_remove("TERMNAV_PIPE_INTERVAL")
         .stdin(Stdio::null());
     command
 }
@@ -137,6 +138,67 @@ fn view_records_requires_a_view_name() {
 
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("<ПРЕДСТАВЛЕНИЕ>"));
+}
+
+const PIPE_REQUEST: &str = r#"<PipeTextGet SessionID="sess" PipeName="other""#;
+const EMPTY_PIPE: &str = r#"<Response><PipeText Value=""/></Response>"#;
+
+#[test]
+fn pipe_drains_the_named_channel_without_adding_separators() {
+    let mut command = termnav();
+    command.args(["pipe", "other"]);
+    let output = run_with_api(
+        command,
+        vec![
+            (
+                PIPE_REQUEST,
+                r#"<Response><PipeText Value="При"/></Response>"#,
+            ),
+            (
+                PIPE_REQUEST,
+                r#"<Response><PipeText Value="вет&#10;"/></Response>"#,
+            ),
+            (PIPE_REQUEST, EMPTY_PIPE),
+        ],
+        true,
+    );
+    assert_eq!(output.stdout, "Привет\n".as_bytes());
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn pipe_watch_keeps_the_interval_even_after_receiving_text() {
+    let mut command = termnav();
+    command
+        .args(["pipe", "other", "-w", "--pipe-interval", "1"])
+        .env("TERMNAV_PIPE_INTERVAL", "invalid");
+    let start = Instant::now();
+    let output = run_with_api(
+        command,
+        vec![
+            (PIPE_REQUEST, EMPTY_PIPE),
+            (
+                PIPE_REQUEST,
+                r#"<Response><PipeText Value="new"/></Response>"#,
+            ),
+            (PIPE_REQUEST, "<Response><Done/></Response>"),
+        ],
+        false,
+    );
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert_eq!(output.stdout, b"new");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Не удалось прочитать канал"));
+}
+
+#[test]
+fn pipe_interval_rejects_zero_from_the_environment() {
+    let output = termnav()
+        .args(["pipe", "other", "--watch"])
+        .env("TERMNAV_PIPE_INTERVAL", "0")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--pipe-interval"));
 }
 
 #[test]

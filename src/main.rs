@@ -6,10 +6,18 @@ mod terminal;
 mod view_filter;
 mod view_records;
 
-use std::{io, process::ExitCode};
+use std::{
+    io::{self, Write},
+    process::ExitCode,
+    time::Duration,
+};
 
-use as2mca_api::{client::Client, error::Error as ApiError, responses::Class};
-use clap::{Parser, Subcommand, builder::TypedValueParser};
+use as2mca_api::{
+    client::Client,
+    error::Error as ApiError,
+    responses::{Class, Session},
+};
+use clap::{CommandFactory, Parser, Subcommand, builder::TypedValueParser, error::ErrorKind};
 use thiserror::Error;
 
 use crate::filter_args::FilterArgs;
@@ -38,10 +46,29 @@ struct Args {
     /// Максимальное число записей представления
     #[arg(long, global = true, env = "TERMNAV_ROWS_LIMIT", default_value_t = 300)]
     rows_limit: i64,
+
+    /// Интервал опроса канала в TUI и pipe --watch
+    #[arg(
+        long,
+        global = true,
+        env = "TERMNAV_PIPE_INTERVAL",
+        value_name = "СЕКУНДЫ",
+        default_value = "1"
+    )]
+    pipe_interval: String,
 }
 
 #[derive(Subcommand)]
 enum Mode {
+    /// Вывести текст из отладочного канала
+    Pipe {
+        /// Имя канала
+        #[arg(value_name = "КАНАЛ", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        name: String,
+        /// Продолжать читать канал после вычитывания доступного текста
+        #[arg(short, long)]
+        watch: bool,
+    },
     /// Открыть интерактивный интерфейс
     #[command(group(clap::ArgGroup::new("startup_filter")
         .args(["filter", "case_sensitive", "id", "collection_id"])
@@ -146,13 +173,43 @@ enum Error {
     LoadViewRecords(#[from] view_records::Error),
     #[error("Не удалось вывести записи представления: {0}")]
     WriteViewRecords(#[source] io::Error),
+    #[error("Не удалось прочитать канал {name}: {source}")]
+    ReadPipe { name: String, source: ApiError },
+    #[error("Не удалось вывести текст канала: {0}")]
+    WritePipe(#[source] io::Error),
+    #[error("Не удалось обработать Ctrl+C: {0}")]
+    WatchInterrupt(#[source] io::Error),
     #[error("Не удалось закрыть сессию 2MCA: {0}")]
     CloseSession(#[source] ApiError),
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
-    match run(Args::parse()).await {
+fn main() -> ExitCode {
+    let args = Args::parse();
+    // Validate after clap resolves the global option across subcommands.
+    let interval = match args.pipe_interval.parse::<std::num::NonZeroU32>() {
+        Ok(seconds) => Duration::from_secs(u64::from(seconds.get())),
+        Err(_) => Args::command()
+            .error(
+                ErrorKind::ValueValidation,
+                "для --pipe-interval <СЕКУНДЫ> укажите целое число от 1 до 4294967295",
+            )
+            .exit(),
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Не удалось запустить Termnav: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(run(args, interval));
+    // After Ctrl+C and logout, a blocked stdout write must not keep watch alive.
+    runtime.shutdown_background();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
@@ -161,7 +218,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(args: Args) -> Result<(), Error> {
+async fn run(args: Args, pipe_interval: Duration) -> Result<(), Error> {
     if matches!(args.mode, Some(Mode::Tui { .. })) {
         if !terminal::is_interactive() {
             return Err(Error::NoTerminal);
@@ -196,10 +253,11 @@ async fn run(args: Args) -> Result<(), Error> {
     let result = run_mode(
         args.mode,
         &client,
-        &session.session_id,
+        &session,
         args.rows_limit,
         &username,
         &args.url,
+        pipe_interval,
     )
     .await;
     let logout = client
@@ -219,19 +277,40 @@ async fn run(args: Args) -> Result<(), Error> {
 async fn run_mode(
     mode: Option<Mode>,
     client: &Client,
-    session_id: &str,
+    session: &Session,
     rows_limit: i64,
     username: &str,
     url: &str,
+    pipe_interval: Duration,
 ) -> Result<(), Error> {
+    let session_id = &session.session_id;
     match mode {
+        Some(Mode::Pipe { name, watch }) => {
+            let read = write_pipe(client, session_id, &name, watch.then_some(pipe_interval));
+            if watch {
+                tokio::select! {
+                    signal = tokio::signal::ctrl_c() => signal.map_err(Error::WatchInterrupt)?,
+                    result = read => result?,
+                }
+            } else {
+                read.await?;
+            }
+        }
         Some(Mode::Tui {
             class_short_name,
             view_short_name,
             filters,
             reference,
         }) => {
-            terminal::show_classes(
+            let log = terminal::pipe::Log::default();
+            let poller = log.start(
+                client.clone(),
+                session_id.clone(),
+                session.debug_pipe_name.clone(),
+                pipe_interval,
+            );
+            let connection = format!("{username} · {url}").replace(char::is_control, " ");
+            let result = terminal::show_classes(
                 client,
                 session_id,
                 rows_limit,
@@ -243,10 +322,13 @@ async fn run_mode(
                         filters: &filters,
                         reference: reference.filter(),
                     }),
-                username,
-                url,
+                &connection,
+                &log,
             )
-            .await?;
+            .await;
+            poller.abort();
+            let _ = poller.await;
+            result?;
         }
         Some(Mode::Classes { search }) => {
             let (types, guides) = load_classes(client, session_id).await?;
@@ -311,6 +393,48 @@ async fn run_mode(
         None => {}
     }
     Ok(())
+}
+
+async fn write_pipe(
+    client: &Client,
+    session_id: &str,
+    name: &str,
+    watch_interval: Option<Duration>,
+) -> Result<(), Error> {
+    let mut drained = false;
+    loop {
+        let next_poll = watch_interval.map(|interval| tokio::time::Instant::now() + interval);
+        let text = client
+            .pipe_text_get(session_id, name)
+            .await
+            .map_err(|source| Error::ReadPipe {
+                name: name.to_owned(),
+                source,
+            })?;
+        if text.is_empty() {
+            if watch_interval.is_none() {
+                return Ok(());
+            }
+            drained = true;
+        } else {
+            let written = tokio::task::spawn_blocking(move || {
+                let mut output = io::stdout().lock();
+                output.write_all(text.as_bytes())?;
+                output.flush()
+            })
+            .await
+            .map_err(|error| Error::WritePipe(io::Error::other(error)))?;
+            match written {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+                Err(error) => return Err(Error::WritePipe(error)),
+            }
+        }
+
+        if drained && let Some(next_poll) = next_poll {
+            tokio::time::sleep_until(next_poll).await;
+        }
+    }
 }
 
 async fn load_classes(

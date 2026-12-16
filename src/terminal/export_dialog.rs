@@ -81,6 +81,10 @@ impl Dialog {
             )
     }
 
+    pub(super) fn is_editing_path(&self) -> bool {
+        matches!(self.focus, Focus::Path)
+    }
+
     pub(super) fn handle_key(&mut self, key: KeyEvent, records: &ViewRecords) -> Action {
         if matches!(self.focus, Focus::ConfirmOverwrite(_)) {
             match (key.code, key.kind, key.modifiers) {

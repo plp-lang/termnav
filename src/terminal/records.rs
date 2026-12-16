@@ -4,13 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossterm::{
-    event::{
-        Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-    },
-    execute,
-};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame, Terminal,
     backend::Backend,
@@ -23,8 +17,8 @@ use ratatui::{
 use super::{
     COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, back_key, count_key,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    export_dialog, filter, help, info, interrupted, move_selection, refresh_key, render_footer,
-    render_scrolling_cell,
+    export_dialog, filter, help, info, interrupted, move_selection, pipe, refresh_key,
+    render_footer, render_scrolling_cell,
 };
 use crate::{
     names::single_line,
@@ -162,41 +156,11 @@ impl Selection {
 }
 
 #[derive(Default)]
-struct GridKeyboard {
-    active: bool,
-}
-
-impl GridKeyboard {
-    fn enable(&mut self) {
-        // Report repeats for plain-text shortcuts such as Space.
-        let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-            | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-            | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
-            | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS;
-        self.active = execute!(io::stderr(), PushKeyboardEnhancementFlags(flags)).is_ok();
-    }
-
-    fn disable(&mut self) -> io::Result<()> {
-        if self.active {
-            execute!(io::stderr(), PopKeyboardEnhancementFlags)?;
-            self.active = false;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for GridKeyboard {
-    fn drop(&mut self) {
-        let _ = self.disable();
-    }
-}
-
-#[derive(Default)]
 pub(super) struct Messages<'a> {
     pub(super) status: Option<&'a str>,
     pub(super) count: Option<&'a str>,
     pub(super) filtered: bool,
-    pub(super) keyboard_enhancement: bool,
+    pub(super) pipe: Option<&'a pipe::Log>,
 }
 
 pub(super) fn browse<'a, B: Backend>(
@@ -228,10 +192,6 @@ where
     let mut export: Option<export_dialog::Dialog> = None;
     let mut exit = ExitConfirmation::default();
     let mut marking = None;
-    let mut keyboard = GridKeyboard::default();
-    if messages.keyboard_enhancement {
-        keyboard.enable();
-    }
     let mut export_status = None;
     let mut scroll_target = None;
     let mut scroll_step = 0;
@@ -361,6 +321,14 @@ where
         if key.kind == KeyEventKind::Repeat && key.code == KeyCode::Esc {
             continue;
         }
+        if !export
+            .as_ref()
+            .is_some_and(export_dialog::Dialog::is_editing_path)
+            && pipe::show_if_requested(messages.pipe, key, terminal, &mut read_event)?
+        {
+            scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
+            continue;
+        }
         match exit.handle_key(key, false) {
             KeyAction::Quit => return Ok(Action::Quit),
             KeyAction::Interrupt => return Err(interrupted()),
@@ -382,9 +350,6 @@ where
                 export_dialog::Action::Cancel => {}
             }
             export = None;
-            if messages.keyboard_enhancement {
-                keyboard.enable();
-            }
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
             continue;
         }
@@ -430,7 +395,6 @@ where
         }
         if records.is_ok() && export_dialog::Dialog::opens(key) {
             marking = None;
-            keyboard.disable()?;
             export = Some(export_dialog::Dialog::new(title));
             export_status = None;
             continue;

@@ -12,7 +12,8 @@ use crossterm::{
     cursor::Show,
     event::{
         self, DisableFocusChange, EnableFocusChange, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers,
+        KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -43,6 +44,7 @@ mod filter;
 mod filter_command;
 mod help;
 mod info;
+pub(crate) mod pipe;
 mod records;
 
 pub(crate) fn is_interactive() -> bool {
@@ -106,20 +108,25 @@ pub(crate) async fn show_classes(
     rows_limit: i64,
     mut class_short_name: Option<&str>,
     mut initial_view: Option<InitialView<'_>>,
-    username: &str,
-    url: &str,
+    connection: &str,
+    log: &pipe::Log,
 ) -> io::Result<()> {
     let mut output = io::stderr();
     terminal::enable_raw_mode()?;
     let mut focus_reporting = false;
+    let mut keyboard_reporting = false;
     let result = async {
         execute!(output, EnterAlternateScreen)?;
-        let connection = format!("{username} · {url}").replace(char::is_control, " ");
         let mut terminal = Terminal::new(CrosstermBackend::new(&mut output))?;
-        show_loading(&mut terminal, "Загрузка классов", &connection)?;
-        let keyboard_enhancement =
-            !cfg!(windows) && terminal::supports_keyboard_enhancement().unwrap_or(false);
-        if keyboard_enhancement {
+        show_loading(&mut terminal, "Загрузка классов", connection)?;
+        if !cfg!(windows) && terminal::supports_keyboard_enhancement().unwrap_or(false) {
+            // Plain letter shortcuts need repeat and release events in all menus.
+            let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS;
+            keyboard_reporting =
+                execute!(io::stderr(), PushKeyboardEnhancementFlags(flags)).is_ok();
             focus_reporting = execute!(io::stderr(), EnableFocusChange).is_ok();
         }
         let session = Session {
@@ -127,7 +134,7 @@ pub(crate) async fn show_classes(
             id: session_id,
             rows_limit,
             connection,
-            keyboard_enhancement,
+            pipe: Some(log),
         };
         let mut key_repeats = help::KeyRepeats::default();
         let mut read_event = |timeout| {
@@ -150,6 +157,7 @@ pub(crate) async fn show_classes(
                 Err(error) => Some(error.to_string().replace(char::is_control, " ")),
             };
             let mut classes = List::classes(&classes::merge(&types, &guides));
+            classes.pipe = session.pipe;
             classes.restore(position);
             classes.status = status;
             let mut initial_class = None;
@@ -169,7 +177,7 @@ pub(crate) async fn show_classes(
                             &mut terminal,
                             &mut classes,
                             ListPage::Classes,
-                            &session.connection,
+                            session.connection,
                             &mut read_event,
                         )?,
                         None,
@@ -217,12 +225,16 @@ pub(crate) async fn show_classes(
         }
     }
     .await;
+    let restore_keyboard = keyboard_reporting
+        .then(|| execute!(output, PopKeyboardEnhancementFlags))
+        .transpose();
     let restore_focus = focus_reporting
         .then(|| execute!(output, DisableFocusChange))
         .transpose();
     let restore_screen = execute!(output, LeaveAlternateScreen, Show);
     let restore_input = terminal::disable_raw_mode();
     result
+        .and(restore_keyboard.map(|_| ()))
         .and(restore_focus.map(|_| ()))
         .and(restore_screen)
         .and(restore_input)
@@ -237,8 +249,8 @@ struct Session<'a> {
     client: &'a Client,
     id: &'a str,
     rows_limit: i64,
-    connection: String,
-    keyboard_enhancement: bool,
+    connection: &'a str,
+    pipe: Option<&'a pipe::Log>,
 }
 
 async fn show_views<B: Backend>(
@@ -256,7 +268,7 @@ where
     show_loading(
         terminal,
         &format!("Загрузка представлений: {class_name}"),
-        &session.connection,
+        session.connection,
     )?;
     let page = ListPage::Views {
         class_name: &class_name,
@@ -278,6 +290,7 @@ where
         };
         let default_view = data.iter().enumerate().find(|(_, view)| view.is_default);
         let mut views = List::new(data.iter().collect());
+        views.pipe = session.pipe;
         if let Some(position) = position {
             views.restore(position);
         } else if let Some((index, _)) = default_view {
@@ -326,7 +339,7 @@ where
                     terminal,
                     &mut views,
                     page,
-                    &session.connection,
+                    session.connection,
                     &mut *read_event,
                 )?,
             };
@@ -468,8 +481,9 @@ where
                 target,
                 title: &title,
                 columns: &visible,
-                connection: &session.connection,
+                connection: session.connection,
                 error: error.as_deref(),
+                pipe: session.pipe,
             },
             draft,
             0,
@@ -482,7 +496,7 @@ where
         show_loading(
             terminal,
             &format!("Загрузка записей: {title}"),
-            &session.connection,
+            session.connection,
         )?;
         match view_records::load_rows(
             session.client,
@@ -548,7 +562,7 @@ where
             show_loading(
                 terminal,
                 &format!("Загрузка записей: {view_name}"),
-                &session.connection,
+                session.connection,
             )?;
         }
         if let Some(loaded) = first_records.take() {
@@ -630,10 +644,10 @@ where
                     status: error.as_deref(),
                     count: count_message.take().as_deref(),
                     filtered: request.is_some(),
-                    keyboard_enhancement: session.keyboard_enhancement,
+                    pipe: session.pipe,
                 },
                 &mut position,
-                &session.connection,
+                session.connection,
                 &mut *read_event,
             )?;
             match action {
@@ -660,8 +674,9 @@ where
                             target,
                             title: &view_name,
                             columns: &columns,
-                            connection: &session.connection,
+                            connection: session.connection,
                             error: None,
+                            pipe: session.pipe,
                         },
                         draft,
                         column,
@@ -674,7 +689,7 @@ where
                     show_loading(
                         terminal,
                         &format!("Загрузка записей: {view_name}"),
-                        &session.connection,
+                        session.connection,
                     )?;
                     match view_records::load_rows(
                         session.client,
@@ -836,6 +851,7 @@ struct List<'a, T> {
     status: Option<String>,
     state: TableState,
     menu: Option<ClassMenu<'a, T>>,
+    pipe: Option<&'a pipe::Log>,
 }
 
 #[derive(Default)]
@@ -1089,6 +1105,7 @@ impl<'a, T: Named> List<'a, T> {
             status: None,
             state,
             menu: None,
+            pipe: None,
         }
     }
 
@@ -1351,6 +1368,10 @@ where
         if key.kind == KeyEventKind::Release
             || (key.kind == KeyEventKind::Repeat && key.code == KeyCode::Esc)
         {
+            continue;
+        }
+        if !list.editing && pipe::show_if_requested(list.pipe, key, terminal, &mut read_event)? {
+            scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
             continue;
         }
         let at_root = matches!(page, ListPage::Classes);
@@ -2677,8 +2698,8 @@ mod tests {
             client: &client,
             id: "sess",
             rows_limit: 10,
-            connection: String::new(),
-            keyboard_enhancement: false,
+            connection: "",
+            pipe: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(240, 8)).unwrap();
         let mut input = input.into_iter();
