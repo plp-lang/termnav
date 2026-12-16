@@ -17,7 +17,7 @@ use ratatui::{
 use super::{
     NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, back_key,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    help, interrupted,
+    filter_command, help, interrupted,
     records::{Grid, Position, ScrollTarget},
     render_footer,
 };
@@ -38,6 +38,7 @@ pub(super) enum Action {
 }
 
 pub(super) struct Source<'a> {
+    pub(super) target: filter_command::Target<'a>,
     pub(super) title: &'a str,
     pub(super) columns: &'a [(String, ColumnBase)],
     pub(super) connection: &'a str,
@@ -55,6 +56,10 @@ fn letter_shortcut(key: KeyEvent) -> bool {
 
 fn is_add_key(code: KeyCode) -> bool {
     matches!(code, KeyCode::Char('a' | 'A' | 'ф' | 'Ф'))
+}
+
+fn commands_key(key: KeyEvent) -> bool {
+    letter_shortcut(key) && matches!(key.code, KeyCode::Char('e' | 'E' | 'у' | 'У'))
 }
 
 pub(super) fn edit<B: Backend>(
@@ -131,7 +136,11 @@ where
             }
             return Ok(Action::Cancel);
         }
-        if matches!(editor.mode, Mode::Navigate) && opens(key) {
+        if matches!(editor.mode, Mode::Navigate) && (opens(key) || commands_key(key)) {
+            if commands_key(key) && source.target.ambiguous {
+                editor.error = Some("Короткое имя представления неоднозначно");
+                continue;
+            }
             let mut draft = editor.draft.clone();
             for filter in &mut draft.0 {
                 let conditions = &mut filter.conditions;
@@ -145,7 +154,10 @@ where
                     for filter in &mut draft.0 {
                         filter.conditions.retain(Condition::is_active);
                     }
-                    return Ok(Action::Apply(draft, request));
+                    if opens(key) {
+                        return Ok(Action::Apply(draft, request));
+                    }
+                    popup = Some(help::Popup::commands(source.target.commands(&draft)));
                 }
                 Err(error) => {
                     editor.row = error.column;
@@ -479,7 +491,12 @@ impl<'a> Editor<'a> {
         if let Some(error) = self.error {
             frame.render_widget(Paragraph::new(error), status);
         }
-        render_footer(frame, footer, help::HINT, source.connection);
+        render_footer(
+            frame,
+            footer,
+            "e — команды · h — горячие клавиши",
+            source.connection,
+        );
         let target = if self.columns.is_empty() {
             frame.render_widget(Paragraph::new("Нет отображаемых колонок"), body);
             None
@@ -682,6 +699,12 @@ fn cursor_text(value: &str, cursor: usize, width: u16) -> String {
 
 #[cfg(test)]
 mod tests {
+    const TARGET: filter_command::Target<'static> = filter_command::Target {
+        class_id: "ACCOUNT",
+        view: "DETAIL",
+        reference: None,
+        ambiguous: false,
+    };
     use super::*;
     use ratatui::backend::TestBackend;
 
@@ -731,6 +754,7 @@ mod tests {
         );
         editor.error = Some("Дата недействительна");
         let source = Source {
+            target: TARGET,
             title: "View",
             columns: &columns,
             connection: "",
@@ -763,6 +787,7 @@ mod tests {
         ]]);
         let mut editor = Editor::new(&columns, draft, 0, None);
         let source = Source {
+            target: TARGET,
             title: "View",
             columns: &columns,
             connection: "",
@@ -808,7 +833,10 @@ mod tests {
         ] {
             assert!(grid_row.contains(text), "{grid_row}");
         }
-        assert_eq!(row(terminal.backend(), 19).trim_end(), help::HINT);
+        assert_eq!(
+            row(terminal.backend(), 19).trim_end(),
+            "e — команды · h — горячие клавиши"
+        );
         for key in [KeyCode::Left, KeyCode::Left, KeyCode::Enter] {
             editor.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
         }
@@ -850,6 +878,7 @@ mod tests {
     fn plus_keeps_both_preceding_values_visible_when_they_fit() {
         let columns = [("Name".into(), ColumnBase::String)];
         let source = Source {
+            target: TARGET,
             title: "View",
             columns: &columns,
             connection: "",
@@ -945,6 +974,7 @@ mod tests {
             let action = edit(
                 &mut terminal,
                 Source {
+                    target: TARGET,
                     title: "View",
                     columns: &columns,
                     connection: "",
@@ -1087,6 +1117,7 @@ mod tests {
         let action = edit(
             &mut terminal,
             Source {
+                target: TARGET,
                 title: "View",
                 columns: &columns,
                 connection: "",
@@ -1166,6 +1197,7 @@ mod tests {
         let action = edit(
             &mut terminal,
             Source {
+                target: TARGET,
                 title: "View",
                 columns: &columns,
                 connection: "",

@@ -1,5 +1,6 @@
 mod classes;
 mod export;
+mod filter_args;
 mod names;
 mod terminal;
 mod view_filter;
@@ -8,8 +9,11 @@ mod view_records;
 use std::{io, process::ExitCode};
 
 use as2mca_api::{client::Client, error::Error as ApiError, responses::Class};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, builder::TypedValueParser};
 use thiserror::Error;
+
+use crate::filter_args::FilterArgs;
+use crate::view_records::ReferenceFilter;
 
 #[derive(Parser)]
 #[command(version, about = "Терминальный клиент сервера приложений 2MCA")]
@@ -39,6 +43,10 @@ struct Args {
 #[derive(Subcommand)]
 enum Mode {
     /// Открыть интерактивный интерфейс
+    #[command(group(clap::ArgGroup::new("startup_filter")
+        .args(["filter", "case_sensitive", "id", "collection_id"])
+        .multiple(true)
+        .requires_all(["class_short_name", "view_short_name"])))]
     Tui {
         /// Короткое имя класса или фильтр списка классов
         #[arg(value_name = "КЛАСС")]
@@ -46,6 +54,10 @@ enum Mode {
         /// Короткое имя представления или фильтр списка представлений
         #[arg(value_name = "ПРЕДСТАВЛЕНИЕ")]
         view_short_name: Option<String>,
+        #[command(flatten)]
+        filters: FilterArgs,
+        #[command(flatten)]
+        reference: ReferenceArgs,
     },
     /// Вывести список всех классов
     Classes {
@@ -64,6 +76,10 @@ enum Mode {
         /// Формат выгрузки записей в stdout (без флага: TSV)
         #[arg(short, long, value_enum)]
         output: Option<export::Format>,
+        #[command(flatten)]
+        filters: FilterArgs,
+        #[command(flatten)]
+        reference: ReferenceArgs,
     },
     /// Вывести список представлений класса
     #[command(visible_alias = "views")]
@@ -75,6 +91,27 @@ enum Mode {
         #[arg(short, long, value_name = "ТЕКСТ")]
         search: Option<String>,
     },
+}
+
+#[derive(clap::Args)]
+struct ReferenceArgs {
+    /// Ограничить записи объектом
+    #[arg(long, value_name = "ID", allow_negative_numbers = true)]
+    id: Option<i64>,
+
+    /// Ограничить записи коллекцией
+    #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new()
+        .try_map(|value| if value.trim().is_empty() { Err("Укажите ID коллекции") } else { Ok(value) }))]
+    collection_id: Option<String>,
+}
+
+impl ReferenceArgs {
+    fn filter(&self) -> Option<ReferenceFilter<'_>> {
+        (self.id.is_some() || self.collection_id.is_some()).then_some(ReferenceFilter {
+            object_id: self.id,
+            collection_id: self.collection_id.as_deref(),
+        })
+    }
 }
 
 #[derive(Debug, Error)]
@@ -103,6 +140,8 @@ enum Error {
     WriteViews(#[source] io::Error),
     #[error("Представление {view} не найдено в классе {class}")]
     ViewNotFound { class: String, view: String },
+    #[error("Имя представления {view} неоднозначно в классе {class}")]
+    AmbiguousView { class: String, view: String },
     #[error(transparent)]
     LoadViewRecords(#[from] view_records::Error),
     #[error("Не удалось вывести записи представления: {0}")]
@@ -189,13 +228,21 @@ async fn run_mode(
         Some(Mode::Tui {
             class_short_name,
             view_short_name,
+            filters,
+            reference,
         }) => {
             terminal::show_classes(
                 client,
                 session_id,
                 rows_limit,
                 class_short_name.as_deref(),
-                view_short_name.as_deref(),
+                view_short_name
+                    .as_deref()
+                    .map(|name| terminal::InitialView {
+                        name,
+                        filters: &filters,
+                        reference: reference.filter(),
+                    }),
                 username,
                 url,
             )
@@ -219,19 +266,41 @@ async fn run_mode(
             class_id,
             view_short_name,
             output,
+            filters,
+            reference,
         }) => {
             let views = client
                 .class_views_get(session_id, &class_id)
                 .await
                 .map_err(Error::LoadViews)?;
-            let Some(view) = views.iter().find(|view| view.short_name == view_short_name) else {
+            let mut matching_views = views
+                .iter()
+                .filter(|view| view.short_name == view_short_name);
+            let Some(view) = matching_views.next() else {
                 return Err(Error::ViewNotFound {
                     class: class_id,
                     view: view_short_name,
                 });
             };
-            let records =
-                view_records::load(client, session_id, &class_id, view, rows_limit, None).await?;
+            if (!filters.is_empty() || reference.filter().is_some())
+                && matching_views.next().is_some()
+            {
+                return Err(Error::AmbiguousView {
+                    class: class_id,
+                    view: view_short_name,
+                });
+            }
+            let records = view_records::load(
+                client,
+                session_id,
+                &class_id,
+                view,
+                rows_limit,
+                reference.filter(),
+                &filters,
+            )
+            .await?
+            .records;
             let stdout = io::stdout().lock();
             match output {
                 Some(format) => format.write(&records, stdout),

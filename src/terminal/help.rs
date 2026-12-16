@@ -156,6 +156,7 @@ impl Page {
                 "Delete — Удалить выбранное значение",
                 "r — Сбросить все колонки",
                 "f — Применить фильтр",
+                "e / у — Показать команды для TUI и CLI",
                 "Esc — Вернуться из редактирования к фильтру",
                 "Esc или q (в таблице) — Выйти без применения",
             ]],
@@ -176,11 +177,13 @@ enum Content<'a> {
     Shortcuts(Page),
     Value { title: &'a str, value: &'a str },
     Count(&'a str),
+    Commands(String),
 }
 
 pub(super) struct Popup<'a> {
     content: Content<'a>,
     scroll: usize,
+    horizontal: u16,
 }
 
 impl<'a> Popup<'a> {
@@ -188,6 +191,7 @@ impl<'a> Popup<'a> {
         Self {
             content: Content::Shortcuts(page),
             scroll: 0,
+            horizontal: 0,
         }
     }
 
@@ -195,6 +199,7 @@ impl<'a> Popup<'a> {
         Self {
             content: Content::Value { title, value },
             scroll: 0,
+            horizontal: 0,
         }
     }
 
@@ -202,6 +207,15 @@ impl<'a> Popup<'a> {
         Self {
             content: Content::Count(message),
             scroll: 0,
+            horizontal: 0,
+        }
+    }
+
+    pub(super) fn commands(commands: String) -> Self {
+        Self {
+            content: Content::Commands(commands),
+            scroll: 0,
+            horizontal: 0,
         }
     }
 
@@ -221,8 +235,10 @@ impl<'a> Popup<'a> {
         if back_key(key)
             || (matches!(self.content, Content::Shortcuts(_)) && Self::opens(key))
             || (matches!(self.content, Content::Count(_)) && count_key(key))
-            || (matches!(self.content, Content::Value { .. } | Content::Count(_))
-                && key.kind == KeyEventKind::Press
+            || (matches!(
+                self.content,
+                Content::Value { .. } | Content::Count(_) | Content::Commands(_)
+            ) && key.kind == KeyEventKind::Press
                 && key.modifiers == KeyModifiers::NONE
                 && key.code == KeyCode::Enter)
         {
@@ -231,6 +247,8 @@ impl<'a> Popup<'a> {
         match key.code {
             KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
+            KeyCode::Left => self.horizontal = self.horizontal.saturating_sub(8),
+            KeyCode::Right => self.horizontal = self.horizontal.saturating_add(8),
             _ => {}
         }
         false
@@ -241,7 +259,11 @@ impl<'a> Popup<'a> {
             return;
         }
 
-        let width = area.width.min(64);
+        let width = if matches!(self.content, Content::Commands(_)) {
+            area.width
+        } else {
+            area.width.min(64)
+        };
         let bordered = area.height >= 3 && width >= 3;
         let border = if bordered { 2 } else { 0 };
         let (title, lines) = match &self.content {
@@ -257,6 +279,10 @@ impl<'a> Popup<'a> {
                 Line::raw(" Подсчёт записей "),
                 wrap_value(message, width - border),
             ),
+            Content::Commands(commands) => (
+                Line::raw(" Команды для представления "),
+                commands.split('\n').map(Line::raw).collect(),
+            ),
         };
         let visible = lines.len().min(usize::from(area.height - border));
         let height = visible as u16 + border;
@@ -270,16 +296,28 @@ impl<'a> Popup<'a> {
         frame.render_widget(Clear, popup);
         let max_scroll = lines.len().saturating_sub(visible);
         self.scroll = self.scroll.min(max_scroll);
+        let max_horizontal = lines
+            .iter()
+            .map(Line::width)
+            .max()
+            .unwrap_or_default()
+            .saturating_sub(usize::from(width - border));
+        self.horizontal = self
+            .horizontal
+            .min(u16::try_from(max_horizontal).unwrap_or(u16::MAX));
         let paragraph = Paragraph::new(
             lines
                 .into_iter()
                 .skip(self.scroll)
                 .take(visible)
                 .collect::<Vec<_>>(),
-        );
+        )
+        .scroll((0, self.horizontal));
         if bordered {
             let mut block = Block::bordered().title(title);
-            if max_scroll > 0 {
+            if max_horizontal > 0 {
+                block = block.title_bottom(" ←/→ — прокрутка команд ");
+            } else if max_scroll > 0 {
                 block = block.title_bottom(" ↑/↓ — прокрутка ");
             }
             frame.render_widget(paragraph.block(block), popup);

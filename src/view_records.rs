@@ -11,7 +11,7 @@ use as2mca_api::{
 };
 use thiserror::Error;
 
-use crate::names::single_line;
+use crate::{filter_args::FilterArgs, names::single_line, view_filter::ColumnFilters};
 
 pub(crate) struct ViewRecords {
     pub(crate) headers: Vec<String>,
@@ -31,19 +31,22 @@ impl AsRef<[String]> for ViewRecord {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum ReferenceFilter<'a> {
-    Object(ObjectFilter),
-    Collection(CollectionFilter<'a>),
+pub(crate) struct ReferenceFilter<'a> {
+    pub(crate) object_id: Option<i64>,
+    pub(crate) collection_id: Option<&'a str>,
 }
 
 fn reference_filters(
     filter: Option<ReferenceFilter<'_>>,
 ) -> (Option<ObjectFilter>, Option<CollectionFilter<'_>>) {
-    match filter {
-        Some(ReferenceFilter::Object(filter)) => (Some(filter), None),
-        Some(ReferenceFilter::Collection(filter)) => (None, Some(filter)),
-        None => (None, None),
-    }
+    (
+        filter.and_then(|filter| filter.object_id.map(|object_id| ObjectFilter { object_id })),
+        filter.and_then(|filter| {
+            filter
+                .collection_id
+                .map(|collection_id| CollectionFilter { collection_id })
+        }),
+    )
 }
 
 #[derive(Debug, Error)]
@@ -54,6 +57,14 @@ pub(crate) enum Error {
     Rows(#[source] ApiError),
     #[error("Не удалось подсчитать записи представления: {0}")]
     Count(#[source] ApiError),
+    #[error("Некорректный фильтр: {0}")]
+    Filter(#[from] crate::filter_args::Error),
+}
+
+pub(crate) struct InitialRecords {
+    pub(crate) records: ViewRecords,
+    pub(crate) draft: ColumnFilters,
+    pub(crate) request: Option<UserFilter>,
 }
 
 pub(crate) async fn load(
@@ -62,11 +73,39 @@ pub(crate) async fn load(
     class_id: &str,
     view: &View,
     rows_limit: i64,
-    filter: Option<ReferenceFilter<'_>>,
-) -> Result<ViewRecords, Error> {
+    reference: Option<ReferenceFilter<'_>>,
+    filters: &FilterArgs,
+) -> Result<InitialRecords, Error> {
     let columns = load_columns(client, session_id, view).await?;
-    let rows = load_rows(client, session_id, class_id, view, rows_limit, filter, None).await?;
-    Ok(ViewRecords::new(columns, rows))
+    let (draft, request) = if filters.is_empty() {
+        (ColumnFilters::default(), None)
+    } else {
+        let bases: Vec<_> = visible_columns(&columns)
+            .map(|column| column.base)
+            .collect();
+        filters.resolve(&bases)?
+    };
+    let rows = load_rows(
+        client,
+        session_id,
+        class_id,
+        view,
+        rows_limit,
+        reference,
+        request.as_ref(),
+    )
+    .await?;
+    Ok(InitialRecords {
+        records: ViewRecords::new(columns, rows),
+        draft,
+        request,
+    })
+}
+
+pub(crate) fn visible_columns(columns: &[Column]) -> impl Iterator<Item = &Column> {
+    columns
+        .iter()
+        .filter(|column| column.is_invisible == Invisible::Visible)
 }
 
 pub(crate) async fn load_columns(
@@ -132,9 +171,7 @@ pub(crate) async fn count(
 
 impl ViewRecords {
     pub(crate) fn new(columns: Vec<Column>, rows: Vec<Row>) -> Self {
-        let headers: Vec<_> = columns
-            .iter()
-            .filter(|column| column.is_invisible == Invisible::Visible)
+        let headers: Vec<_> = visible_columns(&columns)
             .map(|column| column.name.clone())
             .collect();
         let rows = Self::record_rows(rows, headers.len());
@@ -189,11 +226,7 @@ impl ViewRecords {
         column: usize,
     ) -> Option<(&str, ReferenceFilter<'_>)> {
         let record = self.rows.get(row)?;
-        let metadata = self
-            .columns
-            .iter()
-            .filter(|column| column.is_invisible == Invisible::Visible)
-            .nth(column)?;
+        let metadata = visible_columns(&self.columns).nth(column)?;
         let class_id = metadata.target_class_id.as_deref()?;
         if class_id.trim().is_empty() {
             return None;
@@ -211,12 +244,16 @@ impl ViewRecords {
             if value.is_empty() {
                 return None;
             }
-            ReferenceFilter::Collection(CollectionFilter {
-                collection_id: &reference.value,
-            })
+            ReferenceFilter {
+                object_id: None,
+                collection_id: Some(&reference.value),
+            }
         } else {
             let object_id = value.parse().ok()?;
-            ReferenceFilter::Object(ObjectFilter { object_id })
+            ReferenceFilter {
+                object_id: Some(object_id),
+                collection_id: None,
+            }
         };
         Some((class_id, filter))
     }

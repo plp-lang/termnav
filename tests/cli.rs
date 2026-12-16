@@ -292,6 +292,116 @@ fn view_records_align_visible_columns_and_send_configured_limit() {
 }
 
 #[test]
+fn view_filters_the_first_request_using_visible_columns() {
+    let mut command = termnav();
+    command.args([
+        "view",
+        "ACCOUNT",
+        "DETAIL",
+        "--id",
+        "42",
+        "--collection-id",
+        "items-01",
+        "-f",
+        "C_1 LIKE Иван%",
+        "--filter",
+        "C_1 LIKE   Петр%",
+        "-f",
+        "C_2=true",
+        "-f",
+        "C_3 IS NOT NULL",
+        "--case-sensitive",
+        "C_1",
+    ]);
+    let output = run_with_api(
+        command,
+        vec![
+            VIEW_LOOKUP,
+            (
+                r#"<ViewColumnsGet SessionID="sess" ViewID="42""#,
+                r#"<Response><Columns>
+                <Column Name="Note" Width="32" Align="0" Position="4" Qual="NOTE" Alias="MEMO" Base="MEMO" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
+                <Column Name="ID" Width="12" Align="0" Position="2" Qual="ID" Alias="ID" Base="NUMBER" IsSizeable="1" IsInvisible="2" AbilityPerformOperation="false"/>
+                <Column Name="Active" Width="12" Align="0" Position="3" Qual="ACTIVE" Alias="ACTIVE" Base="BOOLEAN" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
+                <Column Name="Name" Width="32" Align="0" Position="1" Qual="NAME" Alias="NAME" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
+                </Columns></Response>"#,
+            ),
+            (
+                concat!(
+                    r#"<CollectionFilter CollectionID="items-01"/><ObjectFilter ObjectID="42"/>"#,
+                    r#"<UserFilter><AND><OR><SimpleFilter ColumnName="C_1" Operator="LIKE" Value="Иван%"/>"#,
+                    r#"<SimpleFilter ColumnName="C_1" Operator="LIKE" Value="  Петр%"/></OR>"#,
+                    r#"<SimpleFilter ColumnName="C_2" Operator="=" Value="1"/>"#,
+                    r#"<CaseInsensitiveFilter ColumnName="C_3" Operator="IS NOT NULL"/></AND></UserFilter>"#,
+                ),
+                r#"<Response><ViewData><Row><RowItem ColumnName="C_1" Value="Иван"/></Row></ViewData></Response>"#,
+            ),
+        ],
+        true,
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Name\tActive\tNote\nИван\t\t\n"
+    );
+}
+
+#[test]
+fn tui_filters_require_a_view_name() {
+    let output = termnav()
+        .args(["tui", "ACCOUNT", "-f", "C_1=Анна"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("<ПРЕДСТАВЛЕНИЕ>"), "{stderr}");
+}
+
+#[test]
+fn view_rejects_invalid_filters_before_requesting_rows() {
+    let columns = (
+        r#"<ViewColumnsGet SessionID="sess" ViewID="42""#,
+        r#"<Response><Columns>
+        <Column Name="Active" Width="12" Align="0" Position="1" Qual="ACTIVE" Alias="ACTIVE" Base="BOOLEAN" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
+        </Columns></Response>"#,
+    );
+    for (flags, error) in [
+        (
+            ["-f", "C_2=false", "-f", "C_1=true"],
+            "нет видимой колонки C_2",
+        ),
+        (
+            ["-f", "C_1=true", "-f", "C_1 IS NULL"],
+            "используйте один оператор",
+        ),
+        (
+            ["-f", "C_1=false", "--case-sensitive", "C_1"],
+            "только для STRING и MEMO",
+        ),
+        (["-f", "C_1>=1", "-f", "C_1>=2"], "Оператор недоступен"),
+    ] {
+        let mut command = termnav();
+        command.args(["view", "ACCOUNT", "DETAIL"]).args(flags);
+        let output = run_with_api(command, vec![VIEW_LOOKUP, columns], false);
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(error), "{stderr}");
+    }
+}
+
+#[test]
+fn view_with_filters_rejects_an_ambiguous_target() {
+    let mut command = termnav();
+    command.args(["view", "ACCOUNT", "DETAIL", "-f", "C_1=1"]);
+    let views = VIEW_LOOKUP.1.replace(
+        "</Views>",
+        r#"<View ID="43" ShortName="DETAIL" Name="Другие детали" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/></Views>"#,
+    );
+    let output = run_with_api(command, vec![(VIEW_LOOKUP.0, &views)], false);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("неоднозначно"), "{stderr}");
+}
+
+#[test]
 fn view_records_report_unknown_short_name_without_requesting_records() {
     let mut command = termnav();
     command.args(["view", "ACCOUNT", "UNKNOWN"]);

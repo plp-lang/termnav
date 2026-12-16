@@ -6,8 +6,7 @@ use std::{
 
 use as2mca_api::{
     client::Client,
-    requests::owned::UserFilter,
-    responses::{Class, Column, ColumnBase, Invisible, View},
+    responses::{Class, Column, ColumnBase, View},
 };
 use crossterm::{
     cursor::Show,
@@ -28,10 +27,12 @@ use ratatui::{
 };
 
 use crate::{
-    classes, load_classes,
+    classes,
+    filter_args::FilterArgs,
+    load_classes,
     names::{self, Named},
     view_filter::{ColumnFilters, Condition},
-    view_records::{self, ReferenceFilter, ViewRecords},
+    view_records::{self, InitialRecords, ReferenceFilter, ViewRecords, visible_columns},
 };
 
 use self::exit_confirmation::{ExitConfirmation, KeyAction};
@@ -39,6 +40,7 @@ use self::exit_confirmation::{ExitConfirmation, KeyAction};
 mod exit_confirmation;
 mod export_dialog;
 mod filter;
+mod filter_command;
 mod help;
 mod info;
 mod records;
@@ -80,12 +82,30 @@ pub(crate) fn prompt(label: &str, secret: bool) -> io::Result<String> {
     Ok(input.trim_end_matches(['\r', '\n']).to_owned())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct InitialView<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) filters: &'a FilterArgs,
+    pub(crate) reference: Option<ReferenceFilter<'a>>,
+}
+
+impl InitialView<'_> {
+    fn is_restricted(self) -> bool {
+        self.reference.is_some() || !self.filters.is_empty()
+    }
+}
+
+enum InitialFilter<'a> {
+    Args(&'a FilterArgs),
+    Loaded(InitialRecords),
+}
+
 pub(crate) async fn show_classes(
     client: &Client,
     session_id: &str,
     rows_limit: i64,
     mut class_short_name: Option<&str>,
-    view_short_name: Option<&str>,
+    mut initial_view: Option<InitialView<'_>>,
     username: &str,
     url: &str,
 ) -> io::Result<()> {
@@ -132,12 +152,18 @@ pub(crate) async fn show_classes(
             let mut classes = List::classes(&classes::merge(&types, &guides));
             classes.restore(position);
             classes.status = status;
-            let mut initial_class = class_short_name
-                .take()
-                .and_then(|query| classes.open_initial(query));
+            let mut initial_class = None;
+            if let Some(query) = class_short_name.take() {
+                initial_class = classes.open_initial(query);
+                if initial_class.is_none() && initial_view.is_some_and(InitialView::is_restricted) {
+                    return Err(io::Error::other(classes.status.take().unwrap_or_else(
+                        || format!("Класс {query} не найден или имя неоднозначно"),
+                    )));
+                }
+            }
             loop {
-                let (action, initial_view_name) = match initial_class.take() {
-                    Some(class) => (ListAction::Open(class), view_short_name),
+                let (action, startup) = match initial_class.take() {
+                    Some(class) => (ListAction::Open(class), initial_view.take()),
                     None => (
                         browse(
                             &mut terminal,
@@ -156,7 +182,7 @@ pub(crate) async fn show_classes(
                                 &mut terminal,
                                 &session,
                                 &class.id,
-                                initial_view_name,
+                                startup,
                                 None,
                                 &mut read_event
                             )
@@ -219,7 +245,7 @@ async fn show_views<B: Backend>(
     terminal: &mut Terminal<B>,
     session: &Session<'_>,
     class_id: &str,
-    mut view_short_name: Option<&str>,
+    mut startup: Option<InitialView<'_>>,
     filter: Option<ReferenceFilter<'_>>,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Navigation>
@@ -258,15 +284,40 @@ where
             views.state.select(Some(index));
         }
         views.status = status;
-        let initial_query = view_short_name.take();
+        let startup_view = startup.take();
+        let initial_query = startup_view.map(|view| view.name);
         let mut initial_view = initial_query.and_then(|query| views.open_initial(query));
+        let mut initial_filter = None;
+        let mut initial_reference = None;
+        if let Some(startup_view) = startup_view.filter(|view| view.is_restricted()) {
+            if initial_view.is_none() {
+                return Err(io::Error::other(views.status.take().unwrap_or_else(|| {
+                    format!(
+                        "Представление {} не найдено в классе {class_id} или имя неоднозначно",
+                        startup_view.name
+                    )
+                })));
+            }
+            initial_reference = startup_view.reference;
+            if !startup_view.filters.is_empty() {
+                initial_filter = Some(InitialFilter::Args(startup_view.filters));
+            }
+        }
         let direct_view = match data.as_slice() {
             [view] if initial_query.is_none() || initial_view.is_some() => Some(view),
             _ if filter.is_some() && initial_query.is_none() => default_view.map(|(_, view)| view),
             _ => None,
         };
         if opening && let Some(view) = direct_view {
-            return show_records(terminal, session, class_id, view, filter, None, read_event).await;
+            return show_records(
+                terminal,
+                session,
+                view,
+                filter_command::Target::new(class_id, view, &data, initial_reference.or(filter)),
+                initial_filter,
+                read_event,
+            )
+            .await;
         }
         loop {
             let action = match initial_view.take() {
@@ -282,8 +333,20 @@ where
             match action {
                 ListAction::Open(view) => {
                     if matches!(
-                        show_records(terminal, session, class_id, view, filter, None, read_event)
-                            .await?,
+                        show_records(
+                            terminal,
+                            session,
+                            view,
+                            filter_command::Target::new(
+                                class_id,
+                                view,
+                                &data,
+                                initial_reference.take().or(filter),
+                            ),
+                            initial_filter.take(),
+                            read_event,
+                        )
+                        .await?,
                         Navigation::Quit
                     ) {
                         return Ok(Navigation::Quit);
@@ -294,9 +357,8 @@ where
                         filter_before_open(
                             terminal,
                             session,
-                            class_id,
                             view,
-                            filter,
+                            filter_command::Target::new(class_id, view, &data, filter),
                             &mut views.status,
                             read_event,
                         )
@@ -317,22 +379,10 @@ where
     }
 }
 
-struct InitialFilter {
-    records: ViewRecords,
-    draft: ColumnFilters,
-    request: Option<UserFilter>,
-}
-
 fn filter_columns(columns: &[Column]) -> Vec<(String, ColumnBase)> {
     visible_columns(columns)
         .map(|column| (column.name.clone(), column.base))
         .collect()
-}
-
-fn visible_columns(columns: &[Column]) -> impl Iterator<Item = &Column> {
-    columns
-        .iter()
-        .filter(|column| column.is_invisible == Invisible::Visible)
 }
 
 fn same_filter_columns(previous: &[Column], current: &[Column]) -> bool {
@@ -369,7 +419,12 @@ where
             };
             if let Some(view) = view {
                 return filter_before_open(
-                    terminal, session, class_id, view, None, status, read_event,
+                    terminal,
+                    session,
+                    view,
+                    filter_command::Target::new(class_id, view, &views, None),
+                    status,
+                    read_event,
                 )
                 .await;
             }
@@ -387,9 +442,8 @@ where
 async fn filter_before_open<B: Backend>(
     terminal: &mut Terminal<B>,
     session: &Session<'_>,
-    class_id: &str,
     view: &View,
-    reference: Option<ReferenceFilter<'_>>,
+    target: filter_command::Target<'_>,
     status: &mut Option<String>,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Navigation>
@@ -411,6 +465,7 @@ where
         let filter::Action::Apply(next, request) = filter::edit(
             terminal,
             filter::Source {
+                target,
                 title: &title,
                 columns: &visible,
                 connection: &session.connection,
@@ -432,10 +487,10 @@ where
         match view_records::load_rows(
             session.client,
             session.id,
-            class_id,
+            target.class_id,
             view,
             session.rows_limit,
-            reference,
+            target.reference,
             request.as_ref(),
         )
         .await
@@ -444,14 +499,13 @@ where
                 return show_records(
                     terminal,
                     session,
-                    class_id,
                     view,
-                    reference,
-                    Some(InitialFilter {
+                    target,
+                    Some(InitialFilter::Loaded(InitialRecords {
                         records: ViewRecords::new(columns, rows),
                         draft: next,
                         request,
-                    }),
+                    })),
                     read_event,
                 )
                 .await;
@@ -467,33 +521,64 @@ where
 async fn show_records<B: Backend>(
     terminal: &mut Terminal<B>,
     session: &Session<'_>,
-    class_id: &str,
     view: &View,
-    reference: Option<ReferenceFilter<'_>>,
-    initial: Option<InitialFilter>,
+    target: filter_command::Target<'_>,
+    initial: Option<InitialFilter<'_>>,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Navigation>
 where
     B::Error: Send + Sync + 'static,
 {
+    let class_id = target.class_id;
+    let reference = target.reference;
     let [_, view_name] = names::cells(view);
-    let (mut first_records, mut applied, mut request) = match initial {
-        Some(initial) => (Some(initial.records), initial.draft, initial.request),
-        None => (None, ColumnFilters::default(), None),
+    let (mut first_records, mut startup_filters) = match initial {
+        Some(InitialFilter::Args(filters)) => (None, Some(filters)),
+        Some(InitialFilter::Loaded(records)) => (Some(records), None),
+        None => (None, None),
     };
+    let mut applied = ColumnFilters::default();
+    let mut request = None;
     let mut data: Option<ViewRecords> = None;
     let mut position = records::Position::default();
     let mut changed_columns = None;
     loop {
         let mut error = None;
-        if let Some(records) = first_records.take() {
-            data = Some(records);
-        } else {
+        if first_records.is_none() {
             show_loading(
                 terminal,
                 &format!("Загрузка записей: {view_name}"),
                 &session.connection,
             )?;
+        }
+        if let Some(loaded) = first_records.take() {
+            data = Some(loaded.records);
+            applied = loaded.draft;
+            request = loaded.request;
+        } else if let Some(filters) = startup_filters {
+            match view_records::load(
+                session.client,
+                session.id,
+                class_id,
+                view,
+                session.rows_limit,
+                reference,
+                filters,
+            )
+            .await
+            {
+                Ok(loaded) => {
+                    data = Some(loaded.records);
+                    applied = loaded.draft;
+                    request = loaded.request;
+                    startup_filters = None;
+                }
+                Err(error @ view_records::Error::Filter(_)) => return Err(io::Error::other(error)),
+                Err(load_error) => {
+                    error = Some(names::single_line(&load_error.to_string()).into_owned());
+                }
+            }
+        } else {
             match view_records::load_columns(session.client, session.id, view).await {
                 Ok(columns)
                     if request.is_some()
@@ -572,6 +657,7 @@ where
                     let filter::Action::Apply(draft, next_request) = filter::edit(
                         terminal,
                         filter::Source {
+                            target,
                             title: &view_name,
                             columns: &columns,
                             connection: &session.connection,
@@ -1689,6 +1775,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_filter_applies_to_first_load_count_and_editor() {
+        let args = <crate::Args as clap::Parser>::try_parse_from([
+            "termnav",
+            "tui",
+            "ACCOUNT",
+            "link",
+            "--id",
+            "42",
+            "--collection-id",
+            "items-01",
+            "-f",
+            "C_1 LIKE Obj%",
+            "--case-sensitive",
+            "C_1",
+        ])
+        .unwrap();
+        let Some(crate::Mode::Tui {
+            view_short_name,
+            filters,
+            reference,
+            ..
+        }) = args.mode
+        else {
+            panic!("expected TUI mode");
+        };
+        let startup = InitialView {
+            name: view_short_name.as_deref().unwrap(),
+            filters: &filters,
+            reference: reference.filter(),
+        };
+        let views = reference_views_with_default();
+        let (_, output, requests) = record_navigation_requests(
+            [
+                views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                "not XML",
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+                r#"<Response><CountCancelable Value="1"/></Response>"#,
+                REFERENCE_TARGET_ROWS,
+            ],
+            [
+                Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+                key_event(KeyCode::Char('n')),
+                key_event(KeyCode::Esc),
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Home),
+                key_event(KeyCode::Char('e')),
+                key_event(KeyCode::Char('\'')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('У')),
+            ],
+            false,
+            Some(startup),
+        )
+        .await;
+        assert_eq!(requests.len(), 7, "{output}");
+        assert!(
+            requests[5].contains("ViewDataCountGetCancelable"),
+            "{requests:?}"
+        );
+        for index in [2, 4, 5, 6] {
+            let request = &requests[index];
+            assert!(
+                request.contains(r#"<ObjectFilter ObjectID="42"/>"#),
+                "{request}"
+            );
+            assert!(
+                request.contains(r#"<CollectionFilter CollectionID="items-01"/>"#),
+                "{request}"
+            );
+            assert!(
+                request.contains(r#"<UserFilter><AND><SimpleFilter ColumnName="C_1" Operator="LIKE" Value="Obj%"/></AND></UserFilter>"#),
+                "{request}"
+            );
+        }
+        let condition = if cfg!(windows) {
+            "'C_1 LIKE e''Obj%'"
+        } else {
+            "'C_1 LIKE e'\\''Obj%'"
+        };
+        for mode in ["tui", "view"] {
+            let command = format!(
+                "termnav {mode} ACCOUNT LINK --id 42 --collection-id items-01 -f {condition} --case-sensitive C_1"
+            );
+            assert!(output.contains(&command), "{output}");
+        }
+    }
+
+    #[tokio::test]
     async fn record_filter_uses_the_selected_visible_cell_and_applies_to_count() {
         let rows = REFERENCE_SOURCE[2].replace("Link text", "a_B%");
         let keys = [
@@ -1883,6 +2062,7 @@ mod tests {
             [views.as_str(), REFERENCE_TARGET_COLUMNS],
             [key_event(KeyCode::Esc)],
             true,
+            None,
         )
         .await;
         assert!(matches!(navigation, Ok(Navigation::Back)), "{output}");
@@ -1897,7 +2077,8 @@ mod tests {
         let multiple = reference_views_with_default();
         let multiple = multiple.replace(r#"IsDefault="1""#, r#"IsDefault="0""#);
         for views in ["<Response><Views/></Response>", multiple.as_str()] {
-            let (navigation, _, requests) = record_navigation_requests([views], [], true).await;
+            let (navigation, _, requests) =
+                record_navigation_requests([views], [], true, None).await;
             assert!(matches!(navigation, Ok(Navigation::Back)));
             assert_eq!(requests.len(), 1, "{requests:?}");
             assert!(requests[0].contains("ClassViewsGet"));
@@ -1916,6 +2097,7 @@ mod tests {
                 key_event(KeyCode::Esc),
             ],
             true,
+            None,
         )
         .await;
         assert!(matches!(navigation, Ok(Navigation::Back)), "{output}");
@@ -2435,13 +2617,14 @@ mod tests {
         responses: impl IntoIterator<Item = &'a str>,
         input: impl IntoIterator<Item = Event>,
     ) -> (io::Result<Navigation>, String, Vec<String>) {
-        record_navigation_requests(responses, input, false).await
+        record_navigation_requests(responses, input, false, None).await
     }
 
     async fn record_navigation_requests<'a>(
         responses: impl IntoIterator<Item = &'a str>,
         input: impl IntoIterator<Item = Event>,
         filter_from_class: bool,
+        startup: Option<InitialView<'_>>,
     ) -> (io::Result<Navigation>, String, Vec<String>) {
         use std::{
             io::{BufRead, BufReader, Read},
@@ -2520,7 +2703,7 @@ mod tests {
                 &mut terminal,
                 &session,
                 "ACCOUNT",
-                None,
+                startup,
                 None,
                 &mut read_event,
             )
