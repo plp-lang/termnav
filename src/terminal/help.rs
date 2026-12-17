@@ -4,13 +4,11 @@ use ratatui::{
     layout::Rect,
     style::Style,
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
 
-use super::{back_key, count_key, refresh_key};
+use super::{back_key, count_key, menu_block, refresh_key};
 use crate::names::single_line;
-
-pub(super) const HINT: &str = "h — горячие клавиши";
 
 #[derive(Default)]
 pub(super) struct KeyRepeats {
@@ -265,16 +263,23 @@ impl<'a> Popup<'a> {
             return;
         }
 
-        let width = if matches!(self.content, Content::Commands(_)) {
-            area.width
-        } else {
-            area.width.min(64)
+        const SHORTCUTS_TITLE: &str = " Горячие клавиши ";
+        let width = match &self.content {
+            Content::Shortcuts(page) => {
+                let content_width = page
+                    .shortcuts()
+                    .map(|shortcut| Span::raw(shortcut).width())
+                    .fold(Span::raw(SHORTCUTS_TITLE).width(), usize::max);
+                (content_width + 2).min(64).min(usize::from(area.width)) as u16
+            }
+            Content::Commands(_) => area.width,
+            _ => area.width.min(64),
         };
         let bordered = area.height >= 3 && width >= 3;
         let border = if bordered { 2 } else { 0 };
         let (title, lines) = match &self.content {
             Content::Shortcuts(page) => (
-                Line::raw(" Горячие клавиши "),
+                Line::raw(SHORTCUTS_TITLE),
                 wrap_shortcuts(page.shortcuts(), width - border),
             ),
             Content::Value { title, value } => (
@@ -320,7 +325,12 @@ impl<'a> Popup<'a> {
         )
         .scroll((0, self.horizontal));
         if bordered {
-            let mut block = Block::bordered().title(title);
+            let mut block = if matches!(self.content, Content::Shortcuts(_)) {
+                menu_block(Borders::ALL, BorderType::Thick)
+            } else {
+                Block::bordered()
+            }
+            .title(title);
             if max_horizontal > 0 {
                 block = block.title_bottom(" ←/→ — прокрутка команд ");
             } else if max_scroll > 0 {

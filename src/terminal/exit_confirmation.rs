@@ -4,10 +4,10 @@ use ratatui::{
     layout::Rect,
     style::Modifier,
     text::Line,
-    widgets::{Block, Clear, Paragraph, Wrap},
+    widgets::{BorderType, Borders, Clear, Paragraph, Wrap},
 };
 
-use super::q_key;
+use super::{menu_block, q_key};
 
 #[derive(Debug, Default)]
 pub(super) struct ExitConfirmation {
@@ -89,9 +89,8 @@ impl ExitConfirmation {
             Paragraph::new(vec![prompt, Line::raw("Esc — отмена")]).wrap(Wrap { trim: true });
         if bordered {
             message = message.block(
-                Block::bordered()
-                    .title(" Выход ")
-                    .title_style(Modifier::BOLD),
+                menu_block(Borders::ALL, BorderType::Plain)
+                    .title(Line::styled(" Выход ", Modifier::BOLD)),
             );
         }
         frame.render_widget(Clear, popup);

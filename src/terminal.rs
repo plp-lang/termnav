@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashMap,
     io::{self, IsTerminal, Write},
     time::{Duration, Instant},
@@ -22,9 +23,12 @@ use ratatui::{
     Frame, Terminal,
     backend::{Backend, CrosstermBackend},
     layout::{Constraint, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Clear, HighlightSpacing, Paragraph, Row, Table, TableState},
+    widgets::{
+        Block, BorderType, Borders, Clear, HighlightSpacing, Padding, Paragraph, Row, Table,
+        TableState,
+    },
 };
 
 use crate::{
@@ -32,6 +36,7 @@ use crate::{
     filter_args::FilterArgs,
     load_classes,
     names::{self, Named},
+    time_request,
     view_filter::{ColumnFilters, Condition},
     view_records::{self, InitialRecords, ReferenceFilter, ViewRecords, visible_columns},
 };
@@ -147,16 +152,20 @@ pub(crate) async fn show_classes(
             })
         };
         let (mut types, mut guides) = (Vec::new(), Vec::new());
+        let mut elapsed = None;
         let mut position = ListPosition::default();
         loop {
             let status = match load_classes(session.client, session.id).await {
-                Ok(fresh) => {
-                    (types, guides) = fresh;
+                Ok((fresh_types, fresh_guides, duration)) => {
+                    (types, guides) = (fresh_types, fresh_guides);
+                    elapsed = Some(duration);
                     None
                 }
                 Err(error) => Some(error.to_string().replace(char::is_control, " ")),
             };
             let mut classes = List::classes(&classes::merge(&types, &guides));
+            classes.received_rows = types.len() + guides.len();
+            classes.elapsed = elapsed;
             classes.pipe = session.pipe;
             classes.restore(position);
             classes.status = status;
@@ -190,6 +199,7 @@ pub(crate) async fn show_classes(
                                 &mut terminal,
                                 &session,
                                 &class.id,
+                                Some(&class.name),
                                 startup,
                                 None,
                                 &mut read_event
@@ -257,6 +267,7 @@ async fn show_views<B: Backend>(
     terminal: &mut Terminal<B>,
     session: &Session<'_>,
     class_id: &str,
+    class_name: Option<&str>,
     mut startup: Option<InitialView<'_>>,
     filter: Option<ReferenceFilter<'_>>,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
@@ -264,23 +275,32 @@ async fn show_views<B: Backend>(
 where
     B::Error: Send + Sync + 'static,
 {
-    let class_name = names::single_line(class_id);
+    let short_name = names::single_line(class_id);
+    let full_name = class_name
+        .map(names::single_line)
+        .filter(|name| !name.trim().is_empty());
+    let loading_name = full_name.as_deref().unwrap_or(short_name.as_ref());
     show_loading(
         terminal,
-        &format!("Загрузка представлений: {class_name}"),
+        &format!("Загрузка представлений: {loading_name}"),
         session.connection,
     )?;
     let page = ListPage::Views {
-        class_name: &class_name,
+        class_name: &short_name,
+        class_full_name: full_name.as_deref(),
         empty_message: "У класса нет представлений",
     };
     let mut data = Vec::new();
+    let mut elapsed = None;
     let mut position = None;
     loop {
         let opening = position.is_none() || (filter.is_some() && data.is_empty());
-        let status = match session.client.class_views_get(session.id, class_id).await {
+        let (result, duration) =
+            time_request(session.client.class_views_get(session.id, class_id)).await;
+        let status = match result {
             Ok(fresh) => {
                 data = fresh;
+                elapsed = Some(duration);
                 None
             }
             Err(error) => Some(
@@ -290,6 +310,7 @@ where
         };
         let default_view = data.iter().enumerate().find(|(_, view)| view.is_default);
         let mut views = List::new(data.iter().collect());
+        views.elapsed = elapsed;
         views.pipe = session.pipe;
         if let Some(position) = position {
             views.restore(position);
@@ -463,14 +484,15 @@ async fn filter_before_open<B: Backend>(
 where
     B::Error: Send + Sync + 'static,
 {
-    let columns = match view_records::load_columns(session.client, session.id, view).await {
-        Ok(columns) => columns,
-        Err(error) => {
-            *status = Some(names::single_line(&error.to_string()).into_owned());
-            return Ok(Navigation::Back);
-        }
-    };
-    let [_, title] = names::cells(view);
+    let (columns, columns_elapsed) =
+        match view_records::load_columns(session.client, session.id, view).await {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                *status = Some(names::single_line(&error.to_string()).into_owned());
+                return Ok(Navigation::Back);
+            }
+        };
+    let [short_name, title] = names::cells(view);
     let visible = filter_columns(&columns);
     let mut draft = ColumnFilters::new(visible.len());
     let mut error: Option<String> = None;
@@ -479,7 +501,7 @@ where
             terminal,
             filter::Source {
                 target,
-                title: &title,
+                names: [&short_name, &title],
                 columns: &visible,
                 connection: session.connection,
                 error: error.as_deref(),
@@ -509,7 +531,7 @@ where
         )
         .await
         {
-            Ok(rows) => {
+            Ok((rows, rows_elapsed)) => {
                 return show_records(
                     terminal,
                     session,
@@ -517,6 +539,7 @@ where
                     target,
                     Some(InitialFilter::Loaded(InitialRecords {
                         records: ViewRecords::new(columns, rows),
+                        elapsed: columns_elapsed + rows_elapsed,
                         draft: next,
                         request,
                     })),
@@ -545,7 +568,7 @@ where
 {
     let class_id = target.class_id;
     let reference = target.reference;
-    let [_, view_name] = names::cells(view);
+    let [view_short_name, view_name] = names::cells(view);
     let (mut first_records, mut startup_filters) = match initial {
         Some(InitialFilter::Args(filters)) => (None, Some(filters)),
         Some(InitialFilter::Loaded(records)) => (Some(records), None),
@@ -554,6 +577,7 @@ where
     let mut applied = ColumnFilters::default();
     let mut request = None;
     let mut data: Option<ViewRecords> = None;
+    let mut elapsed = None;
     let mut position = records::Position::default();
     let mut changed_columns = None;
     loop {
@@ -567,6 +591,7 @@ where
         }
         if let Some(loaded) = first_records.take() {
             data = Some(loaded.records);
+            elapsed = Some(loaded.elapsed);
             applied = loaded.draft;
             request = loaded.request;
         } else if let Some(filters) = startup_filters {
@@ -583,6 +608,7 @@ where
             {
                 Ok(loaded) => {
                     data = Some(loaded.records);
+                    elapsed = Some(loaded.elapsed);
                     applied = loaded.draft;
                     request = loaded.request;
                     startup_filters = None;
@@ -594,7 +620,7 @@ where
             }
         } else {
             match view_records::load_columns(session.client, session.id, view).await {
-                Ok(columns)
+                Ok((columns, _))
                     if request.is_some()
                         && data.as_ref().is_some_and(|previous| {
                             !same_filter_columns(&previous.columns, &columns)
@@ -603,7 +629,7 @@ where
                     changed_columns = Some(columns);
                     error = Some("Колонки изменились · f — задать фильтр заново".into());
                 }
-                Ok(columns) => {
+                Ok((columns, columns_elapsed)) => {
                     changed_columns = None;
                     match view_records::load_rows(
                         session.client,
@@ -616,12 +642,13 @@ where
                     )
                     .await
                     {
-                        Ok(rows) => {
+                        Ok((rows, rows_elapsed)) => {
                             let same_columns = data.as_ref().is_some_and(|previous| {
                                 same_filter_columns(&previous.columns, &columns)
                             });
                             position.records_replaced(same_columns);
                             data = Some(ViewRecords::new(columns, rows));
+                            elapsed = Some(columns_elapsed + rows_elapsed);
                         }
                         Err(load_error) => {
                             error = Some(names::single_line(&load_error.to_string()).into_owned())
@@ -638,11 +665,12 @@ where
             let result = data.as_ref().ok_or(error.as_deref().unwrap_or_default());
             let action = records::browse(
                 terminal,
-                &view_name,
+                [&view_short_name, &view_name],
                 result,
                 records::Messages {
                     status: error.as_deref(),
                     count: count_message.take().as_deref(),
+                    elapsed,
                     filtered: request.is_some(),
                     pipe: session.pipe,
                 },
@@ -672,7 +700,7 @@ where
                         terminal,
                         filter::Source {
                             target,
-                            title: &view_name,
+                            names: [&view_short_name, &view_name],
                             columns: &columns,
                             connection: session.connection,
                             error: None,
@@ -702,7 +730,7 @@ where
                     )
                     .await
                     {
-                        Ok(rows) => {
+                        Ok((rows, rows_elapsed)) => {
                             position.records_replaced(changed_columns.is_none());
                             if let Some(columns) = changed_columns.take() {
                                 *records = ViewRecords::new(columns, rows);
@@ -712,6 +740,7 @@ where
                             applied = draft;
                             request = next_request;
                             position.reset_row();
+                            elapsed = Some(rows_elapsed);
                             error = None;
                         }
                         Err(load_error) => {
@@ -747,6 +776,7 @@ where
                             session,
                             class_id,
                             None,
+                            None,
                             Some(filter),
                             read_event,
                         ))
@@ -774,38 +804,54 @@ where
             let [body, footer] =
                 Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
             frame.render_widget(Paragraph::new(message), body);
-            render_footer(frame, footer, "", connection);
+            render_footer(frame, footer, connection, None);
         })
         .map(|_| ())
         .map_err(io::Error::other)
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, hint: &str, connection: &str) {
+shadow_rs::shadow!(build);
+
+fn render_footer(frame: &mut Frame<'_>, area: Rect, connection: &str, status: Option<&str>) {
     if area.is_empty() {
         return;
     }
+    const VERSION: &str = shadow_rs::concatcp!(build::PROJECT_NAME, " ", build::PKG_VERSION);
+    const VERSION_WITH_COMMIT: &str =
+        shadow_rs::concatcp!(VERSION, " (", build::TUI_SHORT_COMMIT, ")");
+    let width = usize::from(area.width);
+    let app =
+        if build::TUI_SHORT_COMMIT.is_empty() || Span::raw(VERSION_WITH_COMMIT).width() > width {
+            VERSION
+        } else {
+            VERSION_WITH_COMMIT
+        };
+    let left_label = status.map_or(Cow::Borrowed(app), |status| {
+        Cow::Owned(format!("{app} · {status}"))
+    });
     if connection.is_empty() {
-        frame.render_widget(Paragraph::new(hint), area);
+        frame.render_widget(Paragraph::new(left_label.as_ref()), area);
         return;
     }
-
-    let width = usize::from(area.width);
     let connection = Span::raw(connection);
     let label_width = connection.width();
-    let hint_width = Span::raw(hint)
-        .width()
-        .min(Span::raw(help::HINT).width())
-        .min((width - 1) / 2);
-    let gap = usize::from(hint_width > 0);
-    let connection_width = label_width.min(width - hint_width - gap);
+    let left_limit = width
+        .saturating_sub(label_width + 1)
+        .max(Span::raw(app).width());
+    let left_width = Span::raw(left_label.as_ref()).width().min(left_limit);
+    let gap = usize::from(left_width > 0);
+    let connection_width = label_width.min(width.saturating_sub(left_width + gap));
+    if connection_width == 0 {
+        frame.render_widget(Paragraph::new(left_label.as_ref()), area);
+        return;
+    }
     let [left, _, right] = Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(gap as u16),
         Constraint::Length(connection_width as u16),
     ])
     .areas(area);
-    frame.render_widget(Paragraph::new(hint), left);
-
+    frame.render_widget(Paragraph::new(left_label.as_ref()), left);
     let line = if label_width > connection_width {
         let mut remaining = connection_width - 1;
         let mut clipped = String::new();
@@ -825,11 +871,119 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, hint: &str, connection: &str
     frame.render_widget(line.right_aligned(), right);
 }
 
+fn render_list_search(frame: &mut Frame<'_>, search: Rect, query: &str, focused: bool) {
+    let borders = match (search.width, search.height) {
+        (3.., 3..) => Borders::ALL,
+        (3.., _) => Borders::LEFT | Borders::RIGHT,
+        _ => Borders::NONE,
+    };
+    let block = menu_block(borders, menu_border_type(focused));
+    let area = block.inner(search);
+    frame.render_widget(block, search);
+    if area.is_empty() {
+        return;
+    }
+
+    let available = usize::from(area.width.saturating_sub(2));
+    let query = names::single_line(query);
+    let span = Span::raw(query.as_ref());
+    let graphemes = || span.styled_graphemes(Style::default());
+    let mut columns = graphemes()
+        .map(|grapheme| Span::raw(grapheme.symbol).width())
+        .sum::<usize>();
+    let mut start = 0;
+    for grapheme in graphemes() {
+        if columns <= available {
+            break;
+        }
+        columns -= Span::raw(grapheme.symbol).width();
+        start += grapheme.symbol.len();
+    }
+    let prompt = Line::from(vec![Span::raw("/"), Span::raw(&query[start..])]);
+    frame.render_widget(Paragraph::new(prompt), area);
+    if focused {
+        let cursor = ((1 + columns) as u16).min(area.width - 1);
+        frame.set_cursor_position((area.x + cursor, area.y));
+    }
+}
+
+fn menu_border_type(focused: bool) -> BorderType {
+    if focused {
+        BorderType::Thick
+    } else {
+        BorderType::Plain
+    }
+}
+
+fn menu_borders(area: Rect, body_rows: u16) -> Borders {
+    if area.width < 3 {
+        return Borders::NONE;
+    }
+    let sides = Borders::LEFT | Borders::RIGHT;
+    match area.height.saturating_sub(body_rows) {
+        0 => sides,
+        1 => sides | Borders::TOP,
+        _ => Borders::ALL,
+    }
+}
+
+fn menu_block(borders: Borders, border_type: BorderType) -> Block<'static> {
+    Block::default()
+        .borders(borders)
+        .border_style(MENU_CHROME_STYLE)
+        .title_style(MENU_CHROME_STYLE)
+        .border_type(border_type)
+}
+
+fn data_block(area: Rect, body_rows: u16, border_type: BorderType) -> (Block<'static>, Borders) {
+    let borders = menu_borders(area, body_rows);
+    let block = menu_block(borders, border_type);
+    let inner = block.inner(area);
+    let horizontal = u16::from(!borders.is_empty() && inner.width >= 6);
+    (block.padding(Padding::symmetric(horizontal, 0)), borders)
+}
+
+fn named_title(short_name: &str, full_name: &str, border_type: BorderType) -> String {
+    let separator = border_type.to_border_set().vertical_left;
+    format!(" {short_name} {separator} {full_name} ")
+}
+
+fn data_title(
+    mut block: Block<'static>,
+    title: String,
+    width: u16,
+    rows: usize,
+    elapsed: Option<Duration>,
+) -> Block<'static> {
+    let width = usize::from(width.saturating_sub(2));
+    let title_width = Span::raw(&title).width();
+    let stats_limit = width.saturating_sub(title_width.min(width / 2) + 1);
+    let millis = elapsed.map_or_else(|| "—".into(), |duration| duration.as_millis().to_string());
+    let stats = [
+        format!(" Строк: {rows} · {millis} мс "),
+        format!(" {rows} · {millis} мс "),
+        format!(" {rows} стр. "),
+    ]
+    .into_iter()
+    .map(Line::raw)
+    .find(|line| line.width() <= stats_limit);
+    let mut title = title;
+    if let Some(stats) = stats {
+        let left_limit = width - stats.width() - 1;
+        if title_width > left_limit {
+            title = clip_menu_label(&title, left_limit);
+        }
+        block = block.title(stats.right_aligned());
+    }
+    block.title(title)
+}
+
 #[derive(Clone, Copy)]
 enum ListPage<'a> {
     Classes,
     Views {
         class_name: &'a str,
+        class_full_name: Option<&'a str>,
         empty_message: &'a str,
     },
 }
@@ -849,6 +1003,8 @@ struct List<'a, T> {
     editing: bool,
     expanded: bool,
     status: Option<String>,
+    received_rows: usize,
+    elapsed: Option<Duration>,
     state: TableState,
     menu: Option<ClassMenu<'a, T>>,
     pipe: Option<&'a pipe::Pipes>,
@@ -874,7 +1030,8 @@ const MENU_KEYS: usize = 9;
 const ALL_CLASSES_LABEL: &str = "Все справочники";
 const ROW_MARKER: &str = "> ";
 const COLUMN_SPACING: u16 = 1;
-const SELECTED_ROW_STYLE: Style = Style::new().add_modifier(Modifier::REVERSED);
+const SELECTION_STYLE: Style = Style::new().fg(Color::White).bg(Color::Indexed(238));
+const MENU_CHROME_STYLE: Style = Style::new().fg(Color::DarkGray);
 const NAME_SCROLL_DELAY: Duration = Duration::from_millis(600);
 const NAME_SCROLL_INTERVAL: Duration = Duration::from_millis(120);
 
@@ -953,32 +1110,27 @@ impl<T> ClassMenu<'_, T> {
         true
     }
 
-    fn search_prefix(&self, layout: &MenuLayout, page: usize) -> String {
-        let mut prefix = String::new();
-        if layout.pages.len() > 1 {
-            prefix.push_str(&format!("Страница: {}/{} · ", page + 1, layout.pages.len()));
-        }
-        if let Some(index) = self.selected
-            && !layout.pages.get(page).is_some_and(|entries| {
-                entries
-                    .iter()
-                    .any(|entry| entry.action == MenuAction::Select(self.selected))
+    fn off_page_group(&self, layout: &MenuLayout, page: usize) -> Option<&str> {
+        self.selected
+            .filter(|_| {
+                !layout.pages.get(page).is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry.action == MenuAction::Select(self.selected))
+                })
             })
-        {
-            let caption = self.groups[index].caption.replace(char::is_control, " ");
-            prefix.push_str(&format!("Группа: {caption} · "));
-        }
-        prefix
+            .map(|index| self.groups[index].caption.as_str())
     }
 }
 
 impl MenuLayout {
     fn new<T>(width: u16, menu: &ClassMenu<'_, T>) -> Self {
         // A middle page needs room for back, one item, and forward.
-        let (separator, back, forward) = match width {
-            13.. => (" │ ", " ←", " →"),
-            5..=12 => ("", "←", "→"),
-            _ => ("", "", ""),
+        let separator = tab_separator(width);
+        let (back, forward) = match width {
+            17.. => (" ←", " →"),
+            5..=16 => ("←", "→"),
+            _ => ("", ""),
         };
         let mut layout = Self {
             width,
@@ -988,7 +1140,9 @@ impl MenuLayout {
         if width < 3 {
             return layout;
         }
-        let width = usize::from(width);
+        let edge_width =
+            Span::raw(separator.trim_start()).width() + Span::raw(separator.trim_end()).width();
+        let width = usize::from(width) - edge_width;
         let separator_width = Span::raw(separator).width();
         let forward_width = separator_width + 1 + Span::raw(forward).width();
         let items: Vec<_> = std::iter::once((None, ALL_CLASSES_LABEL))
@@ -1059,21 +1213,40 @@ impl MenuLayout {
     }
 
     fn line(&self, page: usize, selected: Option<usize>) -> Line<'_> {
-        let mut line = Line::default();
-        if let Some(entries) = self.pages.get(page) {
-            for entry in entries {
-                if !line.spans.is_empty() {
-                    line.spans.push(Span::raw(self.separator));
-                }
-                let style = match entry.action {
-                    MenuAction::Select(group) if group == selected => SELECTED_ROW_STYLE,
-                    _ => Style::default(),
-                };
-                line.spans.push(Span::styled(entry.label.as_str(), style));
-            }
-        }
-        line
+        self.pages.get(page).map_or_else(Line::default, |entries| {
+            tab_line(
+                self.separator,
+                entries.iter().map(|entry| {
+                    let style = match entry.action {
+                        MenuAction::Select(group) if group == selected => SELECTION_STYLE,
+                        _ => Style::default(),
+                    };
+                    Span::styled(entry.label.as_str(), style)
+                }),
+            )
+        })
     }
+}
+
+fn tab_separator(width: u16) -> &'static str {
+    match width {
+        17.. => " │ ",
+        9..=16 => "│",
+        _ => "",
+    }
+}
+
+fn tab_line<'a>(separator: &'static str, labels: impl IntoIterator<Item = Span<'a>>) -> Line<'a> {
+    let mut line = Line::default();
+    line.push_span(Span::styled(separator.trim_start(), MENU_CHROME_STYLE));
+    for (index, label) in labels.into_iter().enumerate() {
+        if index > 0 {
+            line.push_span(Span::styled(separator, MENU_CHROME_STYLE));
+        }
+        line.push_span(label);
+    }
+    line.push_span(Span::styled(separator.trim_end(), MENU_CHROME_STYLE));
+    line
 }
 
 fn clip_menu_label(label: &str, width: usize) -> String {
@@ -1098,11 +1271,13 @@ impl<'a, T: Named> List<'a, T> {
         let state = TableState::new().with_selected((!all.is_empty()).then_some(0));
         Self {
             visible: all.clone(),
+            received_rows: all.len(),
             all,
             query: String::new(),
             editing: false,
             expanded: false,
             status: None,
+            elapsed: None,
             state,
             menu: None,
             pipe: None,
@@ -1227,13 +1402,23 @@ where
         let mut next_target = None;
         let draw = terminal.draw(|frame| {
             let area = frame.area();
-            // Preserve a header and at least one row when there is room for a menu.
-            let show_footer = !connection.is_empty()
-                || list.status.is_some()
-                || list.menu.is_none()
-                || area.height >= 5;
+            let search_focused = list.editing && popup.is_none() && !exit.is_open();
+            // Use a compact input when a full box would crowd the list.
+            let search_height = match area.height {
+                9.. => 3,
+                2 if list.status.is_some() && !search_focused => 0,
+                2..=8 => 1,
+                _ => u16::from(search_focused),
+            };
+            let footer_height = u16::from(area.height > search_height);
+            // On four rows, put errors in the footer so the header and a data row still fit.
+            let status_height = u16::from(
+                list.status.is_some()
+                    && area.height != 4
+                    && area.height > search_height + footer_height,
+            );
             let mut menu_line = Line::default();
-            let mut search_prefix = String::new();
+            let mut group_title = None;
             if let Some(menu) = &mut list.menu {
                 if menu_layout
                     .as_ref()
@@ -1246,36 +1431,58 @@ where
                     if popup.is_none() && !exit.is_open() && !layout.pages.is_empty() {
                         menu.page = page;
                     }
-                    search_prefix = menu.search_prefix(layout, page);
-                    if area.height > 3 + u16::from(show_footer) {
+                    group_title = menu
+                        .off_page_group(layout, page)
+                        .map(|caption| format!(" Группа: {} ", names::single_line(caption)));
+                    if area.height >= 3 + search_height + status_height + footer_height {
                         menu_line = layout.line(page, menu.selected);
                     }
                 }
             }
-            let [menu_area, search, body, footer] = Layout::vertical([
+            let [menu_area, list_area, search, status_area, footer] = Layout::vertical([
                 Constraint::Length(u16::from(!menu_line.spans.is_empty())),
-                Constraint::Length(1),
                 Constraint::Fill(1),
-                Constraint::Length(u16::from(show_footer)),
+                Constraint::Length(search_height),
+                Constraint::Length(status_height),
+                Constraint::Length(footer_height),
             ])
             .areas(area);
             if !menu_area.is_empty() {
                 frame.render_widget(Paragraph::new(menu_line), menu_area);
             }
-            let (heading, empty_message) = match page {
-                ListPage::Classes => (
-                    format!("{search_prefix}Поиск: {}", list.query),
-                    "Нет доступных классов",
-                ),
+            // Keep room for the table header and a row in short terminals.
+            let border_type = menu_border_type(!list.editing && popup.is_none() && !exit.is_open());
+            let (title, empty_message) = match page {
+                ListPage::Classes => (" Список справочников ".into(), "Нет доступных классов"),
                 ListPage::Views {
                     class_name,
+                    class_full_name,
                     empty_message,
-                } => (
-                    format!("Представления: {class_name} · Поиск: {}", list.query),
-                    empty_message,
-                ),
+                } => {
+                    let title = match class_full_name {
+                        Some(full_name) => named_title(class_name, full_name, border_type),
+                        None => format!(" {class_name} "),
+                    };
+                    (title, empty_message)
+                }
             };
-            frame.render_widget(Paragraph::new(heading), search);
+            let (mut block, borders) = data_block(list_area, 2, border_type);
+            if borders.contains(Borders::TOP) {
+                block = data_title(
+                    block,
+                    title,
+                    list_area.width,
+                    list.received_rows,
+                    list.elapsed,
+                );
+            }
+            if borders.contains(Borders::BOTTOM)
+                && let Some(group_title) = group_title
+            {
+                block = block.title_bottom(Line::from(group_title).right_aligned());
+            }
+            let body = block.inner(list_area);
+            frame.render_widget(block, list_area);
             if list.visible.is_empty() {
                 let message = if list.active_rows().is_empty() {
                     empty_message
@@ -1311,7 +1518,7 @@ where
                                 cell,
                                 &full_name,
                                 scroll_step,
-                                SELECTED_ROW_STYLE,
+                                SELECTION_STYLE,
                             );
                         }
                     }
@@ -1320,16 +1527,19 @@ where
                     *list.state.offset_mut() = offset;
                 }
             }
-            let hint = if let Some(status) = &list.status {
-                status
-            } else if list.editing {
-                "Enter — открыть выбранное · Esc — сбросить"
-            } else {
-                "h — горячие клавиши · f — фильтр"
-            };
-            render_footer(frame, footer, hint, connection);
+            render_list_search(frame, search, &list.query, search_focused);
+            let mut footer_status = None;
+            if let Some(status) = list.status.as_deref() {
+                if status_area.is_empty() {
+                    footer_status = Some(status);
+                } else {
+                    frame.render_widget(Paragraph::new(status), status_area);
+                }
+            }
+            render_footer(frame, footer, connection, footer_status);
+            frame.buffer_mut().set_style(footer, MENU_CHROME_STYLE);
             let mut popup_area = area;
-            if !connection.is_empty() {
+            if !footer.is_empty() {
                 popup_area.height = popup_area.height.saturating_sub(footer.height);
             }
             if let Some(popup) = &mut popup {
@@ -1370,7 +1580,9 @@ where
         {
             continue;
         }
-        if !list.editing && pipe::show_if_requested(list.pipe, key, terminal, &mut read_event)? {
+        if !list.editing
+            && pipe::show_if_requested(list.pipe, key, terminal, connection, &mut read_event)?
+        {
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
             continue;
         }
@@ -1497,7 +1709,7 @@ fn name_table<'a>(rows: &[&'a impl Named], widths: [u16; 2]) -> Table<'a> {
         widths.map(Constraint::Length),
     )
     .header(Row::new(names::HEADERS).style(Style::new().add_modifier(Modifier::BOLD)))
-    .row_highlight_style(SELECTED_ROW_STYLE)
+    .row_highlight_style(SELECTION_STYLE)
     .highlight_symbol(ROW_MARKER)
     .highlight_spacing(HighlightSpacing::Always)
     .column_spacing(COLUMN_SPACING)
@@ -1624,8 +1836,11 @@ mod tests {
         ], [KeyCode::Esc])
         .await;
 
-        assert!(output.starts_with("Записи: Детали"), "{output:?}");
+        let heading: String = output.chars().take(240).collect();
+        assert!(heading.starts_with("┏ DETAIL ┃ Детали "), "{heading:?}");
         assert!(output.contains("Нет колонок"), "{output:?}");
+        assert!(heading.contains("Строк: 0 · "), "{heading:?}");
+        assert!(!output.contains("Строк: 0 · —"), "{output:?}");
         assert!(matches!(navigation, Ok(Navigation::Back)));
     }
 
@@ -1639,7 +1854,14 @@ mod tests {
         )], [KeyCode::Esc])
         .await;
 
+        assert!(
+            output.starts_with("┏ ACCOUNT ┃ Банковские счета "),
+            "{output:?}"
+        );
         assert!(output.contains("> MAIN"), "{output:?}");
+        let heading: String = output.chars().take(240).collect();
+        assert!(heading.contains("Строк: 2 · "), "{heading:?}");
+        assert!(!output.contains("Строк: 2 · —"), "{output:?}");
     }
 
     #[test]
@@ -1709,7 +1931,7 @@ mod tests {
         let cells: Vec<_> = output.chars().collect();
         let lines: Vec<String> = cells
             .chunks(240)
-            .map(|line| line.iter().collect())
+            .map(|line| line[1..239].iter().collect())
             .collect();
         assert!(
             lines.iter().any(|line| line
@@ -1750,11 +1972,13 @@ mod tests {
         let cells: Vec<_> = output.chars().collect();
         let lines: Vec<String> = cells
             .chunks(240)
-            .map(|line| line.iter().collect())
+            .map(|line| line[1..239].iter().collect())
             .collect();
         let header = &lines[1];
         assert!(
-            header.starts_with("Column C Value Ref Value U Value"),
+            header
+                .trim_start()
+                .starts_with("Column C Value Ref Value U Value"),
             "{header}"
         );
         let name_start = header.find("Name").unwrap();
@@ -1912,6 +2136,8 @@ mod tests {
         )
         .await;
         assert_eq!(requests.len(), 5, "{output}");
+        assert!(output.contains("Строк: 0 · "), "{output}");
+        assert!(!output.contains("Строк: 0 · —"), "{output}");
         for request in &requests[3..] {
             assert!(request.contains(r#"<UserFilter><AND><CaseInsensitiveFilter ColumnName="C_2" Operator="=" Value="A_B%"/></AND></UserFilter>"#), "{request}");
         }
@@ -1945,6 +2171,8 @@ mod tests {
                 .all(|request| request.contains("ViewColumnsGet"))
         );
         assert!(requests[3].contains("ViewDataGetCancelable"));
+        assert!(output.contains("Строк: 1 · "), "{output}");
+        assert!(!output.contains("Строк: 1 · —"), "{output}");
         assert!(
             requests[3].contains(
                 r#"<CaseInsensitiveFilter ColumnName="C_1" Operator="LIKE" Value="X%"/>"#
@@ -2090,7 +2318,7 @@ mod tests {
         assert_eq!(requests.len(), 2, "{requests:?}");
         assert!(requests[1].contains("ViewColumnsGet"));
         assert!(requests[1].contains(r#"ViewID="43""#), "{requests:?}");
-        assert!(output.contains("Фильтр: Связанный объект"), "{output}");
+        assert!(output.starts_with("┏ LINK ┃ Связанный объект "), "{output}");
     }
 
     #[tokio::test]
@@ -2724,6 +2952,7 @@ mod tests {
                 &mut terminal,
                 &session,
                 "ACCOUNT",
+                Some("Банковские счета"),
                 startup,
                 None,
                 &mut read_event,
@@ -2752,16 +2981,58 @@ mod tests {
 
         let output = terminal_text(&terminal);
         let footer = output.chars().skip(80 * 7).collect::<String>();
-        assert!(footer.starts_with(help::HINT), "{footer:?}");
+        let heading: String = output.chars().skip(80).take(80).collect();
+        assert!(heading.ends_with(" Строк: 0 · — мс ┓"), "{heading:?}");
+        let mut label = format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        if !build::TUI_SHORT_COMMIT.is_empty() {
+            label.push_str(&format!(" ({})", build::TUI_SHORT_COMMIT));
+        }
+        assert!(footer.starts_with(&label), "{footer:?}");
         assert!(footer.ends_with(connection), "{footer:?}");
     }
 
     #[test]
-    fn narrow_records_footer_truncates_connection_without_overwriting_hint() {
+    fn classes_keep_side_padding_and_start_content_below_the_title() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        let mut list = List::classes(&[]);
+        browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            "",
+            keys_then_refresh([]),
+        )
+        .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(1, 2)].symbol(), " ");
+        assert_eq!(buffer[(2, 2)].symbol(), "Н", "{}", terminal_text(&terminal));
+    }
+
+    #[test]
+    fn seven_column_class_list_still_shows_a_name() {
+        let mut terminal = Terminal::new(TestBackend::new(7, 8)).unwrap();
+        let data = class("TEST", "Unique name");
+        let mut list = List::new(vec![&data]);
+        browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            "",
+            keys_then_refresh([]),
+        )
+        .unwrap();
+
+        let text = terminal_text(&terminal);
+        assert!(text.contains('U'), "{text}");
+    }
+
+    #[test]
+    fn narrow_records_footer_truncates_connection_without_overwriting_version() {
         let mut terminal = Terminal::new(TestBackend::new(20, 4)).unwrap();
         records::browse(
             &mut terminal,
-            "DETAIL",
+            ["DETAIL", "Детали"],
             Err("Ошибка загрузки"),
             records::Messages::default(),
             &mut records::Position::default(),
@@ -2772,25 +3043,33 @@ mod tests {
 
         let output = terminal_text(&terminal);
         let footer = output.chars().skip(20 * 3).collect::<String>();
-        assert_eq!(footer, "h — горяч оператор …");
+        assert!(
+            footer.starts_with(concat!(
+                env!("CARGO_PKG_NAME"),
+                " ",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{footer:?}"
+        );
+        assert!(footer.ends_with('…'), "{footer:?}");
     }
 
     #[test]
-    fn records_footer_keeps_count_and_help_keys_visible_with_a_long_connection() {
+    fn records_title_counts_rows_beyond_the_viewport() {
         let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
         let mut data = ViewRecords {
             headers: vec!["Value".into()],
             rows: vec![],
             columns: vec![],
         };
-        for row_count in [0, 1] {
+        for row_count in [0, 1, 42] {
             data.rows.resize_with(row_count, || ViewRecord {
                 cells: vec!["Value".into()],
                 items: vec![],
             });
             records::browse(
                 &mut terminal,
-                "DETAIL",
+                ["DETAIL", "Детали"],
                 Ok(&data),
                 records::Messages::default(),
                 &mut records::Position::default(),
@@ -2799,17 +3078,100 @@ mod tests {
             )
             .unwrap();
 
-            let footer = terminal_text(&terminal)
-                .chars()
-                .skip(40 * 4)
-                .collect::<String>();
-            for key in ["e", "h", "n"] {
-                assert!(
-                    footer.split_whitespace().any(|word| word == key),
-                    "{row_count} rows, missing {key}: {footer:?}",
-                );
-            }
+            let heading: String = terminal_text(&terminal).chars().take(40).collect();
+            assert!(
+                heading.ends_with(&format!(" Строк: {row_count} · — мс ┓")),
+                "{heading:?}"
+            );
+            assert!(!heading.contains('↑'), "{heading:?}");
         }
+    }
+
+    #[test]
+    fn narrow_title_does_not_show_a_partial_row_count() {
+        let mut terminal = Terminal::new(TestBackend::new(18, 3)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                let block = data_title(
+                    menu_block(Borders::ALL, BorderType::Plain),
+                    " X ".into(),
+                    area.width,
+                    12_345,
+                    Some(Duration::from_millis(183)),
+                );
+                frame.render_widget(block, area);
+            })
+            .unwrap();
+        let heading: String = terminal_text(&terminal).chars().take(18).collect();
+        assert_eq!(heading, "┌ X ─ 12345 стр. ┐");
+    }
+
+    #[test]
+    fn short_list_shows_the_error_above_the_footer() {
+        let mut terminal = Terminal::new(TestBackend::new(40, 2)).unwrap();
+        let mut list = List::classes(&[]);
+        list.status = Some("Ошибка загрузки".into());
+        browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            "",
+            keys_then_refresh([]),
+        )
+        .unwrap();
+        let output = terminal_text(&terminal);
+        assert!(output.starts_with("Ошибка загрузки"), "{output:?}");
+    }
+
+    #[test]
+    fn four_row_list_keeps_a_cached_entry_visible_after_an_error() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 4)).unwrap();
+        let entry = class("CACHED", "Cached entry");
+        let mut list = List::new(vec![&entry]);
+        list.status = Some("Ошибка загрузки".into());
+        browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            "",
+            keys_then_refresh([]),
+        )
+        .unwrap();
+
+        let output = terminal_text(&terminal);
+        assert!(output.contains("Cached entry"), "{output}");
+        assert!(output.contains("Ошибка загрузки"), "{output}");
+    }
+
+    #[test]
+    fn short_records_show_the_error_above_the_footer() {
+        let mut terminal = Terminal::new(TestBackend::new(40, 2)).unwrap();
+        let data = ViewRecords::new(vec![], vec![]);
+        records::browse(
+            &mut terminal,
+            ["DETAIL", "Детали"],
+            Ok(&data),
+            records::Messages {
+                status: Some("Ошибка фильтра"),
+                elapsed: Some(Duration::from_millis(183)),
+                ..Default::default()
+            },
+            &mut records::Position::default(),
+            "",
+            keys([KeyCode::Esc]),
+        )
+        .unwrap();
+        let output = terminal_text(&terminal);
+        assert!(output.starts_with("Ошибка фильтра"), "{output:?}");
+        assert!(
+            output
+                .chars()
+                .skip(40)
+                .collect::<String>()
+                .starts_with("termnav "),
+            "{output:?}"
+        );
     }
 
     #[test]
@@ -2827,6 +3189,24 @@ mod tests {
 
         let output = terminal_text(&terminal);
         assert!(output.ends_with(connection), "{output:?}");
+    }
+
+    #[test]
+    fn records_footer_remains_visible_in_a_one_line_terminal() {
+        let mut terminal = Terminal::new(TestBackend::new(40, 1)).unwrap();
+        records::browse(
+            &mut terminal,
+            ["DETAIL", "Детали"],
+            Err("Ошибка загрузки"),
+            records::Messages::default(),
+            &mut records::Position::default(),
+            "",
+            keys([KeyCode::Esc]),
+        )
+        .unwrap();
+
+        let output = terminal_text(&terminal);
+        assert!(output.starts_with("termnav "), "{output:?}");
     }
 
     #[test]
@@ -2916,7 +3296,7 @@ mod tests {
         .into_iter();
         let action = records::browse(
             &mut terminal,
-            "DETAIL",
+            ["DETAIL", "Детали"],
             Err("Ошибка загрузки"),
             records::Messages::default(),
             &mut records::Position::default(),
@@ -2953,6 +3333,7 @@ mod tests {
             &mut list,
             ListPage::Views {
                 class_name: "CLIENT",
+                class_full_name: None,
                 empty_message: "У класса нет представлений",
             },
             "",
@@ -3039,8 +3420,12 @@ mod tests {
             let focused = &buffer[(column_x, 1)];
             assert_eq!(focused.symbol(), symbol, "scroll step {step}");
             assert_eq!(
+                (focused.fg, focused.bg),
+                (Color::White, Color::Indexed(238))
+            );
+            assert_eq!(
                 focused.modifier,
-                Modifier::BOLD | Modifier::REVERSED | Modifier::UNDERLINED,
+                Modifier::BOLD | Modifier::UNDERLINED,
                 "focused cell at scroll step {step}"
             );
             assert_eq!(buffer[(0, 1)].modifier, Modifier::BOLD, "selected row");
@@ -3069,6 +3454,43 @@ mod tests {
     }
 
     #[test]
+    fn records_caption_stays_visible_in_a_narrow_terminal() {
+        let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
+        records::browse(
+            &mut terminal,
+            ["DETAIL", "Детали"],
+            Ok(&selection_records(1)),
+            records::Messages::default(),
+            &mut records::Position::default(),
+            "",
+            keys([KeyCode::Esc]),
+        )
+        .unwrap();
+        assert!(terminal_text(&terminal).starts_with("┏ DETAIL"));
+    }
+
+    #[test]
+    fn records_show_active_marking_in_a_short_terminal() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 3)).unwrap();
+        let data = selection_records(1);
+        let result = records::browse(
+            &mut terminal,
+            ["DETAIL", "Детали"],
+            Ok(&data),
+            records::Messages::default(),
+            &mut records::Position::default(),
+            "",
+            finite_keys([KeyCode::Char(' ')]),
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
+        let screen = terminal_text(&terminal);
+        assert!(
+            screen.contains("one") && screen.contains("Выделение включено"),
+            "{screen}"
+        );
+    }
+
+    #[test]
     fn records_extend_row_marks_until_second_space_press() {
         use KeyCode::{Char, Down, Right, Up};
         use KeyEventKind::{Release, Repeat};
@@ -3092,7 +3514,7 @@ mod tests {
 
         let buffer = terminal.backend().buffer();
         assert_eq!(
-            [2, 3, 4, 5].map(|y| buffer[(0, y)].bg),
+            [2, 3, 4, 5].map(|y| buffer[(2, y)].bg),
             [Color::Cyan, Color::Cyan, Color::Cyan, Color::Reset],
         );
     }
@@ -3128,7 +3550,7 @@ mod tests {
         use KeyCode::{Char, Down};
         let data = selection_records(2);
         let space = Char(' ');
-        for (presses, expected) in [(2, Color::Cyan), (4, Color::Reset)] {
+        for (presses, marked) in [(2, true), (4, false)] {
             let (_, _, terminal) = browse_selection(
                 &data,
                 std::iter::repeat_n(space, presses)
@@ -3136,7 +3558,7 @@ mod tests {
                     .map(key_event),
             );
             let buffer = terminal.backend().buffer();
-            assert_eq!([2, 3].map(|y| buffer[(0, y)].bg), [expected, Color::Reset]);
+            assert_eq!([2, 3].map(|y| is_export_marked(buffer, y)), [marked, false]);
         }
     }
 
@@ -3168,8 +3590,8 @@ mod tests {
 
         let buffer = terminal.backend().buffer();
         assert_eq!(
-            [2, 3, 4, 5].map(|y| buffer[(0, y)].bg),
-            [Color::Reset, Color::Reset, Color::Reset, Color::Cyan],
+            [2, 3, 4, 5].map(|y| is_export_marked(buffer, y)),
+            [false, false, false, true],
         );
     }
 
@@ -3227,10 +3649,7 @@ mod tests {
             );
 
             let buffer = terminal.backend().buffer();
-            assert_eq!(
-                [2, 3].map(|y| buffer[(0, y)].bg),
-                [Color::Cyan, Color::Reset]
-            );
+            assert_eq!([2, 3].map(|y| is_export_marked(buffer, y)), [true, false]);
         }
     }
 
@@ -3299,7 +3718,7 @@ mod tests {
         let mut events = events.into_iter();
         let action = records::browse(
             &mut terminal,
-            "DETAIL",
+            ["DETAIL", "Детали"],
             Ok(data),
             records::Messages::default(),
             &mut position,
@@ -3313,6 +3732,11 @@ mod tests {
         )
         .unwrap();
         (action, position, terminal)
+    }
+
+    fn is_export_marked(buffer: &ratatui::buffer::Buffer, y: u16) -> bool {
+        let cell = &buffer[(2, y)];
+        cell.bg == Color::Cyan || cell.fg == Color::LightCyan
     }
 
     fn key_kind(code: KeyCode, kind: KeyEventKind) -> Event {
@@ -3333,7 +3757,7 @@ mod tests {
         let mut browse = |position: &mut records::Position, buttons: &[KeyCode]| {
             records::browse(
                 &mut terminal,
-                "DETAIL",
+                ["DETAIL", "Детали"],
                 Ok(&data),
                 records::Messages::default(),
                 position,
@@ -3344,11 +3768,11 @@ mod tests {
             let buffer = terminal.backend().buffer();
             (
                 terminal_text(&terminal),
-                [buffer[(0, 2)].bg, buffer[(0, 3)].bg, buffer[(0, 4)].bg],
+                [2, 3, 4].map(|y| is_export_marked(buffer, y)),
             )
         };
         use KeyCode::{Char, Down, Left, Right, Tab, Up};
-        let (text, row_backgrounds) = browse(
+        let (text, row_marks) = browse(
             &mut position,
             &[
                 Right,
@@ -3373,10 +3797,9 @@ mod tests {
             text.contains("[2] First") && text.contains("[1] Second"),
             "{text}"
         );
-        assert_eq!(row_backgrounds[0], row_backgrounds[2]);
-        assert_ne!(row_backgrounds[0], row_backgrounds[1]);
+        assert_eq!(row_marks, [true, false, true]);
 
-        let (text, row_backgrounds) = browse(
+        let (text, row_marks) = browse(
             &mut position,
             &[Char(' '), Tab, Right, Char(' '), Tab, Char('n')],
         );
@@ -3384,13 +3807,12 @@ mod tests {
             text.contains("[1] First") && !text.contains("[1] Second"),
             "{text}"
         );
-        assert_eq!(row_backgrounds[1], row_backgrounds[2]);
-        assert_ne!(row_backgrounds[0], row_backgrounds[1]);
+        assert_eq!(row_marks, [true, false, false]);
 
         position.records_replaced(true);
-        let (text, row_backgrounds) = browse(&mut position, &[Char('n')]);
+        let (text, row_marks) = browse(&mut position, &[Char('n')]);
         assert!(text.contains("[1] First"), "{text}");
-        assert_eq!(row_backgrounds, [Color::Reset; 3]);
+        assert_eq!(row_marks, [false; 3]);
 
         position.records_replaced(false);
         let (text, _) = browse(&mut position, &[Char('n')]);
@@ -3421,7 +3843,7 @@ mod tests {
         .into_iter();
         let action = records::browse(
             &mut terminal,
-            "DETAIL",
+            ["DETAIL", "Детали"],
             Ok(&data),
             records::Messages::default(),
             &mut position,
@@ -3441,7 +3863,7 @@ mod tests {
         };
         records::browse(
             &mut terminal,
-            "DETAIL",
+            ["DETAIL", "Детали"],
             Ok(&refreshed),
             records::Messages::default(),
             &mut position,
@@ -3451,7 +3873,7 @@ mod tests {
         .unwrap();
         let text = terminal_text(&terminal);
         assert!(text.contains("Updated") && text.contains("b-1"), "{text}");
-        let selected_cell = &terminal.backend().buffer()[(0, 2)];
+        let selected_cell = &terminal.backend().buffer()[(2, 2)];
         assert!(selected_cell.modifier.contains(Modifier::UNDERLINED));
     }
 
@@ -3493,9 +3915,19 @@ mod tests {
             );
         }
         let text = terminal_text(&terminal);
-        assert!(text.contains("1 Все справочники"), "{text}");
-        assert!(text.contains("2 Справочники"), "{text}");
-        assert!(text.contains("3 Клиенты"), "{text}");
+        let tabs = "│ 1 Все справочники │ 2 Справочники │ 3 Клиенты │";
+        assert!(text.starts_with(tabs), "{text}");
+        let buffer = terminal.backend().buffer();
+        let border_color = buffer[(0, 1)].fg;
+        for (column, symbol) in tabs.chars().enumerate() {
+            if symbol == '│' {
+                assert_eq!(buffer[(column as u16, 0)].fg, border_color);
+            }
+        }
+        assert!(
+            text.contains("┏ Список справочников ") && text.contains('┛'),
+            "{text}"
+        );
     }
 
     #[test]
@@ -3572,7 +4004,7 @@ mod tests {
             classes.push(row);
         }
         let mut list = List::classes(&classes.iter().collect::<Vec<_>>());
-        let mut terminal = Terminal::new(TestBackend::new(120, 8)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(124, 8)).unwrap();
         let initial = browse(
             &mut terminal,
             &mut list,
@@ -3603,10 +4035,7 @@ mod tests {
         .unwrap();
         assert!(matches!(action, ListAction::Open(row) if row.id == "MATCH_INSIDE"));
         let text = terminal_text(&terminal);
-        assert!(
-            text.contains("Поиск: е 1") && text.contains("Группа 11"),
-            "{text}"
-        );
+        assert!(!text.contains("Поиск:") && text.contains("/е 1"), "{text}");
 
         list.query = "match".repeat(20);
         browse(
@@ -3619,9 +4048,98 @@ mod tests {
         .unwrap();
         let text = terminal_text(&terminal);
         assert!(
-            text.contains("Страница: 1/2") && text.contains("Группа 11"),
+            !text.contains("Страница:") && text.contains("Группа 11"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn view_menu_shows_the_directory_name_in_its_border() {
+        let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        let mut list = List::<View>::new(Vec::new());
+        let page = ListPage::Views {
+            class_name: "ACCOUNT",
+            class_full_name: Some("Банковские счета"),
+            empty_message: "У класса нет представлений",
+        };
+        browse(&mut terminal, &mut list, page, "", keys_then_refresh([])).unwrap();
+
+        let text = terminal_text(&terminal);
+        let title: String = text.chars().take(60).collect();
+        assert!(title.starts_with("┏ ACCOUNT ┃ Банковские счета "), "{text}");
+        assert!(
+            !text.contains("Представления:") && !text.contains("Поиск:"),
+            "{text}"
+        );
+
+        browse(
+            &mut terminal,
+            &mut list,
+            page,
+            "",
+            keys_then_refresh([KeyCode::Char('/')]),
+        )
+        .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(10, 0)].symbol(), "│");
+        assert_eq!(buffer[(10, 0)].fg, buffer[(0, 0)].fg);
+    }
+
+    #[test]
+    fn menu_search_remains_above_the_footer_after_cancellation() {
+        let rows = [class("ACCOUNT", "Счета"), class("CLIENT", "Клиенты")];
+        let mut list = List::classes(&rows.each_ref());
+        list.elapsed = Some(Duration::from_millis(183));
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        let connection = "operator · bank.example";
+        browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            connection,
+            keys_then_refresh([KeyCode::Char('/'), KeyCode::Char('ч')]),
+        )
+        .unwrap();
+
+        let text = terminal_text(&terminal);
+        assert!(
+            text.contains("Строк: 2 · 183 мс") && text.ends_with(connection),
+            "{text}"
+        );
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 1)].symbol(), "┌");
+        assert_eq!(buffer[(0, 6)].symbol(), "┏");
+        assert_eq!(buffer[(0, 6)].fg, Color::DarkGray);
+        assert_eq!(buffer[(1, 7)].symbol(), "/");
+        assert_eq!(buffer[(2, 7)].symbol(), "ч");
+        assert_eq!(buffer[(16, 2)].symbol(), " ");
+        assert_eq!(buffer[(16, 3)].symbol(), " ");
+        let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (3, 7));
+        assert!(!text.contains("CLIENT"), "{text}");
+
+        browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            connection,
+            keys_then_refresh([KeyCode::Esc]),
+        )
+        .unwrap();
+
+        let text = terminal_text(&terminal);
+        assert!(!text.contains("/ч") && text.contains("CLIENT"), "{text}");
+        assert!(text.ends_with(connection), "{text}");
+        let buffer = terminal.backend().buffer();
+        let corner = &buffer[(0, 1)];
+        assert_eq!(corner.symbol(), "┏");
+        assert_eq!(corner.fg, Color::DarkGray);
+        assert_eq!(buffer[(0, 6)].symbol(), "┌");
+        assert_eq!(buffer[(1, 7)].symbol(), "/");
+        assert_eq!(buffer[(16, 2)].symbol(), " ");
+        assert_eq!(buffer[(16, 3)].symbol(), " ");
+        assert_eq!(buffer[(0, 9)].fg, Color::DarkGray);
+        assert_eq!(buffer[(59, 9)].fg, Color::DarkGray);
     }
 
     #[test]
@@ -3666,6 +4184,8 @@ mod tests {
             text.contains("1 ← │ 2 Long") && text.contains('…'),
             "{text}"
         );
+        let menu: String = text.chars().take(25).collect();
+        assert!(menu.trim_end().ends_with('│'), "{menu}");
         assert!(!text.contains("END"), "{text}");
     }
 
@@ -3694,7 +4214,7 @@ mod tests {
     fn name_table_gives_more_room_to_the_full_name() {
         let row = class("SHORT", "Полное описание");
         let mut list = List::new(vec![&row]);
-        let mut terminal = Terminal::new(TestBackend::new(80, 4)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 5)).unwrap();
         browse(
             &mut terminal,
             &mut list,
@@ -3718,7 +4238,7 @@ mod tests {
             class("SECOND", &format!("НАЧАЛО {}", "Б".repeat(32))),
             class("THIRD", "Помещается"),
         ];
-        let mut terminal = Terminal::new(TestBackend::new(40, 6)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
         let mut list = List::new(rows.iter().collect());
         let mut timeouts = Vec::new();
         let mut input = [None, Some(refresh_event())].into_iter();
@@ -3730,8 +4250,8 @@ mod tests {
 
         let text = terminal_text(&terminal);
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(15, 2)].symbol(), "界");
-        assert_eq!(buffer[(17, 2)].symbol(), "А");
+        assert_eq!(buffer[(17, 2)].symbol(), "界");
+        assert_eq!(buffer[(19, 2)].symbol(), "А");
         assert!(!text.contains("е\u{301}"), "{text}");
         assert!(text.contains("НАЧАЛО Б"), "{text}");
         assert!(timeouts.iter().all(Option::is_some), "{timeouts:?}");
@@ -3857,6 +4377,7 @@ mod tests {
                 &mut child,
                 ListPage::Views {
                     class_name: "CLIENT",
+                    class_full_name: None,
                     empty_message: "У класса нет представлений",
                 },
                 "",
@@ -3876,7 +4397,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(action, ListAction::Open(row) if row.id == "CLIENT"));
-        assert!(terminal_text(&terminal).contains("Поиск: сп"));
+        assert_eq!(parent.query, "сп");
         assert_eq!(parent.visible.len(), 2);
         assert_eq!(parent.state.offset(), 1);
     }
@@ -3890,6 +4411,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 4)).unwrap();
         let page = ListPage::Views {
             class_name: "CLIENT",
+            class_full_name: None,
             empty_message: "У класса нет представлений",
         };
         let action = browse(
@@ -3922,7 +4444,7 @@ mod tests {
             assert!(matches!(
                 records::browse(
                     &mut terminal,
-                    "OTHER",
+                    ["OTHER", "Другие"],
                     result,
                     records::Messages::default(),
                     &mut records::Position::default(),
@@ -3937,7 +4459,7 @@ mod tests {
 
         let action = browse(&mut terminal, &mut list, page, "", keys([KeyCode::Enter])).unwrap();
         assert!(matches!(action, ListAction::Open(row) if row.short_name == "OTHER"));
-        assert!(terminal_text(&terminal).contains("Поиск: б"));
+        assert_eq!(list.query, "б");
         assert_eq!(list.state.offset(), 1);
     }
 
@@ -3969,7 +4491,7 @@ mod tests {
             .enumerate();
             records::browse(
                 &mut terminal,
-                "DETAIL",
+                ["DETAIL", "Детали"],
                 Ok(&data),
                 records::Messages::default(),
                 &mut records::Position::default(),
@@ -4013,7 +4535,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(15, 5)).unwrap();
         records::browse(
             &mut terminal,
-            "DETAIL",
+            ["DETAIL", "Детали"],
             Ok(&data),
             records::Messages::default(),
             &mut records::Position::default(),
@@ -4025,7 +4547,7 @@ mod tests {
 
         records::browse(
             &mut terminal,
-            "DETAIL",
+            ["DETAIL", "Детали"],
             Ok(&data),
             records::Messages::default(),
             &mut records::Position::default(),
@@ -4075,7 +4597,7 @@ mod tests {
         .into_iter();
         records::browse(
             &mut terminal,
-            "DETAIL",
+            ["DETAIL", "Детали"],
             Ok(&data),
             records::Messages::default(),
             &mut records::Position::default(),
@@ -4109,10 +4631,10 @@ mod tests {
                 ["0123456789", "abcdef", "last"],
             ),
         ] {
-            let mut terminal = Terminal::new(TestBackend::new(12, 5)).unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(12, 6)).unwrap();
             let result = records::browse(
                 &mut terminal,
-                "DETAIL",
+                ["DETAIL", "Детали"],
                 Ok(&data),
                 records::Messages::default(),
                 &mut records::Position::default(),
@@ -4136,6 +4658,13 @@ mod tests {
             assert_eq!(
                 lines.iter().map(|line| line.trim_end()).collect::<Vec<_>>(),
                 expected
+            );
+            assert!(
+                terminal_text(&terminal)
+                    .chars()
+                    .skip(60)
+                    .collect::<String>()
+                    .starts_with("termnav ")
             );
         }
     }
@@ -4168,6 +4697,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 5)).unwrap();
         let page = ListPage::Views {
             class_name: "CLIENT",
+            class_full_name: None,
             empty_message: "У класса нет представлений",
         };
         let action = browse(
@@ -4211,7 +4741,7 @@ mod tests {
     fn quit_shortcut_accepts_both_layouts_and_caps_lock() {
         use event::{KeyEvent, KeyEventState};
 
-        let mut terminal = Terminal::new(TestBackend::new(100, 4)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 8)).unwrap();
         let mut list = List::<Class>::new(Vec::new());
         for (ch, modifiers, state) in [
             ('q', KeyModifiers::NONE, KeyEventState::NONE),
@@ -4246,6 +4776,11 @@ mod tests {
             assert!(matches!(action, Ok(ListAction::Quit)), "{key:?}");
             assert_eq!(input.len(), 0, "{key:?}");
             assert!(terminal_text(&terminal).contains("Повторите"), "{key:?}");
+            let buffer = terminal.backend().buffer();
+            assert!((0..8).any(|y| {
+                let corner = &buffer[(26, y)];
+                corner.symbol() == "┌" && corner.fg == Color::DarkGray
+            }));
         }
     }
 
@@ -4254,6 +4789,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
         let views = ListPage::Views {
             class_name: "CLIENT",
+            class_full_name: None,
             empty_message: "У класса нет представлений",
         };
         for (page, trigger) in [(ListPage::Classes, 'h'), (views, 'р')] {
@@ -4268,6 +4804,16 @@ mod tests {
             assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
             let text = terminal_text(&terminal);
             assert!(text.contains("Горячие клавиши"), "{text}");
+            let buffer = terminal.backend().buffer();
+            assert!(
+                (0..24).any(|y| {
+                    (18..50).any(|x| {
+                        let corner = &buffer[(x, y)];
+                        corner.symbol() == "┏" && corner.fg == Color::DarkGray
+                    })
+                }),
+                "{text}"
+            );
             assert!(text.contains("Ctrl+R — Обновить данные"), "{text}");
             assert!(text.contains("h — Открыть справку"), "{text}");
             assert!(text.contains("h, Esc или q — Закрыть справку"), "{text}");
@@ -4299,7 +4845,7 @@ mod tests {
         for data in [Ok(&empty), Err("Ошибка API")] {
             let result = records::browse(
                 &mut terminal,
-                "DETAIL",
+                ["DETAIL", "Детали"],
                 data,
                 records::Messages::default(),
                 &mut records::Position::default(),
@@ -4347,6 +4893,7 @@ mod tests {
             &mut list,
             ListPage::Views {
                 class_name: "CLIENT",
+                class_full_name: None,
                 empty_message: "У класса нет представлений",
             },
             "",
@@ -4356,7 +4903,7 @@ mod tests {
         assert!(matches!(result, ListAction::Open(row) if row.short_name == "SECOND"));
         assert_eq!(list.query, "hр");
         assert_eq!(list.visible.len(), 2);
-        assert!(terminal_text(&terminal).contains("h — горячие клавиши"));
+        assert!(terminal_text(&terminal).contains("Строк: 3 · "));
     }
 
     #[test]
@@ -4403,6 +4950,7 @@ mod tests {
             &mut list,
             ListPage::Views {
                 class_name: "CLIENT",
+                class_full_name: None,
                 empty_message: "У класса нет представлений",
             },
             "",
@@ -4595,7 +5143,7 @@ mod tests {
         .into_iter();
         let result = records::browse(
             &mut terminal,
-            "DETAIL",
+            ["DETAIL", "Детали"],
             Err("Ошибка API"),
             records::Messages::default(),
             &mut position,

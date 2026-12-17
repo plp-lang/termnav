@@ -13,6 +13,7 @@ use ratatui::{
 };
 use tempfile::NamedTempFile;
 
+use super::SELECTION_STYLE;
 use crate::{export::Format, names::single_line, view_records::ViewRecords};
 
 const FORMATS: [Format; 3] = [Format::Json, Format::Xml, Format::Csv];
@@ -268,7 +269,6 @@ impl Dialog {
             Constraint::Fill(1),
         ])
         .areas(content);
-        let highlight = Style::new().add_modifier(Modifier::REVERSED);
         let summary = if let Some(error) = self.error.as_deref().filter(|_| message.is_empty()) {
             error.to_owned()
         } else {
@@ -280,7 +280,7 @@ impl Dialog {
             let style = if index != self.selected_format {
                 Style::default()
             } else if matches!(self.focus, Focus::Format) {
-                highlight
+                SELECTION_STYLE
             } else {
                 Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
             };
@@ -288,7 +288,7 @@ impl Dialog {
         }
         frame.render_widget(Paragraph::new(Line::from(choices)), format);
         let path_style = if matches!(self.focus, Focus::Path) {
-            highlight
+            SELECTION_STYLE
         } else {
             Style::default()
         };

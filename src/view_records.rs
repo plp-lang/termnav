@@ -1,4 +1,7 @@
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    time::Duration,
+};
 
 use as2mca_api::{
     client::Client,
@@ -11,7 +14,9 @@ use as2mca_api::{
 };
 use thiserror::Error;
 
-use crate::{filter_args::FilterArgs, names::single_line, view_filter::ColumnFilters};
+use crate::{
+    filter_args::FilterArgs, names::single_line, time_request, view_filter::ColumnFilters,
+};
 
 pub(crate) struct ViewRecords {
     pub(crate) headers: Vec<String>,
@@ -63,6 +68,7 @@ pub(crate) enum Error {
 
 pub(crate) struct InitialRecords {
     pub(crate) records: ViewRecords,
+    pub(crate) elapsed: Duration,
     pub(crate) draft: ColumnFilters,
     pub(crate) request: Option<UserFilter>,
 }
@@ -76,7 +82,7 @@ pub(crate) async fn load(
     reference: Option<ReferenceFilter<'_>>,
     filters: &FilterArgs,
 ) -> Result<InitialRecords, Error> {
-    let columns = load_columns(client, session_id, view).await?;
+    let (columns, columns_elapsed) = load_columns(client, session_id, view).await?;
     let (draft, request) = if filters.is_empty() {
         (ColumnFilters::default(), None)
     } else {
@@ -85,7 +91,7 @@ pub(crate) async fn load(
             .collect();
         filters.resolve(&bases)?
     };
-    let rows = load_rows(
+    let (rows, rows_elapsed) = load_rows(
         client,
         session_id,
         class_id,
@@ -97,6 +103,7 @@ pub(crate) async fn load(
     .await?;
     Ok(InitialRecords {
         records: ViewRecords::new(columns, rows),
+        elapsed: columns_elapsed + rows_elapsed,
         draft,
         request,
     })
@@ -112,13 +119,11 @@ pub(crate) async fn load_columns(
     client: &Client,
     session_id: &str,
     view: &View,
-) -> Result<Vec<Column>, Error> {
-    let mut columns = client
-        .view_columns_get(session_id, view.id)
-        .await
-        .map_err(Error::Columns)?;
+) -> Result<(Vec<Column>, Duration), Error> {
+    let (columns, elapsed) = time_request(client.view_columns_get(session_id, view.id)).await;
+    let mut columns = columns.map_err(Error::Columns)?;
     columns.sort_by_key(|column| column.position);
-    Ok(columns)
+    Ok((columns, elapsed))
 }
 
 pub(crate) async fn load_rows(
@@ -129,21 +134,20 @@ pub(crate) async fn load_rows(
     rows_limit: i64,
     filter: Option<ReferenceFilter<'_>>,
     user_filter: Option<&UserFilter>,
-) -> Result<Vec<Row>, Error> {
+) -> Result<(Vec<Row>, Duration), Error> {
     let (object_filter, collection_filter) = reference_filters(filter);
-    client
-        .view_data_get_cancelable(&ViewDataGetCancelable {
-            session_id,
-            class_id,
-            view_short_name: &view.short_name,
-            rows_limit: Some(rows_limit),
-            object_filter,
-            collection_filter,
-            user_filter: user_filter.map(UserFilter::as_borrowed),
-            ..Default::default()
-        })
-        .await
-        .map_err(Error::Rows)
+    let request = ViewDataGetCancelable {
+        session_id,
+        class_id,
+        view_short_name: &view.short_name,
+        rows_limit: Some(rows_limit),
+        object_filter,
+        collection_filter,
+        user_filter: user_filter.map(UserFilter::as_borrowed),
+        ..Default::default()
+    };
+    let (rows, elapsed) = time_request(client.view_data_get_cancelable(&request)).await;
+    Ok((rows.map_err(Error::Rows)?, elapsed))
 }
 
 pub(crate) async fn count(

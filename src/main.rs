@@ -7,9 +7,10 @@ mod view_filter;
 mod view_records;
 
 use std::{
+    future::Future,
     io::{self, Write},
     process::ExitCode,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use as2mca_api::{
@@ -329,7 +330,7 @@ async fn run_mode(
             result?;
         }
         Some(Mode::Classes { search }) => {
-            let (types, guides) = load_classes(client, session_id).await?;
+            let (types, guides, _) = load_classes(client, session_id).await?;
             let rows = classes::merge(&types, &guides);
             let matches = names::matching(rows.into_iter(), search.as_deref().unwrap_or_default());
             names::write_list(io::stdout().lock(), matches).map_err(Error::WriteClasses)?;
@@ -438,16 +439,18 @@ async fn write_pipe(
 async fn load_classes(
     client: &Client,
     session_id: &str,
-) -> Result<(Vec<Class>, Vec<Class>), Error> {
-    let types = client
-        .types_get(session_id)
-        .await
-        .map_err(Error::LoadClasses)?;
-    let guides = client
-        .guides_get(session_id)
-        .await
-        .map_err(Error::LoadGuides)?;
-    Ok((types, guides))
+) -> Result<(Vec<Class>, Vec<Class>, Duration), Error> {
+    let (types, types_elapsed) = time_request(client.types_get(session_id)).await;
+    let types = types.map_err(Error::LoadClasses)?;
+    let (guides, guides_elapsed) = time_request(client.guides_get(session_id)).await;
+    let guides = guides.map_err(Error::LoadGuides)?;
+    Ok((types, guides, types_elapsed + guides_elapsed))
+}
+
+async fn time_request<T>(request: impl Future<Output = T>) -> (T, Duration) {
+    let started = Instant::now();
+    let result = request.await;
+    (result, started.elapsed())
 }
 
 fn credential(

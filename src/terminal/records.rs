@@ -11,14 +11,15 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::Span,
-    widgets::{Cell, Paragraph, Row, Table, TableState, Wrap},
+    widgets::{Borders, Cell, Paragraph, Row, Table, TableState, Wrap},
 };
 
 use super::{
-    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, back_key, count_key,
+    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTION_STYLE, back_key, count_key,
+    data_block, data_title,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    export_dialog, filter, help, info, interrupted, move_selection, pipe, refresh_key,
-    render_footer, render_scrolling_cell,
+    export_dialog, filter, help, info, interrupted, menu_border_type, move_selection, named_title,
+    pipe, refresh_key, render_footer, render_scrolling_cell,
 };
 use crate::{
     names::single_line,
@@ -28,12 +29,9 @@ use crate::{
 const MAX_COLUMN_WIDTH: usize = 24;
 const GRID_AXIS_STYLE: Style = Style::new().add_modifier(Modifier::BOLD);
 const SELECTED_CELL_STYLE: Style =
-    GRID_AXIS_STYLE.add_modifier(Modifier::REVERSED.union(Modifier::UNDERLINED));
+    SELECTION_STYLE.add_modifier(Modifier::BOLD.union(Modifier::UNDERLINED));
+const SELECTED_MARKED_CELL_STYLE: Style = SELECTED_CELL_STYLE.fg(Color::LightCyan);
 const MARKED_STYLE: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
-const RECORDS_HINT: &str = "f · e · h · n | Tab — режим · Space — начать выделение";
-const SELECTING_HINT: &str = "Выделение включено · Space — завершить";
-const DESELECTING_HINT: &str = "Снятие выделения · Space — завершить";
-const EMPTY_RECORDS_HINT: &str = "f · e · h · n | Нет записей · Tab — режим";
 
 pub(super) enum Action<'a> {
     Back,
@@ -94,13 +92,6 @@ struct Selection {
 }
 
 impl Selection {
-    fn mode_label(&self) -> &'static str {
-        match self.focus {
-            Focus::Rows => "Строки ↑/↓/←/→",
-            Focus::Headers => "Колонки ←/→",
-        }
-    }
-
     fn switch_focus(&mut self) {
         self.focus = match self.focus {
             Focus::Rows => Focus::Headers,
@@ -159,13 +150,14 @@ impl Selection {
 pub(super) struct Messages<'a> {
     pub(super) status: Option<&'a str>,
     pub(super) count: Option<&'a str>,
+    pub(super) elapsed: Option<Duration>,
     pub(super) filtered: bool,
     pub(super) pipe: Option<&'a pipe::Pipes>,
 }
 
 pub(super) fn browse<'a, B: Backend>(
     terminal: &mut Terminal<B>,
-    title: &str,
+    [short_name, full_name]: [&str; 2],
     records: Result<&'a ViewRecords, &str>,
     messages: Messages<'_>,
     position: &mut Position,
@@ -175,12 +167,7 @@ pub(super) fn browse<'a, B: Backend>(
 where
     B::Error: Send + Sync + 'static,
 {
-    let filter_status = if messages.filtered {
-        " · Фильтр активен"
-    } else {
-        ""
-    };
-    let heading = format!("Записи: {title}{filter_status}");
+    let received_rows = records.map_or(0, |records| records.rows.len());
     let mut grid = records.map(|records| {
         (
             records,
@@ -192,7 +179,7 @@ where
     let mut export: Option<export_dialog::Dialog> = None;
     let mut exit = ExitConfirmation::default();
     let mut marking = None;
-    let mut export_status = None;
+    let mut export_status: Option<String> = None;
     let mut scroll_target = None;
     let mut scroll_step = 0;
     let mut scroll_deadline = Instant::now();
@@ -200,37 +187,54 @@ where
         let mut next_target = None;
         terminal
             .draw(|frame| {
-                let [title, body, footer] = Layout::vertical([
-                    Constraint::Length(1),
+                let status = if marking.is_none() && grid.is_ok() && details.is_none() {
+                    export_status.as_deref().or(messages.status)
+                } else {
+                    None
+                };
+                let status_height = u16::from(status.is_some() && frame.area().height > 1);
+                let [table_area, status_area, footer] = Layout::vertical([
                     Constraint::Fill(1),
+                    Constraint::Length(status_height),
                     Constraint::Length(1),
                 ])
                 .areas(frame.area());
-                let title_text = if details.is_some() {
-                    "Инспектор колонок"
-                } else {
-                    heading.as_str()
-                };
-                let mode = position.selection.mode_label();
-                let mode_width = Span::raw(mode).width() as u16;
-                if details.is_none() && grid.is_ok() && title.width > mode_width + 1 {
-                    let [caption, mode_area] =
-                        Layout::horizontal([Constraint::Fill(1), Constraint::Length(mode_width)])
-                            .spacing(1)
-                            .areas(title);
-                    frame.render_widget(Paragraph::new(title_text), caption);
-                    frame.render_widget(Paragraph::new(mode), mode_area);
-                } else {
-                    frame.render_widget(Paragraph::new(title_text), title);
+                let has_grid = details.is_some()
+                    || grid.as_ref().is_ok_and(|(_, grid)| !grid.widths.is_empty());
+                let modal = popup.is_some() || export.is_some() || exit.is_open();
+                let border_type = menu_border_type(!modal);
+                let (mut block, borders) =
+                    data_block(table_area, 1 + u16::from(has_grid), border_type);
+                let marking_label = marking.map(|action| match action {
+                    MarkAction::Add => "Выделение включено",
+                    MarkAction::Remove => "Снятие выделения",
+                });
+                if borders.contains(Borders::TOP) {
+                    let title = if details.is_some() {
+                        " Инспектор колонок ".into()
+                    } else {
+                        let mut title = named_title(short_name, full_name, border_type);
+                        if messages.filtered {
+                            title.push_str("· Фильтр активен ");
+                        }
+                        title
+                    };
+                    block = data_title(
+                        block,
+                        title,
+                        table_area.width,
+                        received_rows,
+                        messages.elapsed,
+                    );
                 }
-                let hint = match (&mut details, &mut grid) {
+                let body = block.inner(table_area);
+                frame.render_widget(block, table_area);
+                match (&mut details, &mut grid) {
                     (Some(details), _) => {
                         next_target = details.render(frame, body, scroll_target, scroll_step);
-                        "↑/↓/←/→ — прокрутка · I / Esc — закрыть · h — горячие клавиши"
                     }
                     (_, Ok((_, grid))) if grid.widths.is_empty() => {
                         frame.render_widget(Paragraph::new("Нет колонок"), body);
-                        help::HINT
                     }
                     (_, Ok((records, grid))) => {
                         let (offset, first_column) = (grid.state.offset(), grid.first_column);
@@ -242,19 +246,19 @@ where
                             (scroll_target, scroll_step),
                             Some(&position.selection),
                         );
-                        if popup.is_some() || export.is_some() || exit.is_open() {
+                        if modal {
                             *grid.state.offset_mut() = offset;
                             grid.first_column = first_column;
                         }
-                        match marking {
-                            Some(MarkAction::Add) => SELECTING_HINT,
-                            Some(MarkAction::Remove) => DESELECTING_HINT,
-                            None if records.rows.is_empty()
-                                && position.selection.focus == Focus::Rows =>
-                            {
-                                EMPTY_RECORDS_HINT
-                            }
-                            None => RECORDS_HINT,
+                        if records.rows.is_empty() {
+                            frame.render_widget(
+                                Paragraph::new("Нет записей"),
+                                Rect {
+                                    y: body.y.saturating_add(1),
+                                    height: body.height.saturating_sub(1),
+                                    ..body
+                                },
+                            );
                         }
                     }
                     (_, Err(message)) => {
@@ -262,19 +266,14 @@ where
                             Paragraph::new(*message).wrap(Wrap { trim: true }),
                             body,
                         );
-                        help::HINT
                     }
-                };
-                let hint = if marking.is_none() && grid.is_ok() && details.is_none() {
-                    export_status.as_deref().or(messages.status).unwrap_or(hint)
-                } else {
-                    hint
-                };
-                render_footer(frame, footer, hint, connection);
-                let mut popup_area = frame.area();
-                if !connection.is_empty() {
-                    popup_area.height = popup_area.height.saturating_sub(footer.height);
                 }
+                if let Some(status) = status {
+                    frame.render_widget(Paragraph::new(single_line(status)), status_area);
+                }
+                render_footer(frame, footer, connection, marking_label);
+                let mut popup_area = frame.area();
+                popup_area.height = popup_area.height.saturating_sub(footer.height);
                 if let Some(popup) = &mut popup {
                     popup.render(frame, popup_area);
                 }
@@ -324,7 +323,7 @@ where
         if !export
             .as_ref()
             .is_some_and(export_dialog::Dialog::is_editing_path)
-            && pipe::show_if_requested(messages.pipe, key, terminal, &mut read_event)?
+            && pipe::show_if_requested(messages.pipe, key, terminal, connection, &mut read_event)?
         {
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
             continue;
@@ -395,7 +394,7 @@ where
         }
         if records.is_ok() && export_dialog::Dialog::opens(key) {
             marking = None;
-            export = Some(export_dialog::Dialog::new(title));
+            export = Some(export_dialog::Dialog::new(full_name));
             export_status = None;
             continue;
         }
@@ -635,8 +634,10 @@ impl Grid {
             })
             .collect();
         let header_focus = selection.is_some_and(|selection| selection.focus == Focus::Headers);
+        let row_is_marked =
+            |index| selection.is_some_and(|selection| selection.rows.contains(&index));
         let row_style = |index| {
-            if selection.is_some_and(|selection| selection.rows.contains(&index)) {
+            if row_is_marked(index) {
                 MARKED_STYLE
             } else {
                 Style::default()
@@ -647,20 +648,23 @@ impl Grid {
         let focus = self.column - self.first_column;
         let visible_rows = usize::from(body.height.saturating_sub(1));
         let row = self.state.selected();
+        let focused_cell_style = if row.is_some_and(row_is_marked) {
+            SELECTED_MARKED_CELL_STYLE
+        } else {
+            SELECTED_CELL_STYLE
+        };
         let mut offset = self.state.offset();
         if let Some(row) = row.filter(|_| visible_rows > 0) {
             offset = offset.min(row).max((row + 1).saturating_sub(visible_rows));
             *self.state.offset_mut() = offset;
         }
         let header = columns.clone().map(|index| {
-            let (text, style) = match numbered_headers.get(&index) {
-                Some(label) => (label.as_str().into(), MARKED_STYLE),
-                None => (single_line(headers[index].as_ref()), Style::default()),
-            };
-            let style = if header_focus && index == self.column {
-                style.patch(SELECTED_CELL_STYLE)
-            } else {
-                style
+            let focused = header_focus && index == self.column;
+            let (text, style) = match (numbered_headers.get(&index), focused) {
+                (Some(label), true) => (label.as_str().into(), SELECTED_MARKED_CELL_STYLE),
+                (Some(label), false) => (label.as_str().into(), MARKED_STYLE),
+                (None, true) => (single_line(headers[index].as_ref()), SELECTED_CELL_STYLE),
+                (None, false) => (single_line(headers[index].as_ref()), Style::default()),
             };
             Cell::new(text).style(style)
         });
@@ -681,7 +685,7 @@ impl Grid {
             .header(Row::new(header).style(Style::new().add_modifier(Modifier::BOLD)))
             .row_highlight_style(GRID_AXIS_STYLE)
             .column_highlight_style(GRID_AXIS_STYLE)
-            .cell_highlight_style(SELECTED_CELL_STYLE)
+            .cell_highlight_style(focused_cell_style)
             .column_spacing(COLUMN_SPACING);
         let line = row
             .and_then(|row| row.checked_sub(offset))
@@ -710,13 +714,7 @@ impl Grid {
                     .map(|width| width + COLUMN_SPACING)
                     .sum::<u16>();
             let cell = Rect::new(x, body.y + 1 + line, cell_width, 1);
-            render_scrolling_cell(
-                frame,
-                cell,
-                &value,
-                scroll_step,
-                row_style(row).patch(SELECTED_CELL_STYLE),
-            );
+            render_scrolling_cell(frame, cell, &value, scroll_step, focused_cell_style);
         }
         Some(target)
     }

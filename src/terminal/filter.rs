@@ -9,15 +9,15 @@ use ratatui::{
     Frame, Terminal,
     backend::Backend,
     layout::{Constraint, Layout, Rect},
-    style::{Modifier, Style},
+    style::Style,
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph},
+    widgets::{Borders, Clear, Paragraph},
 };
 
 use super::{
-    NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, back_key,
+    NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTION_STYLE, back_key, data_block,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    filter_command, help, interrupted, pipe,
+    filter_command, help, interrupted, menu_block, menu_border_type, named_title, pipe,
     records::{Grid, Position, ScrollTarget},
     render_footer,
 };
@@ -30,7 +30,6 @@ const NAME: usize = 1;
 const CASE_SENSITIVE: usize = 3;
 const COMPARISON: usize = 4;
 const FIRST_VALUE: usize = 5;
-const SELECTED: Style = Style::new().add_modifier(Modifier::REVERSED);
 
 pub(super) enum Action {
     Cancel,
@@ -39,7 +38,7 @@ pub(super) enum Action {
 
 pub(super) struct Source<'a> {
     pub(super) target: filter_command::Target<'a>,
-    pub(super) title: &'a str,
+    pub(super) names: [&'a str; 2],
     pub(super) columns: &'a [(String, ColumnBase)],
     pub(super) connection: &'a str,
     pub(super) error: Option<&'a str>,
@@ -86,11 +85,13 @@ where
         let mut next_target = None;
         terminal
             .draw(|frame| {
-                next_target = editor.render(frame, &source, scroll_target, scroll_step);
+                let focused = popup.is_none() && !exit.is_open();
+                next_target = editor.render(frame, &source, scroll_target, scroll_step, focused);
+                let popup_area = popup_area(frame.area());
                 if let Some(popup) = &mut popup {
-                    popup.render(frame, frame.area());
+                    popup.render(frame, popup_area);
                 }
-                exit.render(frame, frame.area());
+                exit.render(frame, popup_area);
             })
             .map_err(io::Error::other)?;
         let next_target = next_target.filter(|_| popup.is_none() && !exit.is_open());
@@ -116,7 +117,7 @@ where
             continue;
         }
         if !editor.mode.is_text()
-            && pipe::show_if_requested(source.pipe, key, terminal, read_event)?
+            && pipe::show_if_requested(source.pipe, key, terminal, source.connection, read_event)?
         {
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
             continue;
@@ -484,25 +485,40 @@ impl<'a> Editor<'a> {
         source: &Source<'_>,
         scroll_target: Option<ScrollTarget>,
         scroll_step: usize,
+        focused: bool,
     ) -> Option<ScrollTarget> {
-        let status_height = u16::from(self.error.is_some());
-        let show_title = frame.area().height >= 4 + status_height;
-        let [title, body, status, footer] = Layout::vertical([
-            Constraint::Length(u16::from(show_title)),
+        let status_height = u16::from(self.error.is_some() && frame.area().height > 1);
+        let [table_area, status, footer] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(status_height),
             Constraint::Length(1),
         ])
         .areas(frame.area());
-        frame.render_widget(Paragraph::new(format!("Фильтр: {}", source.title)), title);
+        let menu_open = matches!(self.mode, Mode::Menu { .. });
+        let border_type = menu_border_type(focused && !menu_open);
+        let (mut block, borders) = data_block(
+            table_area,
+            1 + u16::from(!self.columns.is_empty()),
+            border_type,
+        );
+        if borders.contains(Borders::TOP) {
+            let [short_name, full_name] = source.names;
+            block = block.title(named_title(short_name, full_name, border_type));
+        }
+        let body = block.inner(table_area);
+        frame.render_widget(block, table_area);
         if let Some(error) = self.error {
             frame.render_widget(Paragraph::new(error), status);
         }
         render_footer(
             frame,
             footer,
-            "e — команды · h — горячие клавиши",
             source.connection,
+            Some(if status.is_empty() {
+                self.error.unwrap_or("e — команды · h — горячие клавиши")
+            } else {
+                "e — команды · h — горячие клавиши"
+            }),
         );
         let target = if self.columns.is_empty() {
             frame.render_widget(Paragraph::new("Нет отображаемых колонок"), body);
@@ -511,7 +527,7 @@ impl<'a> Editor<'a> {
             self.render_grid(frame, body, scroll_target, scroll_step)
         };
         if let Mode::Menu { choices, selected } = &self.mode {
-            render_menu(frame, choices, *selected);
+            render_menu(frame, popup_area(frame.area()), choices, *selected, focused);
         }
         target
     }
@@ -614,8 +630,19 @@ fn base_name(base: ColumnBase) -> &'static str {
     }
 }
 
-fn render_menu(frame: &mut Frame, choices: &[Choice], selected: usize) {
-    let area = frame.area();
+fn popup_area(mut area: Rect) -> Rect {
+    if area.height > 1 {
+        area.height -= 1;
+    } else if area.width >= 64 {
+        // On a single row, keep the build label to the left of the prompt.
+        let left_width = area.width / 2;
+        area.x += left_width;
+        area.width -= left_width;
+    }
+    area
+}
+
+fn render_menu(frame: &mut Frame, area: Rect, choices: &[Choice], selected: usize, focused: bool) {
     if area.is_empty() {
         return;
     }
@@ -640,7 +667,7 @@ fn render_menu(frame: &mut Frame, choices: &[Choice], selected: usize) {
             Line::styled(
                 choice.label(),
                 if index == selected {
-                    SELECTED
+                    SELECTION_STYLE
                 } else {
                     Style::default()
                 },
@@ -653,7 +680,7 @@ fn render_menu(frame: &mut Frame, choices: &[Choice], selected: usize) {
             Choice::Operator(_) => " Тип сравнения ",
             Choice::Boolean(_) => " Значение ",
         };
-        menu = menu.block(Block::bordered().title(title));
+        menu = menu.block(menu_block(Borders::ALL, menu_border_type(focused)).title(title));
     }
     frame.render_widget(Clear, popup);
     frame.render_widget(menu, popup);
@@ -762,7 +789,7 @@ mod tests {
         editor.error = Some("Дата недействительна");
         let source = Source {
             target: TARGET,
-            title: "View",
+            names: ["V", "View"],
             columns: &columns,
             connection: "",
             pipe: None,
@@ -771,7 +798,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 4)).unwrap();
         terminal
             .draw(|frame| {
-                editor.render(frame, &source, None, 0);
+                editor.render(frame, &source, None, 0, true);
             })
             .unwrap();
         let screen: String = terminal
@@ -787,6 +814,79 @@ mod tests {
     }
 
     #[test]
+    fn help_keeps_the_footer_visible_in_a_short_filter_screen() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 5)).unwrap();
+        let source = Source {
+            target: TARGET,
+            names: ["V", "View"],
+            columns: &[],
+            connection: "",
+            pipe: None,
+            error: None,
+        };
+        let mut keys = [KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE)].into_iter();
+        let result = edit(
+            &mut terminal,
+            source,
+            ColumnFilters::new(0),
+            0,
+            None,
+            &mut |_| {
+                keys.next()
+                    .map(|key| Some(Event::Key(key)))
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+            },
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
+
+        let footer: String = (0..80)
+            .map(|x| terminal.backend().buffer()[(x, 4)].symbol())
+            .collect();
+        assert!(
+            footer
+                .trim_end()
+                .ends_with(" · e — команды · h — горячие клавиши"),
+            "{footer}"
+        );
+    }
+
+    #[test]
+    fn single_row_filter_shows_the_exit_prompt() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 1)).unwrap();
+        let source = Source {
+            target: TARGET,
+            names: ["V", "View"],
+            columns: &[],
+            connection: "",
+            pipe: None,
+            error: None,
+        };
+        let mut keys = [KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)].into_iter();
+        let result = edit(
+            &mut terminal,
+            source,
+            ColumnFilters::new(0),
+            0,
+            None,
+            &mut |_| {
+                keys.next()
+                    .map(|key| Some(Event::Key(key)))
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+            },
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
+
+        let row: String = (0..80)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(
+            row.starts_with(concat!("termnav ", env!("CARGO_PKG_VERSION"))),
+            "{row}"
+        );
+        assert!(row.contains("Повторите Ctrl+C для выхода"), "{row}");
+    }
+
+    #[test]
     fn grid_shows_alternatives_in_one_row_and_centers_the_operator_menu() {
         let columns = [("Полное имя".into(), ColumnBase::String)];
         let draft = draft_with_conditions([vec![
@@ -796,7 +896,7 @@ mod tests {
         let mut editor = Editor::new(&columns, draft, 0, None);
         let source = Source {
             target: TARGET,
-            title: "View",
+            names: ["V", "View"],
             columns: &columns,
             connection: "",
             pipe: None,
@@ -806,7 +906,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
         terminal
             .draw(|frame| {
-                editor.render(frame, &source, None, 0);
+                editor.render(frame, &source, None, 0, true);
             })
             .unwrap();
         let row = |backend: &TestBackend, y: u16| {
@@ -814,6 +914,8 @@ mod tests {
                 .map(|x| backend.buffer()[(x, y)].symbol())
                 .collect::<String>()
         };
+        let title = row(terminal.backend(), 0);
+        assert!(title.starts_with("┏ V ┃ View "), "{title}");
         let header = row(terminal.backend(), 1);
         let headers = [
             "№",
@@ -842,16 +944,18 @@ mod tests {
         ] {
             assert!(grid_row.contains(text), "{grid_row}");
         }
-        assert_eq!(
-            row(terminal.backend(), 19).trim_end(),
-            "e — команды · h — горячие клавиши"
+        let footer = row(terminal.backend(), 19);
+        assert!(
+            footer
+                .trim_end()
+                .ends_with(" · e — команды · h — горячие клавиши")
         );
         for key in [KeyCode::Left, KeyCode::Left, KeyCode::Enter] {
             editor.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
         }
         terminal
             .draw(|frame| {
-                editor.render(frame, &source, None, 0);
+                editor.render(frame, &source, None, 0, true);
             })
             .unwrap();
         assert!(row(terminal.backend(), 2).contains("[✓]"));
@@ -860,12 +964,17 @@ mod tests {
         }
         terminal
             .draw(|frame| {
-                editor.render(frame, &source, None, 0);
+                editor.render(frame, &source, None, 0, true);
             })
             .unwrap();
-        let top = row(terminal.backend(), 4);
-        assert!(top.starts_with(&" ".repeat(46)), "{top}");
-        assert!(top.contains("Тип сравнения"), "{top}");
+        let top = row(terminal.backend(), 3);
+        assert!(
+            top.chars()
+                .skip(46)
+                .collect::<String>()
+                .starts_with("┏ Тип сравнения "),
+            "{top}"
+        );
     }
 
     #[test]
@@ -888,7 +997,7 @@ mod tests {
         let columns = [("Name".into(), ColumnBase::String)];
         let source = Source {
             target: TARGET,
-            title: "View",
+            names: ["V", "View"],
             columns: &columns,
             connection: "",
             pipe: None,
@@ -906,7 +1015,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
         terminal
             .draw(|frame| {
-                editor.render(frame, &source, None, 0);
+                editor.render(frame, &source, None, 0, true);
             })
             .unwrap();
         let row: String = (0..80)
@@ -985,7 +1094,7 @@ mod tests {
                 &mut terminal,
                 Source {
                     target: TARGET,
-                    title: "View",
+                    names: ["V", "View"],
                     columns: &columns,
                     connection: "",
                     pipe: None,
@@ -1129,7 +1238,7 @@ mod tests {
             &mut terminal,
             Source {
                 target: TARGET,
-                title: "View",
+                names: ["V", "View"],
                 columns: &columns,
                 connection: "",
                 pipe: None,
@@ -1210,7 +1319,7 @@ mod tests {
             &mut terminal,
             Source {
                 target: TARGET,
-                title: "View",
+                names: ["V", "View"],
                 columns: &columns,
                 connection: "",
                 pipe: None,

@@ -11,16 +11,16 @@ use ratatui::{
     Frame, Terminal,
     backend::Backend,
     layout::{Constraint, Layout, Rect},
-    style::Modifier,
     text::{Line, Span},
     widgets::{Block, Clear, Paragraph},
 };
 use tokio::{task::JoinHandle, time};
 
 use super::{
-    back_key,
+    SELECTION_STYLE, back_key, clip_menu_label,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    interrupted,
+    interrupted, menu_block, menu_border_type, menu_borders, render_footer, tab_line,
+    tab_separator,
 };
 use crate::names::single_line;
 
@@ -66,6 +66,7 @@ impl Pipes {
     fn show<B: Backend>(
         &self,
         terminal: &mut Terminal<B>,
+        connection: &str,
         read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
     ) -> io::Result<()>
     where
@@ -94,12 +95,19 @@ impl Pipes {
                     let selected = tabs.selected;
                     let tab = &mut tabs.entries[selected];
                     let contents = tab.log.contents();
-                    let [title, body, footer] = Layout::vertical([
-                        Constraint::Length(1),
+                    let status_height = u16::from(contents.error.is_some() && area.height > 1);
+                    let [tab_area, log_area, status, footer] = Layout::vertical([
+                        Constraint::Length(u16::from(area.height >= 3 + status_height)),
                         Constraint::Fill(1),
-                        Constraint::Length(1 + u16::from(contents.error.is_some())),
+                        Constraint::Length(status_height),
+                        Constraint::Length(1),
                     ])
                     .areas(area);
+                    let block = menu_block(
+                        menu_borders(log_area, 1),
+                        menu_border_type(input.is_none() && !exit.is_open()),
+                    );
+                    let body = block.inner(log_area);
                     page = usize::from(body.height).max(1);
                     if tab.rows_from_end != 0 {
                         tab.rows_from_end = tab
@@ -116,13 +124,15 @@ impl Pipes {
                         .collect();
                     lines.reverse();
                     frame.render_widget(Paragraph::new(lines).scroll((0, tab.column)), body);
-                    let mut footer_lines = vec![Line::raw(HINT)];
                     if let Some(error) = &contents.error {
-                        footer_lines.push(Line::raw(error));
+                        frame.render_widget(Paragraph::new(error.as_str()), status);
                     }
-                    frame.render_widget(Paragraph::new(footer_lines), footer);
+                    render_footer(frame, footer, connection, Some(HINT));
                     drop(contents);
-                    frame.render_widget(tabs.header(title.width), title);
+                    if !tab_area.is_empty() {
+                        frame.render_widget(tabs.header(tab_area.width), tab_area);
+                    }
+                    frame.render_widget(block, log_area);
                     if let Some(input) = &input {
                         input.render(frame, area);
                     }
@@ -243,41 +253,61 @@ impl Tabs {
         }
     }
 
-    fn header(&self, width: u16) -> Line<'_> {
+    fn header(&self, width: u16) -> Line<'static> {
+        let separator = tab_separator(width);
+        let width = usize::from(width);
         let label = |index| {
             let tab: &Tab = &self.entries[index];
             let key = TAB_KEYS[index];
             if tab.name.is_empty() {
-                format!("{key}: Текущая сессия")
+                format!("{key} Текущая сессия")
             } else {
-                format!("{key}: {}", single_line(&tab.name))
+                format!("{key} {}", single_line(&tab.name))
             }
         };
         let span = |index, text: String| {
             let span = Span::raw(text);
             if index == self.selected {
-                span.style(Modifier::REVERSED)
+                span.style(SELECTION_STYLE)
             } else {
                 span
             }
         };
-        let labels: Line = (0..self.entries.len())
-            .map(|index| span(index, format!(" {} ", label(index))))
-            .collect();
-        if labels.width() <= usize::from(width) {
+        let labels = tab_line(
+            separator,
+            (0..self.entries.len()).map(|index| span(index, label(index))),
+        );
+        if labels.width() <= width {
             return labels;
         }
 
-        let mut numbers: Line = TAB_KEYS[..self.entries.len()]
-            .iter()
-            .enumerate()
-            .map(|(index, key)| span(index, format!(" {key} ")))
-            .collect();
-        if numbers.width() + 4 > usize::from(width) {
-            return Line::from(span(self.selected, label(self.selected)));
+        let mut numbers = tab_line(
+            separator,
+            TAB_KEYS[..self.entries.len()]
+                .iter()
+                .enumerate()
+                .map(|(index, key)| span(index, key.to_string())),
+        );
+        let selected = label(self.selected);
+        if !separator.is_empty() && numbers.width() + 4 <= width {
+            let available = width - numbers.width() - 3;
+            numbers.push_span(" · ");
+            numbers.push_span(if Span::raw(&selected).width() <= available {
+                selected
+            } else {
+                clip_menu_label(&selected, available)
+            });
+            return numbers;
         }
-        numbers.push_span(format!(" · {}", label(self.selected)));
-        numbers
+
+        let edge_width = if separator.is_empty() { 0 } else { 2 };
+        let available = width.saturating_sub(edge_width);
+        let selected = if Span::raw(&selected).width() <= available {
+            selected
+        } else {
+            clip_menu_label(&selected, available)
+        };
+        tab_line(separator, [span(self.selected, selected)])
     }
 }
 
@@ -428,6 +458,7 @@ pub(super) fn show_if_requested<B: Backend>(
     pipes: Option<&Pipes>,
     key: KeyEvent,
     terminal: &mut Terminal<B>,
+    connection: &str,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<bool>
 where
@@ -436,7 +467,7 @@ where
     if let Some(pipes) = pipes
         && opens(key)
     {
-        pipes.show(terminal, read_event)?;
+        pipes.show(terminal, connection, read_event)?;
         return Ok(true);
     }
     Ok(false)
@@ -465,7 +496,7 @@ mod tests {
     fn show_with_keys(pipes: &Pipes, terminal: &mut Terminal<TestBackend>, keys: &[KeyCode]) {
         let mut keys = keys.iter().copied();
         pipes
-            .show(terminal, &mut |_| {
+            .show(terminal, "", &mut |_| {
                 let code = keys.next().expect("the viewer did not close");
                 Ok(Some(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))))
             })
@@ -506,7 +537,39 @@ mod tests {
         let header: String = (0..80)
             .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
             .collect();
-        assert!(header.contains("2: p2"), "header: {header}");
+        assert!(header.starts_with("│ 1 session │ 2 p2 │"), "{header}");
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 1)].symbol(), "┏");
+        assert_eq!(buffer[(14, 0)].bg, ratatui::style::Color::Indexed(238));
+    }
+
+    #[tokio::test]
+    async fn pipe_footer_shows_the_connection_on_the_right() {
+        let pipes = pipes();
+        let width = 130;
+        let mut terminal = Terminal::new(TestBackend::new(width, 8)).unwrap();
+        let opened = show_if_requested(
+            Some(&pipes),
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            &mut terminal,
+            "tester · https://example.test",
+            &mut |_| {
+                Ok(Some(Event::Key(KeyEvent::new(
+                    KeyCode::Char('q'),
+                    KeyModifiers::NONE,
+                ))))
+            },
+        )
+        .unwrap();
+        assert!(opened);
+
+        let footer: String = (0..width)
+            .map(|x| terminal.backend().buffer()[(x, 7)].symbol())
+            .collect();
+        assert!(
+            footer.ends_with("tester · https://example.test"),
+            "{footer}"
+        );
     }
 
     #[tokio::test]
@@ -602,8 +665,8 @@ mod tests {
         );
         let buffer = terminal.backend().buffer();
         let header: String = (0..15).map(|x| buffer[(x, 0)].symbol()).collect();
-        let body: String = (0..5).map(|x| buffer[(x, 1)].symbol()).collect();
-        assert_eq!((header.trim(), body.as_str()), ("0: pipe-10", "tenth"));
+        let body: String = (1..6).map(|x| buffer[(x, 2)].symbol()).collect();
+        assert_eq!((header.trim_end(), body.as_str()), ("│0 pipe-10│", "tenth"));
     }
 
     #[tokio::test]
@@ -615,7 +678,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(55, 5)).unwrap();
             let mut step = 0;
             pipes
-                .show(&mut terminal, &mut |_| {
+                .show(&mut terminal, "", &mut |_| {
                     step += 1;
                     let code = match step {
                         1 => KeyCode::Char(clear),
@@ -629,10 +692,9 @@ mod tests {
                     Ok(Some(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))))
                 })
                 .unwrap();
-            assert_eq!(terminal.backend().buffer()[(0, 1)].symbol(), "n");
-            assert_eq!(terminal.backend().buffer()[(1, 1)].symbol(), "e");
-            assert_eq!(terminal.backend().buffer()[(2, 1)].symbol(), "w");
-            assert_eq!(terminal.backend().buffer()[(3, 1)].symbol(), " ");
+            let buffer = terminal.backend().buffer();
+            let line: String = (1..5).map(|x| buffer[(x, 2)].symbol()).collect();
+            assert_eq!(line, "new ");
         }
     }
 }
