@@ -160,7 +160,7 @@ pub(super) struct Messages<'a> {
     pub(super) status: Option<&'a str>,
     pub(super) count: Option<&'a str>,
     pub(super) filtered: bool,
-    pub(super) pipe: Option<&'a pipe::Log>,
+    pub(super) pipe: Option<&'a pipe::Pipes>,
 }
 
 pub(super) fn browse<'a, B: Backend>(

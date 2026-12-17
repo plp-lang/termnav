@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     io,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -7,11 +8,12 @@ use std::{
 use as2mca_api::client::Client;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
-    Terminal,
+    Frame, Terminal,
     backend::Backend,
-    layout::{Constraint, Layout},
-    text::Line,
-    widgets::Paragraph,
+    layout::{Constraint, Layout, Rect},
+    style::Modifier,
+    text::{Line, Span},
+    widgets::{Block, Clear, Paragraph},
 };
 use tokio::{task::JoinHandle, time};
 
@@ -22,8 +24,364 @@ use super::{
 };
 use crate::names::single_line;
 
+const TAB_KEYS: [char; 10] = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
+const HINT: &str = "a — добавить · d — удалить · 1–9, 0 — вкладки · r — очистить · Esc — назад";
+
+pub(crate) struct Pipes {
+    client: Client,
+    session_id: String,
+    interval: Duration,
+    tabs: RefCell<Tabs>,
+}
+
+impl Pipes {
+    pub(crate) fn start(client: &Client, session_id: &str, name: &str, interval: Duration) -> Self {
+        Self {
+            client: client.clone(),
+            session_id: session_id.to_owned(),
+            interval,
+            tabs: RefCell::new(Tabs {
+                entries: vec![Tab::start(client, session_id, name, interval)],
+                retiring: Vec::new(),
+                selected: 0,
+            }),
+        }
+    }
+
+    pub(crate) async fn stop(self) {
+        let mut tabs = self.tabs.into_inner();
+        for tab in &tabs.entries {
+            tab.abort();
+        }
+        for tab in &mut tabs.entries {
+            if let Some(poller) = tab.poller.take() {
+                let _ = poller.await;
+            }
+        }
+        for (_, poller) in tabs.retiring {
+            let _ = poller.await;
+        }
+    }
+
+    fn show<B: Backend>(
+        &self,
+        terminal: &mut Terminal<B>,
+        read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
+    ) -> io::Result<()>
+    where
+        B::Error: Send + Sync + 'static,
+    {
+        let mut exit = ExitConfirmation::default();
+        let mut tabs = self.tabs.borrow_mut();
+        let mut input: Option<NameInput> = None;
+        let mut page = 1usize;
+        loop {
+            if let Some(dialog) = &mut input
+                && dialog.opening
+            {
+                match tabs.add(&dialog.name, self) {
+                    Ok(OpenTab::Selected) => input = None,
+                    Ok(OpenTab::Stopping) => {}
+                    Err(error) => {
+                        dialog.opening = false;
+                        dialog.error = Some(error);
+                    }
+                }
+            }
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    let selected = tabs.selected;
+                    let tab = &mut tabs.entries[selected];
+                    let contents = tab.log.contents();
+                    let [title, body, footer] = Layout::vertical([
+                        Constraint::Length(1),
+                        Constraint::Fill(1),
+                        Constraint::Length(1 + u16::from(contents.error.is_some())),
+                    ])
+                    .areas(area);
+                    page = usize::from(body.height).max(1);
+                    if tab.rows_from_end != 0 {
+                        tab.rows_from_end = tab
+                            .rows_from_end
+                            .min(contents.text.lines().count().saturating_sub(page));
+                    }
+                    let mut lines: Vec<_> = contents
+                        .text
+                        .lines()
+                        .rev()
+                        .skip(tab.rows_from_end)
+                        .take(usize::from(body.height))
+                        .map(|line| Line::raw(single_line(line)))
+                        .collect();
+                    lines.reverse();
+                    frame.render_widget(Paragraph::new(lines).scroll((0, tab.column)), body);
+                    let mut footer_lines = vec![Line::raw(HINT)];
+                    if let Some(error) = &contents.error {
+                        footer_lines.push(Line::raw(error));
+                    }
+                    frame.render_widget(Paragraph::new(footer_lines), footer);
+                    drop(contents);
+                    frame.render_widget(tabs.header(title.width), title);
+                    if let Some(input) = &input {
+                        input.render(frame, area);
+                    }
+                    exit.render(frame, area);
+                })
+                .map_err(io::Error::other)?;
+
+            let Some(Event::Key(key)) = read_event(Some(Duration::from_millis(100)))? else {
+                continue;
+            };
+            match exit.handle_key(key, false) {
+                KeyAction::Interrupt | KeyAction::Quit => return Err(interrupted()),
+                KeyAction::Handled => continue,
+                KeyAction::Pass => {}
+            }
+            if let Some(dialog) = &mut input {
+                match (key.code, key.kind) {
+                    (KeyCode::Esc, KeyEventKind::Press) => input = None,
+                    (KeyCode::Enter, KeyEventKind::Press) => dialog.opening = true,
+                    _ => dialog.edit(key),
+                }
+                continue;
+            }
+            if opens(key) || back_key(key) {
+                return Ok(());
+            }
+            if letter(key, 'a', 'A', 'ф', 'Ф') {
+                input = Some(NameInput::default());
+                continue;
+            }
+            if letter(key, 'd', 'D', 'в', 'В') {
+                tabs.remove_selected();
+                continue;
+            }
+            if key.kind == KeyEventKind::Press
+                && key.modifiers == KeyModifiers::NONE
+                && let KeyCode::Char(digit) = key.code
+                && let Some(index) = TAB_KEYS[..tabs.entries.len()]
+                    .iter()
+                    .position(|key| *key == digit)
+            {
+                tabs.selected = index;
+                continue;
+            }
+            let selected = tabs.selected;
+            let tab = &mut tabs.entries[selected];
+            if letter(key, 'r', 'R', 'к', 'К') {
+                tab.log.contents().text.clear();
+                tab.rows_from_end = 0;
+                tab.column = 0;
+            }
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            match key.code {
+                KeyCode::Up => tab.rows_from_end = tab.rows_from_end.saturating_add(1),
+                KeyCode::Down => tab.rows_from_end = tab.rows_from_end.saturating_sub(1),
+                KeyCode::PageUp => tab.rows_from_end = tab.rows_from_end.saturating_add(page),
+                KeyCode::PageDown => tab.rows_from_end = tab.rows_from_end.saturating_sub(page),
+                KeyCode::End => tab.rows_from_end = 0,
+                KeyCode::Left => tab.column = tab.column.saturating_sub(1),
+                KeyCode::Right => tab.column = tab.column.saturating_add(1),
+                _ => {}
+            }
+        }
+    }
+}
+
+struct Tabs {
+    entries: Vec<Tab>,
+    retiring: Vec<(String, JoinHandle<()>)>,
+    selected: usize,
+}
+
+enum OpenTab {
+    Selected,
+    Stopping,
+}
+
+impl Tabs {
+    fn add(&mut self, name: &str, pipes: &Pipes) -> Result<OpenTab, &'static str> {
+        if name.trim().is_empty() {
+            return Err("Введите имя pipe");
+        }
+        if let Some(index) = self.entries.iter().position(|tab| tab.name == name) {
+            self.selected = index;
+            return Ok(OpenTab::Selected);
+        }
+        if self.entries.len() == TAB_KEYS.len() {
+            return Err("Открыто 10 вкладок. Закройте одну через d.");
+        }
+        self.retiring.retain(|(_, poller)| !poller.is_finished());
+        // PipeTextGet drains the pipe. Wait until the old reader has stopped
+        // before starting another one for the same name.
+        if self.retiring.iter().any(|(retiring, _)| retiring == name) {
+            return Ok(OpenTab::Stopping);
+        }
+        self.selected = self.entries.len();
+        self.entries.push(Tab::start(
+            &pipes.client,
+            &pipes.session_id,
+            name,
+            pipes.interval,
+        ));
+        Ok(OpenTab::Selected)
+    }
+
+    fn remove_selected(&mut self) {
+        if self.selected == 0 {
+            return;
+        }
+        let mut tab = self.entries.remove(self.selected);
+        self.selected = self.selected.min(self.entries.len() - 1);
+        self.retiring.retain(|(_, poller)| !poller.is_finished());
+        if let Some(poller) = tab.poller.take() {
+            poller.abort();
+            self.retiring.push((std::mem::take(&mut tab.name), poller));
+        }
+    }
+
+    fn header(&self, width: u16) -> Line<'_> {
+        let label = |index| {
+            let tab: &Tab = &self.entries[index];
+            let key = TAB_KEYS[index];
+            if tab.name.is_empty() {
+                format!("{key}: Текущая сессия")
+            } else {
+                format!("{key}: {}", single_line(&tab.name))
+            }
+        };
+        let span = |index, text: String| {
+            let span = Span::raw(text);
+            if index == self.selected {
+                span.style(Modifier::REVERSED)
+            } else {
+                span
+            }
+        };
+        let labels: Line = (0..self.entries.len())
+            .map(|index| span(index, format!(" {} ", label(index))))
+            .collect();
+        if labels.width() <= usize::from(width) {
+            return labels;
+        }
+
+        let mut numbers: Line = TAB_KEYS[..self.entries.len()]
+            .iter()
+            .enumerate()
+            .map(|(index, key)| span(index, format!(" {key} ")))
+            .collect();
+        if numbers.width() + 4 > usize::from(width) {
+            return Line::from(span(self.selected, label(self.selected)));
+        }
+        numbers.push_span(format!(" · {}", label(self.selected)));
+        numbers
+    }
+}
+
+#[derive(Default)]
+struct NameInput {
+    name: String,
+    error: Option<&'static str>,
+    opening: bool,
+}
+
+impl NameInput {
+    fn edit(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        match (key.code, key.modifiers) {
+            (KeyCode::Backspace, KeyModifiers::NONE) => {
+                self.name.pop();
+            }
+            (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) if !ch.is_control() => {
+                self.name.push(ch);
+            }
+            _ => return,
+        }
+        self.error = None;
+        self.opening = false;
+    }
+
+    fn render(&self, frame: &mut Frame<'_>, area: Rect) {
+        let width = area.width.min(54);
+        let height = area.height.min(5);
+        let popup = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        );
+        let block = Block::bordered().title(" Имя pipe ");
+        let inner = block.inner(popup);
+        frame.render_widget(Clear, popup);
+        frame.render_widget(block, popup);
+        let [field, hint] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+        let text = Line::from(vec![Span::raw(&self.name), Span::raw("▏")]);
+        let scroll = text.width().saturating_sub(usize::from(field.width));
+        frame.render_widget(
+            Paragraph::new(text).scroll((0, scroll.try_into().unwrap_or(u16::MAX))),
+            field,
+        );
+        let hint_text = if self.opening {
+            "Ожидание остановки опроса · Esc — отмена"
+        } else {
+            self.error.unwrap_or("Enter — открыть · Esc — отмена")
+        };
+        frame.render_widget(Paragraph::new(hint_text), hint);
+    }
+}
+
+struct Tab {
+    name: String,
+    log: Log,
+    poller: Option<JoinHandle<()>>,
+    rows_from_end: usize,
+    column: u16,
+}
+
+impl Tab {
+    fn start(client: &Client, session_id: &str, name: &str, interval: Duration) -> Self {
+        let log = Log::default();
+        let poller = if name.is_empty() {
+            log.contents().error = Some("Сессия не вернула имя отладочного канала".into());
+            None
+        } else {
+            Some(log.start(
+                client.clone(),
+                session_id.to_owned(),
+                name.to_owned(),
+                interval,
+            ))
+        };
+        Self {
+            name: name.to_owned(),
+            log,
+            poller,
+            rows_from_end: 0,
+            column: 0,
+        }
+    }
+
+    fn abort(&self) {
+        if let Some(poller) = &self.poller {
+            poller.abort();
+        }
+    }
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct Log(Arc<Mutex<Contents>>);
+struct Log(Arc<Mutex<Contents>>);
 
 #[derive(Default)]
 struct Contents {
@@ -32,7 +390,7 @@ struct Contents {
 }
 
 impl Log {
-    pub(crate) fn start(
+    fn start(
         &self,
         client: Client,
         session_id: String,
@@ -41,11 +399,6 @@ impl Log {
     ) -> JoinHandle<()> {
         let log = self.clone();
         tokio::spawn(async move {
-            if name.is_empty() {
-                log.contents().error = Some("Сессия не вернула имя отладочного канала".into());
-                return;
-            }
-
             loop {
                 let next_poll = time::Instant::now() + interval;
                 match client.pipe_text_get(&session_id, &name).await {
@@ -69,90 +422,10 @@ impl Log {
         contents.text.push_str(text);
         contents.error = None;
     }
-
-    fn show<B: Backend>(
-        &self,
-        terminal: &mut Terminal<B>,
-        read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
-    ) -> io::Result<()>
-    where
-        B::Error: Send + Sync + 'static,
-    {
-        let mut exit = ExitConfirmation::default();
-        let mut rows_from_end = 0usize;
-        let mut column = 0u16;
-        let mut page = 1usize;
-        loop {
-            terminal
-                .draw(|frame| {
-                    let area = frame.area();
-                    let [title, body, footer] = Layout::vertical([
-                        Constraint::Length(1),
-                        Constraint::Fill(1),
-                        Constraint::Length(1),
-                    ])
-                    .areas(area);
-                    page = usize::from(body.height).max(1);
-                    let (lines, error) = {
-                        let contents = self.contents();
-                        if rows_from_end != 0 {
-                            rows_from_end = rows_from_end
-                                .min(contents.text.lines().count().saturating_sub(page));
-                        }
-                        let mut lines: Vec<_> = contents
-                            .text
-                            .lines()
-                            .rev()
-                            .skip(rows_from_end)
-                            .take(usize::from(body.height))
-                            .map(|line| Line::raw(line.replace(char::is_control, " ")))
-                            .collect();
-                        lines.reverse();
-                        (lines, contents.error.clone())
-                    };
-                    frame.render_widget(Paragraph::new("Отладочный канал"), title);
-                    frame.render_widget(Paragraph::new(lines).scroll((0, column)), body);
-                    let hint = "r — очистить · p, q, Esc — назад";
-                    frame.render_widget(Paragraph::new(error.as_deref().unwrap_or(hint)), footer);
-                    exit.render(frame, area);
-                })
-                .map_err(io::Error::other)?;
-
-            let Some(Event::Key(key)) = read_event(Some(Duration::from_millis(100)))? else {
-                continue;
-            };
-            match exit.handle_key(key, false) {
-                KeyAction::Interrupt | KeyAction::Quit => return Err(interrupted()),
-                KeyAction::Handled => continue,
-                KeyAction::Pass => {}
-            }
-            if opens(key) || back_key(key) {
-                return Ok(());
-            }
-            if letter(key, 'r', 'R', 'к', 'К') {
-                self.contents().text.clear();
-                rows_from_end = 0;
-                column = 0;
-            }
-            if key.kind == KeyEventKind::Release {
-                continue;
-            }
-            match key.code {
-                KeyCode::Up => rows_from_end = rows_from_end.saturating_add(1),
-                KeyCode::Down => rows_from_end = rows_from_end.saturating_sub(1),
-                KeyCode::PageUp => rows_from_end = rows_from_end.saturating_add(page),
-                KeyCode::PageDown => rows_from_end = rows_from_end.saturating_sub(page),
-                KeyCode::End => rows_from_end = 0,
-                KeyCode::Left => column = column.saturating_sub(1),
-                KeyCode::Right => column = column.saturating_add(1),
-                _ => {}
-            }
-        }
-    }
 }
 
 pub(super) fn show_if_requested<B: Backend>(
-    log: Option<&Log>,
+    pipes: Option<&Pipes>,
     key: KeyEvent,
     terminal: &mut Terminal<B>,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
@@ -160,10 +433,10 @@ pub(super) fn show_if_requested<B: Backend>(
 where
     B::Error: Send + Sync + 'static,
 {
-    if let Some(log) = log
+    if let Some(pipes) = pipes
         && opens(key)
     {
-        log.show(terminal, read_event)?;
+        pipes.show(terminal, read_event)?;
         return Ok(true);
     }
     Ok(false)
@@ -184,6 +457,21 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
 
+    fn pipes() -> Pipes {
+        let client = Client::new("http://127.0.0.1:1/").unwrap();
+        Pipes::start(&client, "test", "session", Duration::from_secs(1))
+    }
+
+    fn show_with_keys(pipes: &Pipes, terminal: &mut Terminal<TestBackend>, keys: &[KeyCode]) {
+        let mut keys = keys.iter().copied();
+        pipes
+            .show(terminal, &mut |_| {
+                let code = keys.next().expect("the viewer did not close");
+                Ok(Some(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))))
+            })
+            .unwrap();
+    }
+
     #[test]
     fn pipe_shortcut_opens_without_ctrl_or_repeat() {
         for letter in ['p', 'P', 'з', 'З'] {
@@ -199,27 +487,148 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pipe_clear_preserves_text_received_afterward() {
+    #[tokio::test]
+    async fn pipe_name_input_keeps_shortcuts_as_text() {
+        let pipes = pipes();
+        let mut terminal = Terminal::new(TestBackend::new(80, 9)).unwrap();
+        show_with_keys(
+            &pipes,
+            &mut terminal,
+            &[
+                KeyCode::Char('Ф'),
+                KeyCode::Char('p'),
+                KeyCode::Char('2'),
+                KeyCode::Enter,
+                KeyCode::Char('q'),
+            ],
+        );
+
+        let header: String = (0..80)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(header.contains("2: p2"), "header: {header}");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_tab_aborts_only_its_poller() {
+        let pipes = pipes();
+        let (session, removed, remaining) = {
+            let mut tabs = pipes.tabs.borrow_mut();
+            tabs.add("removed", &pipes).unwrap();
+            tabs.add("remaining", &pipes).unwrap();
+            tabs.selected = 0;
+            let handle = |index: usize| tabs.entries[index].poller.as_ref().unwrap().abort_handle();
+            (handle(0), handle(1), handle(2))
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 9)).unwrap();
+        show_with_keys(
+            &pipes,
+            &mut terminal,
+            &[
+                KeyCode::Char('d'), // The session tab is protected.
+                KeyCode::Char('2'),
+                KeyCode::Char('В'),
+                KeyCode::Char('q'),
+            ],
+        );
+        {
+            let tabs = pipes.tabs.borrow();
+            assert_eq!(
+                (
+                    tabs.entries.len(),
+                    tabs.entries[tabs.selected].name.as_str()
+                ),
+                (2, "remaining"),
+            );
+        }
+        time::timeout(Duration::from_secs(1), async {
+            while !removed.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the removed tab's poller was not stopped");
+        assert!(!session.is_finished());
+        assert!(!remaining.is_finished());
+        pipes.stop().await;
+    }
+
+    #[tokio::test]
+    async fn reopened_tab_waits_for_the_previous_poller_to_end() {
+        let pipes = pipes();
+        let retired = {
+            let mut tabs = pipes.tabs.borrow_mut();
+            tabs.add("reopen", &pipes).unwrap();
+            let retired = tabs.entries[1].poller.as_ref().unwrap().abort_handle();
+            tabs.remove_selected();
+            tabs.add("reopen", &pipes).unwrap();
+            assert_eq!(
+                tabs.entries.len(),
+                1,
+                "started before cancellation finished"
+            );
+            retired
+        };
+        time::timeout(Duration::from_secs(1), async {
+            while !retired.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut tabs = pipes.tabs.borrow_mut();
+        tabs.add("reopen", &pipes).unwrap();
+        assert_eq!(tabs.entries[tabs.selected].name, "reopen");
+    }
+
+    #[tokio::test]
+    async fn tenth_tab_is_selectable_after_reopening_in_a_narrow_terminal() {
+        let pipes = pipes();
+        {
+            let mut tabs = pipes.tabs.borrow_mut();
+            for index in 2..=10 {
+                tabs.add(&format!("pipe-{index}"), &pipes).unwrap();
+            }
+            tabs.entries[9].log.append("tenth");
+            tabs.add("session", &pipes).unwrap();
+            assert_eq!(tabs.selected, 0);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(15, 6)).unwrap();
+        show_with_keys(&pipes, &mut terminal, &[KeyCode::Char('q')]);
+        show_with_keys(
+            &pipes,
+            &mut terminal,
+            &[KeyCode::Char('0'), KeyCode::Char('q')],
+        );
+        let buffer = terminal.backend().buffer();
+        let header: String = (0..15).map(|x| buffer[(x, 0)].symbol()).collect();
+        let body: String = (0..5).map(|x| buffer[(x, 1)].symbol()).collect();
+        assert_eq!((header.trim(), body.as_str()), ("0: pipe-10", "tenth"));
+    }
+
+    #[tokio::test]
+    async fn pipe_clear_preserves_text_received_afterward() {
         for (clear, close) in [('r', 'p'), ('R', 'Q'), ('к', 'з'), ('К', 'Й')] {
-            let log = Log::default();
+            let pipes = pipes();
+            let log = pipes.tabs.borrow().entries[0].log.clone();
             log.append("old");
             let mut terminal = Terminal::new(TestBackend::new(55, 5)).unwrap();
             let mut step = 0;
-            log.show(&mut terminal, &mut |_| {
-                step += 1;
-                let code = match step {
-                    1 => KeyCode::Char(clear),
-                    2 => {
-                        log.append("new");
-                        return Ok(None);
-                    }
-                    3 => KeyCode::Char(close),
-                    _ => panic!("the viewer did not close"),
-                };
-                Ok(Some(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))))
-            })
-            .unwrap();
+            pipes
+                .show(&mut terminal, &mut |_| {
+                    step += 1;
+                    let code = match step {
+                        1 => KeyCode::Char(clear),
+                        2 => {
+                            log.append("new");
+                            return Ok(None);
+                        }
+                        3 => KeyCode::Char(close),
+                        _ => panic!("the viewer did not close"),
+                    };
+                    Ok(Some(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))))
+                })
+                .unwrap();
             assert_eq!(terminal.backend().buffer()[(0, 1)].symbol(), "n");
             assert_eq!(terminal.backend().buffer()[(1, 1)].symbol(), "e");
             assert_eq!(terminal.backend().buffer()[(2, 1)].symbol(), "w");

@@ -302,11 +302,10 @@ async fn run_mode(
             filters,
             reference,
         }) => {
-            let log = terminal::pipe::Log::default();
-            let poller = log.start(
-                client.clone(),
-                session_id.clone(),
-                session.debug_pipe_name.clone(),
+            let pipes = terminal::pipe::Pipes::start(
+                client,
+                session_id,
+                &session.debug_pipe_name,
                 pipe_interval,
             );
             let connection = format!("{username} · {url}").replace(char::is_control, " ");
@@ -323,11 +322,10 @@ async fn run_mode(
                         reference: reference.filter(),
                     }),
                 &connection,
-                &log,
+                &pipes,
             )
             .await;
-            poller.abort();
-            let _ = poller.await;
+            pipes.stop().await;
             result?;
         }
         Some(Mode::Classes { search }) => {

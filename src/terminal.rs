@@ -109,7 +109,7 @@ pub(crate) async fn show_classes(
     mut class_short_name: Option<&str>,
     mut initial_view: Option<InitialView<'_>>,
     connection: &str,
-    log: &pipe::Log,
+    pipes: &pipe::Pipes,
 ) -> io::Result<()> {
     let mut output = io::stderr();
     terminal::enable_raw_mode()?;
@@ -134,7 +134,7 @@ pub(crate) async fn show_classes(
             id: session_id,
             rows_limit,
             connection,
-            pipe: Some(log),
+            pipe: Some(pipes),
         };
         let mut key_repeats = help::KeyRepeats::default();
         let mut read_event = |timeout| {
@@ -250,7 +250,7 @@ struct Session<'a> {
     id: &'a str,
     rows_limit: i64,
     connection: &'a str,
-    pipe: Option<&'a pipe::Log>,
+    pipe: Option<&'a pipe::Pipes>,
 }
 
 async fn show_views<B: Backend>(
@@ -851,7 +851,7 @@ struct List<'a, T> {
     status: Option<String>,
     state: TableState,
     menu: Option<ClassMenu<'a, T>>,
-    pipe: Option<&'a pipe::Log>,
+    pipe: Option<&'a pipe::Pipes>,
 }
 
 #[derive(Default)]

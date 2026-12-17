@@ -43,7 +43,7 @@ pub(super) struct Source<'a> {
     pub(super) columns: &'a [(String, ColumnBase)],
     pub(super) connection: &'a str,
     pub(super) error: Option<&'a str>,
-    pub(super) pipe: Option<&'a pipe::Log>,
+    pub(super) pipe: Option<&'a pipe::Pipes>,
 }
 
 pub(super) fn opens(key: KeyEvent) -> bool {
