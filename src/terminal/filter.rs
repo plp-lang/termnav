@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use as2mca_api::{requests::owned::UserFilter, responses::ColumnBase};
+use as2mca_api::responses::ColumnBase;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame, Terminal,
@@ -23,7 +23,11 @@ use super::{
 };
 use crate::{
     names::single_line,
-    view_filter::{ColumnFilter, ColumnFilters, Condition, Operator, supports_case_sensitivity},
+    view_filter::{
+        ColumnFilter, ColumnFilters, Condition, InvalidCondition, Operator,
+        supports_case_sensitivity,
+    },
+    view_records::{ReferenceFilter, RequestFilters, SYSTEM_COLUMNS},
 };
 
 const NAME: usize = 1;
@@ -33,7 +37,7 @@ const FIRST_VALUE: usize = 5;
 
 pub(super) enum Action {
     Cancel,
-    Apply(ColumnFilters, Option<UserFilter>),
+    Apply(ColumnFilters, Option<RequestFilters>),
 }
 
 pub(super) struct Source<'a> {
@@ -47,6 +51,16 @@ pub(super) struct Source<'a> {
 
 pub(super) fn opens(key: KeyEvent) -> bool {
     letter_shortcut(key) && matches!(key.code, KeyCode::Char('f' | 'F' | 'а' | 'А'))
+}
+
+pub(super) fn reset_column_filters(
+    draft: &ColumnFilters,
+    old_count: usize,
+    new_count: usize,
+) -> ColumnFilters {
+    let mut reset = ColumnFilters::new(new_count);
+    reset.0.extend(draft.0.iter().skip(old_count).cloned());
+    reset
 }
 
 fn letter_shortcut(key: KeyEvent) -> bool {
@@ -73,7 +87,19 @@ pub(super) fn edit<B: Backend>(
 where
     B::Error: Send + Sync + 'static,
 {
-    let mut editor = Editor::new(source.columns, draft, row, seed);
+    let system = SystemRows {
+        id_row: source.columns.len(),
+        fixed_id: source
+            .target
+            .reference
+            .and_then(|reference| reference.object_id),
+    };
+    let mut columns = source.columns.to_vec();
+    columns.extend([
+        (SYSTEM_COLUMNS[0].into(), ColumnBase::Number),
+        (SYSTEM_COLUMNS[1].into(), ColumnBase::String),
+    ]);
+    let mut editor = Editor::new(&columns, draft, row, seed).with_system_rows(system);
     editor.error = source.error;
     let bases: Vec<_> = source.columns.iter().map(|(_, base)| *base).collect();
     let mut exit = ExitConfirmation::default();
@@ -157,7 +183,7 @@ where
                     conditions[0].value.clear();
                 }
             }
-            match draft.to_request(&bases) {
+            match system.to_request(&draft, &bases) {
                 Ok(request) => {
                     for filter in &mut draft.0 {
                         filter.conditions.retain(Condition::is_active);
@@ -165,7 +191,23 @@ where
                     if opens(key) {
                         return Ok(Action::Apply(draft, request));
                     }
-                    popup = Some(help::Popup::commands(source.target.commands(&draft)));
+                    let mut target = source.target;
+                    if let Some(request) = request {
+                        if !request.class_ids.is_empty() {
+                            editor.error = Some("Команды недоступны для фильтра CLASS_ID");
+                            continue;
+                        }
+                        if let Some(object_id) = request.object_id {
+                            target.reference = Some(ReferenceFilter {
+                                object_id: Some(object_id),
+                                collection_id: target
+                                    .reference
+                                    .and_then(|reference| reference.collection_id),
+                            });
+                        }
+                    }
+                    draft.0.truncate(system.id_row);
+                    popup = Some(help::Popup::commands(target.commands(&draft)));
                 }
                 Err(error) => {
                     editor.row = error.column;
@@ -177,12 +219,54 @@ where
             && editor.cell == NAME
             && key.code == KeyCode::Enter
             && letter_shortcut(key)
-            && let Some((name, _)) = source.columns.get(editor.row)
+            && let Some((name, _)) = columns.get(editor.row)
         {
             popup = Some(help::Popup::value("Имя колонки", name));
         } else {
             editor.handle_key(key);
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SystemRows {
+    id_row: usize,
+    fixed_id: Option<i64>,
+}
+
+impl SystemRows {
+    fn to_request(
+        self,
+        draft: &ColumnFilters,
+        bases: &[ColumnBase],
+    ) -> Result<Option<RequestFilters>, InvalidCondition> {
+        let user_filter = draft.to_request(bases)?;
+        let id = draft.0[self.id_row].conditions[0].value.trim();
+        let object_id = if self.fixed_id.is_none() && !id.is_empty() {
+            Some(id.parse().map_err(|_| InvalidCondition {
+                column: self.id_row,
+                condition: 0,
+                message: "Введите целое число для ID",
+            })?)
+        } else {
+            None
+        };
+        let class_ids: Vec<_> = draft.0[self.id_row + 1]
+            .conditions
+            .iter()
+            .map(|condition| condition.value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok(
+            (user_filter.is_some() || object_id.is_some() || !class_ids.is_empty()).then_some(
+                RequestFilters {
+                    user_filter,
+                    object_id,
+                    class_ids,
+                },
+            ),
+        )
     }
 }
 
@@ -229,6 +313,7 @@ struct Editor<'a> {
     position: Position,
     mode: Mode,
     error: Option<&'a str>,
+    system: Option<SystemRows>,
 }
 
 impl<'a> Editor<'a> {
@@ -264,6 +349,7 @@ impl<'a> Editor<'a> {
             position: Position::default(),
             mode: Mode::Navigate,
             error: None,
+            system: None,
         };
         if !columns.is_empty() {
             editor.cell = editor.cell.min(editor.last_cell(row));
@@ -271,12 +357,40 @@ impl<'a> Editor<'a> {
         editor
     }
 
+    fn with_system_rows(mut self, system: SystemRows) -> Self {
+        self.system = Some(system);
+        for filter in &mut self.draft.0[system.id_row..] {
+            for condition in &mut filter.conditions {
+                condition.operator = Operator::Equal;
+            }
+        }
+        if let Some(id) = system.fixed_id {
+            self.draft.0[system.id_row].conditions[0].value = id.to_string();
+        }
+        self
+    }
+
+    fn is_system_row(&self, row: usize) -> bool {
+        self.system.is_some_and(|system| row >= system.id_row)
+    }
+
+    fn is_id_row(&self, row: usize) -> bool {
+        self.system.is_some_and(|system| row == system.id_row)
+    }
+
+    fn is_fixed_id(&self, row: usize) -> bool {
+        self.system
+            .is_some_and(|system| row == system.id_row && system.fixed_id.is_some())
+    }
+
     fn operator(&self, row: usize) -> Operator {
         self.draft.0[row].conditions[0].operator
     }
 
     fn last_cell(&self, row: usize) -> usize {
-        if self.operator(row).needs_value() {
+        if self.is_id_row(row) {
+            FIRST_VALUE
+        } else if self.operator(row).needs_value() {
             FIRST_VALUE + self.draft.0[row].conditions.len()
         } else {
             COMPARISON
@@ -351,6 +465,7 @@ impl<'a> Editor<'a> {
             KeyCode::Enter | KeyCode::Char(' ')
                 if self.cell == CASE_SENSITIVE
                     && key.kind == KeyEventKind::Press
+                    && !self.is_system_row(self.row)
                     && supports_case_sensitivity(self.columns[self.row].1) =>
             {
                 let filter = &mut self.draft.0[self.row];
@@ -375,7 +490,9 @@ impl<'a> Editor<'a> {
                     self.error = None;
                 }
             }
-            KeyCode::Char('c' | 'C' | 'с' | 'С') if letter_shortcut(key) => {
+            KeyCode::Char('c' | 'C' | 'с' | 'С')
+                if letter_shortcut(key) && !self.is_fixed_id(self.row) =>
+            {
                 let mut operator = self.operator(self.row);
                 if !operator.needs_value() {
                     operator = Operator::default_for(self.columns[self.row].1);
@@ -386,8 +503,13 @@ impl<'a> Editor<'a> {
                 self.cell = FIRST_VALUE;
                 self.error = None;
             }
-            KeyCode::Delete | KeyCode::F(3) if key.kind == KeyEventKind::Press => {
-                if (FIRST_VALUE..self.last_cell(self.row)).contains(&self.cell) {
+            KeyCode::Delete | KeyCode::F(3)
+                if key.kind == KeyEventKind::Press && !self.is_fixed_id(self.row) =>
+            {
+                if (FIRST_VALUE..FIRST_VALUE + self.draft.0[self.row].conditions.len())
+                    .contains(&self.cell)
+                    && self.operator(self.row).needs_value()
+                {
                     let operator = self.operator(self.row);
                     let values = &mut self.draft.0[self.row].conditions;
                     if values.len() == 1 {
@@ -399,12 +521,16 @@ impl<'a> Editor<'a> {
                 }
             }
             KeyCode::Char('r' | 'R' | 'к' | 'К') if letter_shortcut(key) => {
-                *self = Self::new(
+                let mut reset = Self::new(
                     self.columns,
                     ColumnFilters::new(self.columns.len()),
                     0,
                     None,
                 );
+                if let Some(system) = self.system {
+                    reset = reset.with_system_rows(system);
+                }
+                *self = reset;
             }
             _ => {}
         }
@@ -413,7 +539,7 @@ impl<'a> Editor<'a> {
 
     fn add_alternative(&mut self) -> bool {
         let operator = self.operator(self.row);
-        if !operator.needs_value() {
+        if !operator.needs_value() || self.is_id_row(self.row) {
             return false;
         }
         let values = &mut self.draft.0[self.row].conditions;
@@ -424,9 +550,13 @@ impl<'a> Editor<'a> {
     }
 
     fn activate_cell(&mut self) -> Mode {
+        if self.is_fixed_id(self.row) {
+            return Mode::Navigate;
+        }
         let base = self.columns[self.row].1;
         let operator = self.operator(self.row);
         match self.cell {
+            COMPARISON if self.is_system_row(self.row) => Mode::Navigate,
             COMPARISON => {
                 let options = Operator::choices(base);
                 let selected = options
@@ -438,7 +568,7 @@ impl<'a> Editor<'a> {
                     selected,
                 }
             }
-            FIRST_VALUE.. if self.cell == self.last_cell(self.row) => {
+            FIRST_VALUE.. if !self.is_id_row(self.row) && self.cell == self.last_cell(self.row) => {
                 self.add_alternative();
                 Mode::Navigate
             }
@@ -564,7 +694,7 @@ impl<'a> Editor<'a> {
             .map(|(row, (name, base))| {
                 let operator = self.operator(row);
                 let filter = &self.draft.0[row];
-                let checkbox = if !supports_case_sensitivity(*base) {
+                let checkbox = if self.is_system_row(row) || !supports_case_sensitivity(*base) {
                     ""
                 } else if filter.case_sensitive {
                     "[✓]"
@@ -572,7 +702,11 @@ impl<'a> Editor<'a> {
                     "[ ]"
                 };
                 let mut cells = vec![
-                    format!("C_{}", row + 1),
+                    if self.is_system_row(row) {
+                        String::new()
+                    } else {
+                        format!("C_{}", row + 1)
+                    },
                     name.clone(),
                     base_name(*base).into(),
                     checkbox.into(),
@@ -587,7 +721,9 @@ impl<'a> Editor<'a> {
                         };
                         cells.push(value.into());
                     }
-                    cells.push("+".into());
+                    if !self.is_id_row(row) {
+                        cells.push("+".into());
+                    }
                 }
                 cells.resize_with(headers.len(), String::new);
                 cells
@@ -1260,7 +1396,7 @@ mod tests {
             applied.0[0].conditions,
             [Condition::new(Operator::IsNotNull, "")]
         );
-        let xml = quick_xml::se::to_string(&request.as_borrowed()).unwrap();
+        let xml = quick_xml::se::to_string(&request.user_filter.unwrap().as_borrowed()).unwrap();
         assert!(
             xml.contains("<AND><SimpleFilter ColumnName=\"C_1\" Operator=\"IS NOT NULL\"/></AND>"),
             "{xml}"

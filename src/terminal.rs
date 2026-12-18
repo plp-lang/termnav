@@ -621,7 +621,9 @@ where
         } else {
             match view_records::load_columns(session.client, session.id, view).await {
                 Ok((columns, _))
-                    if request.is_some()
+                    if request
+                        .as_ref()
+                        .is_some_and(|request| request.user_filter.is_some())
                         && data.as_ref().is_some_and(|previous| {
                             !same_filter_columns(&previous.columns, &columns)
                         }) =>
@@ -646,8 +648,16 @@ where
                             let same_columns = data.as_ref().is_some_and(|previous| {
                                 same_filter_columns(&previous.columns, &columns)
                             });
+                            let records = ViewRecords::new(columns, rows);
+                            if let Some(previous) = data.as_ref().filter(|_| !same_columns) {
+                                applied = filter::reset_column_filters(
+                                    &applied,
+                                    previous.headers.len(),
+                                    records.headers.len(),
+                                );
+                            }
                             position.records_replaced(same_columns);
-                            data = Some(ViewRecords::new(columns, rows));
+                            data = Some(records);
                             elapsed = Some(columns_elapsed + rows_elapsed);
                         }
                         Err(load_error) => {
@@ -689,10 +699,18 @@ where
                     let columns =
                         filter_columns(changed_columns.as_deref().unwrap_or(&records.columns));
                     let (draft, column, seed) = if changed_columns.is_some() {
-                        (ColumnFilters::new(columns.len()), 0, None)
+                        (
+                            filter::reset_column_filters(
+                                &applied,
+                                records.headers.len(),
+                                columns.len(),
+                            ),
+                            0,
+                            None,
+                        )
                     } else {
-                        let seed = row.and_then(|row| {
-                            Condition::from_cell(columns[column].1, records.cell(row, column))
+                        let seed = row.zip(columns.get(column)).and_then(|(row, (_, base))| {
+                            Condition::from_cell(*base, records.cell(row, column))
                         });
                         (applied.clone(), column, seed)
                     };
@@ -2020,6 +2038,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn record_inspector_shows_system_values_from_the_selected_row() {
+        let rows = r#"<Response><ViewData><Row><RowItem ColumnName="ID" Value="86753"/><RowItem ColumnName="CLASS_ID" Value="ACTUAL_CLASS"/><RowItem ColumnName="C_1" Value="Visible"/></Row></ViewData></Response>"#;
+        let responses = [REFERENCE_SOURCE[0], REFERENCE_TARGET_COLUMNS, rows];
+        let (_, output) = open_views_with_keys(responses, [KeyCode::Char('i')]).await;
+        assert!(output.contains("ID       86753"), "{output}");
+        assert!(output.contains("CLASS_ID ACTUAL_CLASS"), "{output}");
+        let (_, output) = open_views_with_keys(responses, []).await;
+        assert!(
+            !output.contains("86753") && !output.contains("ACTUAL_CLASS"),
+            "{output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn system_filters_are_sent_with_column_filters_for_rows_and_count() {
+        let views = reference_views_with_default();
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+                r#"<Response><CountCancelable Value="1"/></Response>"#,
+            ],
+            [
+                KeyCode::Char('f'),
+                KeyCode::Enter,
+                KeyCode::Char('v'),
+                KeyCode::Enter,
+                KeyCode::Down,
+                KeyCode::Enter,
+                KeyCode::Char('4'),
+                KeyCode::Char('2'),
+                KeyCode::Enter,
+                KeyCode::Down,
+                KeyCode::Enter,
+                KeyCode::Char('A'),
+                KeyCode::Enter,
+                KeyCode::Char('a'),
+                KeyCode::Char('B'),
+                KeyCode::Enter,
+                KeyCode::Char('f'),
+                KeyCode::Char('n'),
+            ]
+            .map(key_event),
+        )
+        .await;
+        assert_eq!(requests.len(), 4, "{output}");
+        for request in &requests[2..] {
+            assert!(
+                request.contains(r#"<ObjectFilter ObjectID="42"/>"#),
+                "{request}"
+            );
+            assert!(
+                request.contains(
+                    r#"<ClassFilter><ClassInfo ClassID="A"/><ClassInfo ClassID="B"/></ClassFilter>"#
+                ),
+                "{request}"
+            );
+            assert!(
+                request.contains(r#"ColumnName="C_1" Operator="LIKE" Value="V%""#),
+                "{request}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn system_id_filter_validates_input_without_visible_columns() {
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                "<Response><Columns/></Response>",
+                "<Response><ViewData/></Response>",
+                "<Response><ViewData/></Response>",
+            ],
+            [
+                KeyCode::Char('f'),
+                KeyCode::Enter,
+                KeyCode::Char('x'),
+                KeyCode::Enter,
+                KeyCode::Char('f'),
+                KeyCode::Enter,
+                KeyCode::Backspace,
+                KeyCode::Char('7'),
+                KeyCode::Enter,
+                KeyCode::Char('f'),
+            ]
+            .map(key_event),
+        )
+        .await;
+        assert_eq!(requests.len(), 4, "{output}");
+        assert!(
+            requests[3].contains(r#"<ObjectFilter ObjectID="7"/>"#),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn startup_filter_applies_to_first_load_count_and_editor() {
         let args = <crate::Args as clap::Parser>::try_parse_from([
             "termnav",
@@ -2302,6 +2417,41 @@ mod tests {
         .await;
         assert_eq!(requests.len(), 5, "{output}");
         assert!(output.contains("Колонки изменились"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn system_filter_survives_changed_visible_column_mapping() {
+        let changed = REFERENCE_TARGET_COLUMNS.replace(r#"IsInvisible="0""#, r#"IsInvisible="2""#);
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_TARGET_COLUMNS,
+                "<Response><ViewData/></Response>",
+                "<Response><ViewData/></Response>",
+                &changed,
+                "<Response><ViewData/></Response>",
+                "<Response><ViewData/></Response>",
+            ],
+            [
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Down),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('7')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('f')),
+                Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+                key_event(KeyCode::Char('f')),
+                key_event(KeyCode::Char('f')),
+            ],
+        )
+        .await;
+        assert_eq!(requests.len(), 7, "{output}");
+        for index in [3, 5, 6] {
+            assert!(
+                requests[index].contains(r#"<ObjectFilter ObjectID="7"/>"#),
+                "{requests:?}"
+            );
+        }
     }
 
     #[tokio::test]

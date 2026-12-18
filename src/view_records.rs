@@ -7,8 +7,8 @@ use as2mca_api::{
     client::Client,
     error::Error as ApiError,
     requests::{
-        CollectionFilter, ObjectFilter, ViewDataCountGetCancelable, ViewDataGetCancelable,
-        owned::UserFilter,
+        ClassFilter, ClassInfo, CollectionFilter, ObjectFilter, ViewDataCountGetCancelable,
+        ViewDataGetCancelable, owned::UserFilter,
     },
     responses::{Column, ColumnBase, Invisible, Row, RowItem, View},
 };
@@ -17,6 +17,15 @@ use thiserror::Error;
 use crate::{
     filter_args::FilterArgs, names::single_line, time_request, view_filter::ColumnFilters,
 };
+
+pub(crate) const SYSTEM_COLUMNS: [&str; 2] = ["ID", "CLASS_ID"];
+
+#[derive(Default)]
+pub(crate) struct RequestFilters {
+    pub(crate) user_filter: Option<UserFilter>,
+    pub(crate) object_id: Option<i64>,
+    pub(crate) class_ids: Vec<String>,
+}
 
 pub(crate) struct ViewRecords {
     pub(crate) headers: Vec<String>,
@@ -41,16 +50,32 @@ pub(crate) struct ReferenceFilter<'a> {
     pub(crate) collection_id: Option<&'a str>,
 }
 
-fn reference_filters(
-    filter: Option<ReferenceFilter<'_>>,
-) -> (Option<ObjectFilter>, Option<CollectionFilter<'_>>) {
+fn request_filters<'a>(
+    reference: Option<ReferenceFilter<'a>>,
+    filters: Option<&'a RequestFilters>,
+) -> (
+    Option<ObjectFilter>,
+    Option<CollectionFilter<'a>>,
+    Option<ClassFilter<'a>>,
+) {
+    let object_id = reference
+        .and_then(|reference| reference.object_id)
+        .or_else(|| filters.and_then(|filters| filters.object_id));
+    let class_filter = filters
+        .filter(|filters| !filters.class_ids.is_empty())
+        .map(|filters| ClassFilter {
+            class_info: filters
+                .class_ids
+                .iter()
+                .map(|class_id| ClassInfo { class_id })
+                .collect(),
+        });
     (
-        filter.and_then(|filter| filter.object_id.map(|object_id| ObjectFilter { object_id })),
-        filter.and_then(|filter| {
-            filter
-                .collection_id
-                .map(|collection_id| CollectionFilter { collection_id })
-        }),
+        object_id.map(|object_id| ObjectFilter { object_id }),
+        reference
+            .and_then(|reference| reference.collection_id)
+            .map(|collection_id| CollectionFilter { collection_id }),
+        class_filter,
     )
 }
 
@@ -70,7 +95,7 @@ pub(crate) struct InitialRecords {
     pub(crate) records: ViewRecords,
     pub(crate) elapsed: Duration,
     pub(crate) draft: ColumnFilters,
-    pub(crate) request: Option<UserFilter>,
+    pub(crate) request: Option<RequestFilters>,
 }
 
 pub(crate) async fn load(
@@ -89,7 +114,12 @@ pub(crate) async fn load(
         let bases: Vec<_> = visible_columns(&columns)
             .map(|column| column.base)
             .collect();
-        filters.resolve(&bases)?
+        let (draft, user_filter) = filters.resolve(&bases)?;
+        let request = user_filter.map(|user_filter| RequestFilters {
+            user_filter: Some(user_filter),
+            ..RequestFilters::default()
+        });
+        (draft, request)
     };
     let (rows, rows_elapsed) = load_rows(
         client,
@@ -133,9 +163,9 @@ pub(crate) async fn load_rows(
     view: &View,
     rows_limit: i64,
     filter: Option<ReferenceFilter<'_>>,
-    user_filter: Option<&UserFilter>,
+    filters: Option<&RequestFilters>,
 ) -> Result<(Vec<Row>, Duration), Error> {
-    let (object_filter, collection_filter) = reference_filters(filter);
+    let (object_filter, collection_filter, class_filter) = request_filters(filter, filters);
     let request = ViewDataGetCancelable {
         session_id,
         class_id,
@@ -143,7 +173,10 @@ pub(crate) async fn load_rows(
         rows_limit: Some(rows_limit),
         object_filter,
         collection_filter,
-        user_filter: user_filter.map(UserFilter::as_borrowed),
+        class_filter,
+        user_filter: filters
+            .and_then(|filters| filters.user_filter.as_ref())
+            .map(UserFilter::as_borrowed),
         ..Default::default()
     };
     let (rows, elapsed) = time_request(client.view_data_get_cancelable(&request)).await;
@@ -156,9 +189,9 @@ pub(crate) async fn count(
     class_id: &str,
     view: &View,
     filter: Option<ReferenceFilter<'_>>,
-    user_filter: Option<&UserFilter>,
+    filters: Option<&RequestFilters>,
 ) -> Result<i64, Error> {
-    let (object_filter, collection_filter) = reference_filters(filter);
+    let (object_filter, collection_filter, class_filter) = request_filters(filter, filters);
     client
         .view_data_count_get_cancelable(&ViewDataCountGetCancelable {
             session_id,
@@ -166,7 +199,10 @@ pub(crate) async fn count(
             view_short_name: &view.short_name,
             object_filter,
             collection_filter,
-            user_filter: user_filter.map(UserFilter::as_borrowed),
+            class_filter,
+            user_filter: filters
+                .and_then(|filters| filters.user_filter.as_ref())
+                .map(UserFilter::as_borrowed),
             ..Default::default()
         })
         .await

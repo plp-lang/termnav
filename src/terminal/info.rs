@@ -199,5 +199,12 @@ pub(super) fn record(columns: &[Column], items: &[RowItem]) -> io::Result<Table>
         row.resize(headers.len(), String::new());
         row
     }));
+    for name in crate::view_records::SYSTEM_COLUMNS {
+        if let Some(item) = items.iter().rfind(|item| item.column_name == name) {
+            let mut row = vec![name.to_owned(), item.value.clone()];
+            row.resize(headers.len(), String::new());
+            rows.push(row);
+        }
+    }
     Ok(Table::new(headers, rows))
 }

@@ -400,8 +400,7 @@ where
         }
         match key.code {
             _ if filter::opens(key)
-                && let Ok((_, grid)) = &grid
-                && !grid.widths.is_empty() =>
+                && let Ok((_, grid)) = &grid =>
             {
                 grid.save_position(position);
                 return Ok(Action::Filter {
