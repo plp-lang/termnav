@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    cell::{Cell, RefCell},
     collections::HashMap,
     io::{self, IsTerminal, Write},
     time::{Duration, Instant},
@@ -42,6 +43,7 @@ use crate::{
 };
 
 use self::exit_confirmation::{ExitConfirmation, KeyAction};
+use self::loading::Outcome;
 
 mod exit_confirmation;
 mod export_dialog;
@@ -49,6 +51,7 @@ mod filter;
 mod filter_command;
 mod help;
 mod info;
+mod loading;
 pub(crate) mod pipe;
 mod records;
 
@@ -123,7 +126,6 @@ pub(crate) async fn show_classes(
     let result = async {
         execute!(output, EnterAlternateScreen)?;
         let mut terminal = Terminal::new(CrosstermBackend::new(&mut output))?;
-        show_loading(&mut terminal, "Загрузка классов", connection)?;
         if !cfg!(windows) && terminal::supports_keyboard_enhancement().unwrap_or(false) {
             // Plain letter shortcuts need repeat and release events in all menus.
             let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
@@ -140,6 +142,8 @@ pub(crate) async fn show_classes(
             rows_limit,
             connection,
             pipe: Some(pipes),
+            job: Cell::new(None),
+            notice: RefCell::new(None),
         };
         let mut key_repeats = help::KeyRepeats::default();
         let mut read_event = |timeout| {
@@ -155,13 +159,28 @@ pub(crate) async fn show_classes(
         let mut elapsed = None;
         let mut position = ListPosition::default();
         loop {
-            let status = match load_classes(session.client, session.id).await {
-                Ok((fresh_types, fresh_guides, duration)) => {
+            let status = match loading::run(
+                &mut terminal,
+                &session,
+                "Загрузка классов",
+                &mut read_event,
+                load_classes(session.client, session.id),
+            )
+            .await?
+            {
+                Outcome::Completed(Ok((fresh_types, fresh_guides, duration))) => {
                     (types, guides) = (fresh_types, fresh_guides);
                     elapsed = Some(duration);
                     None
                 }
-                Err(error) => Some(error.to_string().replace(char::is_control, " ")),
+                Outcome::Completed(Err(error)) => {
+                    Some(error.to_string().replace(char::is_control, " "))
+                }
+                Outcome::Cancelled => {
+                    class_short_name = None;
+                    initial_view = None;
+                    None
+                }
             };
             let mut classes = List::classes(&classes::merge(&types, &guides));
             classes.received_rows = types.len() + guides.len();
@@ -179,6 +198,9 @@ pub(crate) async fn show_classes(
                 }
             }
             loop {
+                if let Some(notice) = session.notice.take() {
+                    classes.status = Some(notice);
+                }
                 let (action, startup) = match initial_class.take() {
                     Some(class) => (ListAction::Open(class), initial_view.take()),
                     None => (
@@ -261,6 +283,18 @@ struct Session<'a> {
     rows_limit: i64,
     connection: &'a str,
     pipe: Option<&'a pipe::Pipes>,
+    job: Cell<Option<i32>>,
+    notice: RefCell<Option<String>>,
+}
+
+impl Session<'_> {
+    fn records_request(&self) -> view_records::RequestSession<'_> {
+        view_records::RequestSession {
+            client: self.client,
+            id: self.id,
+            job: Some(&self.job),
+        }
+    }
 }
 
 async fn show_views<B: Backend>(
@@ -280,11 +314,7 @@ where
         .map(names::single_line)
         .filter(|name| !name.trim().is_empty());
     let loading_name = full_name.as_deref().unwrap_or(short_name.as_ref());
-    show_loading(
-        terminal,
-        &format!("Загрузка представлений: {loading_name}"),
-        session.connection,
-    )?;
+    let loading = format!("Загрузка представлений: {loading_name}");
     let page = ListPage::Views {
         class_name: &short_name,
         class_full_name: full_name.as_deref(),
@@ -295,18 +325,26 @@ where
     let mut position = None;
     loop {
         let opening = position.is_none() || (filter.is_some() && data.is_empty());
-        let (result, duration) =
-            time_request(session.client.class_views_get(session.id, class_id)).await;
-        let status = match result {
-            Ok(fresh) => {
+        let status = match loading::run(
+            terminal,
+            session,
+            &loading,
+            read_event,
+            time_request(session.client.class_views_get(session.id, class_id)),
+        )
+        .await?
+        {
+            Outcome::Completed((Ok(fresh), duration)) => {
                 data = fresh;
                 elapsed = Some(duration);
                 None
             }
-            Err(error) => Some(
+            Outcome::Completed((Err(error), _)) => Some(
                 format!("Не удалось загрузить представления: {error}")
                     .replace(char::is_control, " "),
             ),
+            Outcome::Cancelled if position.is_none() => return Ok(Navigation::Back),
+            Outcome::Cancelled => None,
         };
         let default_view = data.iter().enumerate().find(|(_, view)| view.is_default);
         let mut views = List::new(data.iter().collect());
@@ -354,6 +392,9 @@ where
             .await;
         }
         loop {
+            if let Some(notice) = session.notice.take() {
+                views.status = Some(notice);
+            }
             let action = match initial_view.take() {
                 Some(view) => ListAction::Open(view),
                 None => browse(
@@ -445,8 +486,16 @@ async fn filter_class<B: Backend>(
 where
     B::Error: Send + Sync + 'static,
 {
-    match session.client.class_views_get(session.id, class_id).await {
-        Ok(views) => {
+    match loading::run(
+        terminal,
+        session,
+        "Загрузка представлений",
+        read_event,
+        session.client.class_views_get(session.id, class_id),
+    )
+    .await?
+    {
+        Outcome::Completed(Ok(views)) => {
             let view = match views.as_slice() {
                 [view] => Some(view),
                 _ => views.iter().find(|view| view.is_default),
@@ -463,12 +512,13 @@ where
                 .await;
             }
         }
-        Err(error) => {
+        Outcome::Completed(Err(error)) => {
             *status = Some(
                 names::single_line(&format!("Не удалось загрузить представления: {error}"))
                     .into_owned(),
             );
         }
+        Outcome::Cancelled => {}
     }
     Ok(Navigation::Back)
 }
@@ -484,19 +534,31 @@ async fn filter_before_open<B: Backend>(
 where
     B::Error: Send + Sync + 'static,
 {
-    let (columns, columns_elapsed) =
-        match view_records::load_columns(session.client, session.id, view).await {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                *status = Some(names::single_line(&error.to_string()).into_owned());
-                return Ok(Navigation::Back);
-            }
-        };
     let [short_name, title] = names::cells(view);
+    let (columns, columns_elapsed) = match loading::run(
+        terminal,
+        session,
+        &format!("Загрузка колонок: {title}"),
+        read_event,
+        view_records::load_columns(session.client, session.id, view),
+    )
+    .await?
+    {
+        Outcome::Completed(Ok(loaded)) => loaded,
+        Outcome::Completed(Err(error)) => {
+            *status = Some(names::single_line(&error.to_string()).into_owned());
+            return Ok(Navigation::Back);
+        }
+        Outcome::Cancelled => return Ok(Navigation::Back),
+    };
+    let loading = format!("Загрузка записей: {title}");
     let visible = filter_columns(&columns);
     let mut draft = ColumnFilters::new(visible.len());
     let mut error: Option<String> = None;
     loop {
+        if let Some(notice) = session.notice.take() {
+            error = Some(notice);
+        }
         let filter::Action::Apply(next, request) = filter::edit(
             terminal,
             filter::Source {
@@ -515,23 +577,23 @@ where
         else {
             return Ok(Navigation::Back);
         };
-        show_loading(
+        match loading::run(
             terminal,
-            &format!("Загрузка записей: {title}"),
-            session.connection,
-        )?;
-        match view_records::load_rows(
-            session.client,
-            session.id,
-            target.class_id,
-            view,
-            session.rows_limit,
-            target.reference,
-            request.as_ref(),
+            session,
+            &loading,
+            read_event,
+            view_records::load_rows(
+                session.records_request(),
+                target.class_id,
+                view,
+                session.rows_limit,
+                target.reference,
+                request.as_ref(),
+            ),
         )
-        .await
+        .await?
         {
-            Ok((rows, rows_elapsed)) => {
+            Outcome::Completed(Ok((rows, rows_elapsed))) => {
                 return show_records(
                     terminal,
                     session,
@@ -547,10 +609,11 @@ where
                 )
                 .await;
             }
-            Err(load_error) => {
+            Outcome::Completed(Err(load_error)) => {
                 draft = next;
                 error = Some(names::single_line(&load_error.to_string()).into_owned());
             }
+            Outcome::Cancelled => draft = next,
         }
     }
 }
@@ -569,6 +632,7 @@ where
     let class_id = target.class_id;
     let reference = target.reference;
     let [view_short_name, view_name] = names::cells(view);
+    let loading = format!("Загрузка записей: {view_name}");
     let (mut first_records, mut startup_filters) = match initial {
         Some(InitialFilter::Args(filters)) => (None, Some(filters)),
         Some(InitialFilter::Loaded(records)) => (Some(records), None),
@@ -582,45 +646,54 @@ where
     let mut changed_columns = None;
     loop {
         let mut error = None;
-        if first_records.is_none() {
-            show_loading(
-                terminal,
-                &format!("Загрузка записей: {view_name}"),
-                session.connection,
-            )?;
-        }
         if let Some(loaded) = first_records.take() {
             data = Some(loaded.records);
             elapsed = Some(loaded.elapsed);
             applied = loaded.draft;
             request = loaded.request;
         } else if let Some(filters) = startup_filters {
-            match view_records::load(
-                session.client,
-                session.id,
-                class_id,
-                view,
-                session.rows_limit,
-                reference,
-                filters,
+            match loading::run(
+                terminal,
+                session,
+                &loading,
+                read_event,
+                view_records::load(
+                    session.records_request(),
+                    class_id,
+                    view,
+                    session.rows_limit,
+                    reference,
+                    filters,
+                ),
             )
-            .await
+            .await?
             {
-                Ok(loaded) => {
+                Outcome::Completed(Ok(loaded)) => {
                     data = Some(loaded.records);
                     elapsed = Some(loaded.elapsed);
                     applied = loaded.draft;
                     request = loaded.request;
                     startup_filters = None;
                 }
-                Err(error @ view_records::Error::Filter(_)) => return Err(io::Error::other(error)),
-                Err(load_error) => {
+                Outcome::Completed(Err(error @ view_records::Error::Filter(_))) => {
+                    return Err(io::Error::other(error));
+                }
+                Outcome::Completed(Err(load_error)) => {
                     error = Some(names::single_line(&load_error.to_string()).into_owned());
                 }
+                Outcome::Cancelled => return Ok(Navigation::Back),
             }
         } else {
-            match view_records::load_columns(session.client, session.id, view).await {
-                Ok((columns, _))
+            match loading::run(
+                terminal,
+                session,
+                &loading,
+                read_event,
+                view_records::load_columns(session.client, session.id, view),
+            )
+            .await?
+            {
+                Outcome::Completed(Ok((columns, _)))
                     if request
                         .as_ref()
                         .is_some_and(|request| request.user_filter.is_some())
@@ -631,20 +704,25 @@ where
                     changed_columns = Some(columns);
                     error = Some("Колонки изменились · f — задать фильтр заново".into());
                 }
-                Ok((columns, columns_elapsed)) => {
-                    changed_columns = None;
-                    match view_records::load_rows(
-                        session.client,
-                        session.id,
-                        class_id,
-                        view,
-                        session.rows_limit,
-                        reference,
-                        request.as_ref(),
+                Outcome::Completed(Ok((columns, columns_elapsed))) => {
+                    match loading::run(
+                        terminal,
+                        session,
+                        &loading,
+                        read_event,
+                        view_records::load_rows(
+                            session.records_request(),
+                            class_id,
+                            view,
+                            session.rows_limit,
+                            reference,
+                            request.as_ref(),
+                        ),
                     )
-                    .await
+                    .await?
                     {
-                        Ok((rows, rows_elapsed)) => {
+                        Outcome::Completed(Ok((rows, rows_elapsed))) => {
+                            changed_columns = None;
                             let same_columns = data.as_ref().is_some_and(|previous| {
                                 same_filter_columns(&previous.columns, &columns)
                             });
@@ -660,18 +738,26 @@ where
                             data = Some(records);
                             elapsed = Some(columns_elapsed + rows_elapsed);
                         }
-                        Err(load_error) => {
+                        Outcome::Completed(Err(load_error)) => {
+                            changed_columns = None;
                             error = Some(names::single_line(&load_error.to_string()).into_owned())
                         }
+                        Outcome::Cancelled if data.is_none() => return Ok(Navigation::Back),
+                        Outcome::Cancelled => {}
                     }
                 }
-                Err(load_error) => {
+                Outcome::Completed(Err(load_error)) => {
                     error = Some(names::single_line(&load_error.to_string()).into_owned())
                 }
+                Outcome::Cancelled if data.is_none() => return Ok(Navigation::Back),
+                Outcome::Cancelled => {}
             }
         }
         let mut count_message: Option<String> = None;
         loop {
+            if let Some(notice) = session.notice.take() {
+                error = Some(notice);
+            }
             let result = data.as_ref().ok_or(error.as_deref().unwrap_or_default());
             let action = records::browse(
                 terminal,
@@ -732,23 +818,23 @@ where
                     else {
                         continue;
                     };
-                    show_loading(
+                    match loading::run(
                         terminal,
-                        &format!("Загрузка записей: {view_name}"),
-                        session.connection,
-                    )?;
-                    match view_records::load_rows(
-                        session.client,
-                        session.id,
-                        class_id,
-                        view,
-                        session.rows_limit,
-                        reference,
-                        next_request.as_ref(),
+                        session,
+                        &loading,
+                        read_event,
+                        view_records::load_rows(
+                            session.records_request(),
+                            class_id,
+                            view,
+                            session.rows_limit,
+                            reference,
+                            next_request.as_ref(),
+                        ),
                     )
-                    .await
+                    .await?
                     {
-                        Ok((rows, rows_elapsed)) => {
+                        Outcome::Completed(Ok((rows, rows_elapsed))) => {
                             position.records_replaced(changed_columns.is_none());
                             if let Some(columns) = changed_columns.take() {
                                 *records = ViewRecords::new(columns, rows);
@@ -761,9 +847,10 @@ where
                             elapsed = Some(rows_elapsed);
                             error = None;
                         }
-                        Err(load_error) => {
+                        Outcome::Completed(Err(load_error)) => {
                             error = Some(names::single_line(&load_error.to_string()).into_owned())
                         }
+                        Outcome::Cancelled => {}
                     }
                 }
                 records::Action::Count => {
@@ -772,18 +859,26 @@ where
                             Some("Колонки изменились · сначала задайте фильтр заново".into());
                         continue;
                     }
-                    let message = match view_records::count(
-                        session.client,
-                        session.id,
-                        class_id,
-                        view,
-                        reference,
-                        request.as_ref(),
+                    let message = match loading::run(
+                        terminal,
+                        session,
+                        "Подсчёт записей",
+                        read_event,
+                        view_records::count(
+                            session.records_request(),
+                            class_id,
+                            view,
+                            reference,
+                            request.as_ref(),
+                        ),
                     )
-                    .await
+                    .await?
                     {
-                        Ok(count) => format!("Количество записей: {count}"),
-                        Err(error) => error.to_string().replace(char::is_control, " "),
+                        Outcome::Completed(Ok(count)) => format!("Количество записей: {count}"),
+                        Outcome::Completed(Err(error)) => {
+                            error.to_string().replace(char::is_control, " ")
+                        }
+                        Outcome::Cancelled => continue,
                     };
                     count_message = Some(message);
                 }
@@ -807,25 +902,6 @@ where
             }
         }
     }
-}
-
-fn show_loading<B: Backend>(
-    terminal: &mut Terminal<B>,
-    message: &str,
-    connection: &str,
-) -> io::Result<()>
-where
-    B::Error: Send + Sync + 'static,
-{
-    terminal
-        .draw(|frame| {
-            let [body, footer] =
-                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
-            frame.render_widget(Paragraph::new(message), body);
-            render_footer(frame, footer, connection, None);
-        })
-        .map(|_| ())
-        .map_err(io::Error::other)
 }
 
 shadow_rs::shadow!(build);
@@ -2642,6 +2718,230 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn loading_cancel_deletes_the_active_rows_job() {
+        for cancel in ['q', 'Q', 'й', 'Й']
+            .map(KeyCode::Char)
+            .into_iter()
+            .chain([KeyCode::Esc])
+        {
+            let (navigation, _, requests) = record_navigation_with_loading_input(
+                [
+                    REFERENCE_SOURCE[0],
+                    REFERENCE_SOURCE[1],
+                    r#"<Response><ViewData Job="17" NextPingTimeout="0"/></Response>"#,
+                    r#"<Response><ViewData Job="18" NextPingTimeout="0"/></Response>"#,
+                    r#"<Response><ViewData Job="18" NextPingTimeout="250"/></Response>"#,
+                    "<Response><Done/></Response>",
+                ],
+                [],
+                false,
+                None,
+                Some((
+                    r#"ViewDataJobPing SessionID="sess" Job="18""#,
+                    vec![key_event(cancel), key_event(KeyCode::Enter)],
+                )),
+            )
+            .await;
+
+            assert!(matches!(navigation, Ok(Navigation::Back)));
+            assert!(
+                requests[5]
+                    .0
+                    .contains(r#"<ViewDataJobDelete SessionID="sess" Job="18""#)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn loading_exit_deletes_the_active_count_job() {
+        for key in ['c', 'd'] {
+            let quit = Event::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL));
+            let (navigation, _, requests) = record_navigation_with_loading_input(
+                [
+                    REFERENCE_SOURCE[0],
+                    REFERENCE_SOURCE[1],
+                    REFERENCE_SOURCE[2],
+                    r#"<Response><CountCancelable Job="23" NextPingTimeout="0"/></Response>"#,
+                    r#"<Response><CountCancelable Job="23" NextPingTimeout="250"/></Response>"#,
+                    "<Response><Done/></Response>",
+                ],
+                [key_event(KeyCode::Char('n'))],
+                false,
+                None,
+                Some(("ViewDataCountJobPing", vec![quit.clone(), quit])),
+            )
+            .await;
+
+            assert!(matches!(navigation, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+            assert!(
+                requests[5]
+                    .0
+                    .contains(r#"<ViewDataJobDelete SessionID="sess" Job="23""#)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn loading_dismissed_confirmation_keeps_the_count_running() {
+        let (_, output, requests) = record_navigation_with_loading_input(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                REFERENCE_SOURCE[2],
+                r#"<Response><CountCancelable Job="23" NextPingTimeout="0"/></Response>"#,
+                r#"<Response><CountCancelable Job="23" NextPingTimeout="150"/></Response>"#,
+                r#"<Response><CountCancelable Value="7"/></Response>"#,
+            ],
+            [key_event(KeyCode::Char('n'))],
+            false,
+            None,
+            Some((
+                "ViewDataCountJobPing",
+                vec![key_event(KeyCode::Esc), key_event(KeyCode::Esc)],
+            )),
+        )
+        .await;
+
+        assert!(output.contains("Количество записей: 7"), "{output}");
+        assert!(requests[5].0.contains("ViewDataCountJobPing"));
+    }
+
+    #[tokio::test]
+    async fn loading_keeps_the_exit_confirmation_after_the_request_finishes() {
+        let client = Client::new("http://127.0.0.1/").unwrap();
+        let session = Session {
+            client: &client,
+            id: "sess",
+            rows_limit: 10,
+            connection: "",
+            pipe: None,
+            job: Cell::new(None),
+            notice: RefCell::new(None),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(70, 8)).unwrap();
+        let quit = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let requested_exit = Cell::new(false);
+        let request_completed = Cell::new(false);
+        let mut read_event = |_| {
+            if !requested_exit.replace(true) || request_completed.get() {
+                Ok(Some(quit.clone()))
+            } else {
+                Ok(None)
+            }
+        };
+        let request = async {
+            while !requested_exit.get() {
+                tokio::task::yield_now().await;
+            }
+            request_completed.set(true);
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            loading::run(
+                &mut terminal,
+                &session,
+                "Загрузка записей",
+                &mut read_event,
+                request,
+            ),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+    }
+
+    #[tokio::test]
+    async fn loading_checks_queued_keys_before_leaving_a_finished_request() {
+        let client = Client::new("http://127.0.0.1/").unwrap();
+        let session = Session {
+            client: &client,
+            id: "sess",
+            rows_limit: 10,
+            connection: "",
+            pipe: None,
+            job: Cell::new(None),
+            notice: RefCell::new(None),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(70, 8)).unwrap();
+        let request_completed = Cell::new(false);
+        let request = async { request_completed.set(true) };
+        let mut keys = [key_event(KeyCode::Char('q')), key_event(KeyCode::Enter)].into_iter();
+        let mut read_event = |_| Ok(request_completed.get().then(|| keys.next()).flatten());
+
+        let result = loading::run(
+            &mut terminal,
+            &session,
+            "Загрузка записей",
+            &mut read_event,
+            request,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(result, Outcome::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn loading_cancel_deletes_the_job_after_a_ping_error() {
+        let (navigation, _, requests) = record_navigation_with_loading_input(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                r#"<Response><ViewData Job="17" NextPingTimeout="0"/></Response>"#,
+                "<Response><Done/></Response>",
+                "<Response><Done/></Response>",
+            ],
+            [],
+            false,
+            None,
+            Some((
+                "ViewDataJobPing",
+                vec![key_event(KeyCode::Esc), key_event(KeyCode::Enter)],
+            )),
+        )
+        .await;
+
+        assert!(requests.iter().any(|(request, _)| {
+            request.contains(r#"<ViewDataJobDelete SessionID="sess" Job="17""#)
+        }));
+        assert!(matches!(navigation, Ok(Navigation::Back)));
+    }
+
+    #[tokio::test]
+    async fn loading_failed_delete_keeps_existing_records_visible() {
+        let (_, output, requests) = record_navigation_with_loading_input(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                REFERENCE_SOURCE[2],
+                r#"<Response><CountCancelable Job="23" NextPingTimeout="0"/></Response>"#,
+                r#"<Response><CountCancelable Job="23" NextPingTimeout="250"/></Response>"#,
+                "<Response><ViewData/></Response>",
+            ],
+            [key_event(KeyCode::Char('n'))],
+            false,
+            None,
+            Some((
+                "ViewDataCountJobPing",
+                vec![key_event(KeyCode::Esc), key_event(KeyCode::Enter)],
+            )),
+        )
+        .await;
+
+        assert!(
+            requests[5]
+                .0
+                .contains(r#"<ViewDataJobDelete SessionID="sess" Job="23""#)
+        );
+        assert!(output.contains("Link text"), "{output}");
+        assert!(
+            output.contains("Не удалось удалить серверное задание 23"),
+            "{output}"
+        );
+    }
+
+    #[tokio::test]
     async fn record_count_uses_the_view_filter() {
         let count = KeyCode::Char('n');
         let empty_rows = "<Response><ViewData/></Response>";
@@ -3094,13 +3394,30 @@ mod tests {
         filter_from_class: bool,
         startup: Option<InitialView<'_>>,
     ) -> (io::Result<Navigation>, String, Vec<(String, Duration)>) {
+        record_navigation_with_loading_input(responses, input, filter_from_class, startup, None)
+            .await
+    }
+
+    async fn record_navigation_with_loading_input<'a>(
+        responses: impl IntoIterator<Item = &'a str>,
+        input: impl IntoIterator<Item = Event>,
+        filter_from_class: bool,
+        startup: Option<InitialView<'_>>,
+        loading_input: Option<(&str, Vec<Event>)>,
+    ) -> (io::Result<Navigation>, String, Vec<(String, Duration)>) {
         use std::{
             io::{BufRead, BufReader, Read},
             net::{TcpListener, TcpStream},
+            sync::mpsc,
             thread,
             time::Instant,
         };
 
+        let (trigger, mut loading_keys) = match loading_input {
+            Some((trigger, keys)) => (Some(trigger.to_owned()), keys.into_iter()),
+            None => (None, Vec::new().into_iter()),
+        };
+        let (loading_ready, ready) = mpsc::channel();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let client = Client::new(format!("http://{address}/")).unwrap();
@@ -3133,10 +3450,11 @@ mod tests {
                 }
                 let mut request = vec![0; content_length];
                 reader.read_exact(&mut request).unwrap();
-                requests.push((
-                    String::from_utf8(request).unwrap(),
-                    response_started.elapsed(),
-                ));
+                let request = String::from_utf8(request).unwrap();
+                if trigger.as_ref().is_some_and(|tag| request.contains(tag)) {
+                    let _ = loading_ready.send(());
+                }
+                requests.push((request, response_started.elapsed()));
                 response_started = Instant::now();
                 write!(
                     stream,
@@ -3153,11 +3471,18 @@ mod tests {
             rows_limit: 10,
             connection: "",
             pipe: None,
+            job: Cell::new(None),
+            notice: RefCell::new(None),
         };
         let mut terminal = Terminal::new(TestBackend::new(240, 8)).unwrap();
         let mut input = input.into_iter();
 
-        let mut read_event = |_| {
+        let mut loading_started = false;
+        let mut read_event = |timeout| {
+            if timeout == Some(Duration::ZERO) {
+                loading_started |= ready.try_recv().is_ok();
+                return Ok(loading_started.then(|| loading_keys.next()).flatten());
+            }
             input
                 .next()
                 .map(Some)

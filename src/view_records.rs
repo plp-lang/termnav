@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     io::{self, Write},
     time::Duration,
 };
@@ -98,16 +99,22 @@ pub(crate) struct InitialRecords {
     pub(crate) request: Option<RequestFilters>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RequestSession<'a> {
+    pub(crate) client: &'a Client,
+    pub(crate) id: &'a str,
+    pub(crate) job: Option<&'a Cell<Option<i32>>>,
+}
+
 pub(crate) async fn load(
-    client: &Client,
-    session_id: &str,
+    session: RequestSession<'_>,
     class_id: &str,
     view: &View,
     rows_limit: i64,
     reference: Option<ReferenceFilter<'_>>,
     filters: &FilterArgs,
 ) -> Result<InitialRecords, Error> {
-    let (columns, columns_elapsed) = load_columns(client, session_id, view).await?;
+    let (columns, columns_elapsed) = load_columns(session.client, session.id, view).await?;
     let (draft, request) = if filters.is_empty() {
         (ColumnFilters::default(), None)
     } else {
@@ -122,8 +129,7 @@ pub(crate) async fn load(
         (draft, request)
     };
     let (rows, rows_elapsed) = load_rows(
-        client,
-        session_id,
+        session,
         class_id,
         view,
         rows_limit,
@@ -157,8 +163,7 @@ pub(crate) async fn load_columns(
 }
 
 pub(crate) async fn load_rows(
-    client: &Client,
-    session_id: &str,
+    session: RequestSession<'_>,
     class_id: &str,
     view: &View,
     rows_limit: i64,
@@ -167,7 +172,7 @@ pub(crate) async fn load_rows(
 ) -> Result<(Vec<Row>, Duration), Error> {
     let (object_filter, collection_filter, class_filter) = request_filters(filter, filters);
     let request = ViewDataGetCancelable {
-        session_id,
+        session_id: session.id,
         class_id,
         view_short_name: &view.short_name,
         rows_limit: Some(rows_limit),
@@ -180,29 +185,34 @@ pub(crate) async fn load_rows(
         ..Default::default()
     };
     let (rows, elapsed) = time_request(async {
-        let mut data = client.view_data_get_cancelable(&request).await?;
-        while let Some(job) = data.job {
+        let mut data = session.client.view_data_get_cancelable(&request).await?;
+        loop {
+            if let Some(active_job) = session.job {
+                active_job.set(data.job);
+            }
+            let Some(job) = data.job else {
+                break Ok(data.row);
+            };
             wait_for_view_job(job, data.next_ping_timeout).await?;
-            data = client.view_data_job_ping(session_id, job).await?;
+            data = session.client.view_data_job_ping(session.id, job).await?;
         }
-        Ok(data.row)
     })
     .await;
     Ok((rows.map_err(Error::Rows)?, elapsed))
 }
 
 pub(crate) async fn count(
-    client: &Client,
-    session_id: &str,
+    session: RequestSession<'_>,
     class_id: &str,
     view: &View,
     filter: Option<ReferenceFilter<'_>>,
     filters: Option<&RequestFilters>,
 ) -> Result<i64, Error> {
     let (object_filter, collection_filter, class_filter) = request_filters(filter, filters);
-    let mut count = client
+    let mut count = session
+        .client
         .view_data_count_get_cancelable(&ViewDataCountGetCancelable {
-            session_id,
+            session_id: session.id,
             class_id,
             view_short_name: &view.short_name,
             object_filter,
@@ -215,12 +225,19 @@ pub(crate) async fn count(
         })
         .await
         .map_err(Error::Count)?;
-    while let Some(job) = count.job {
+    loop {
+        if let Some(active_job) = session.job {
+            active_job.set(count.job);
+        }
+        let Some(job) = count.job else {
+            break;
+        };
         wait_for_view_job(job, count.next_ping_timeout)
             .await
             .map_err(Error::Count)?;
-        count = client
-            .view_data_count_job_ping(session_id, job)
+        count = session
+            .client
+            .view_data_count_job_ping(session.id, job)
             .await
             .map_err(Error::Count)?;
     }

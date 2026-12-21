@@ -70,32 +70,49 @@ impl ExitConfirmation {
             _ => ch.to_string(),
         };
 
-        let prompt = Line::raw(format!("Повторите {shortcut} для выхода"));
-        let width = area.width.min(48);
-        let bordered = usize::from(width) >= prompt.width() + 2 && area.height >= 4;
-        let height = if bordered || usize::from(width) < prompt.width() {
-            4
-        } else {
-            2
-        };
-        let height = height.min(area.height);
-        let popup = Rect::new(
-            area.x + (area.width - width) / 2,
-            area.y + (area.height - height) / 2,
-            width,
-            height,
+        render_confirmation(
+            frame,
+            area,
+            " Выход ",
+            Line::raw(format!("Повторите {shortcut} для выхода")),
+            "Esc — отмена",
         );
-        let mut message =
-            Paragraph::new(vec![prompt, Line::raw("Esc — отмена")]).wrap(Wrap { trim: true });
-        if bordered {
-            message = message.block(
-                menu_block(Borders::ALL, BorderType::Plain)
-                    .title(Line::styled(" Выход ", Modifier::BOLD)),
-            );
-        }
-        frame.render_widget(Clear, popup);
-        frame.render_widget(message, popup);
     }
+}
+
+pub(super) fn render_confirmation(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    prompt: Line<'_>,
+    controls: &str,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let width = area.width.min(48);
+    let text_width = prompt.width().max(Line::raw(controls).width());
+    let bordered = usize::from(width) >= text_width + 2 && area.height >= 4;
+    let height = if bordered || usize::from(width) < text_width {
+        4
+    } else {
+        2
+    };
+    let height = height.min(area.height);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    let mut message = Paragraph::new(vec![prompt, Line::raw(controls)]).wrap(Wrap { trim: true });
+    if bordered {
+        message = message.block(
+            menu_block(Borders::ALL, BorderType::Plain).title(Line::styled(title, Modifier::BOLD)),
+        );
+    }
+    frame.render_widget(Clear, popup);
+    frame.render_widget(message, popup);
 }
 
 fn interrupt_key(key: KeyEvent) -> bool {

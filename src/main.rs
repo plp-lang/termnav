@@ -372,8 +372,11 @@ async fn run_mode(
                 });
             }
             let records = view_records::load(
-                client,
-                session_id,
+                view_records::RequestSession {
+                    client,
+                    id: session_id,
+                    job: None,
+                },
                 &class_id,
                 view,
                 rows_limit,
