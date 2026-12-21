@@ -5,7 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-as2mca-api = "0.4"
+as2mca-api = "0.5.0"
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.29"
 csv = "1"

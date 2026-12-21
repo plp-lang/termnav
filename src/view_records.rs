@@ -179,7 +179,15 @@ pub(crate) async fn load_rows(
             .map(UserFilter::as_borrowed),
         ..Default::default()
     };
-    let (rows, elapsed) = time_request(client.view_data_get_cancelable(&request)).await;
+    let (rows, elapsed) = time_request(async {
+        let mut data = client.view_data_get_cancelable(&request).await?;
+        while let Some(job) = data.job {
+            wait_for_view_job(job, data.next_ping_timeout).await?;
+            data = client.view_data_job_ping(session_id, job).await?;
+        }
+        Ok(data.row)
+    })
+    .await;
     Ok((rows.map_err(Error::Rows)?, elapsed))
 }
 
@@ -192,7 +200,7 @@ pub(crate) async fn count(
     filters: Option<&RequestFilters>,
 ) -> Result<i64, Error> {
     let (object_filter, collection_filter, class_filter) = request_filters(filter, filters);
-    client
+    let mut count = client
         .view_data_count_get_cancelable(&ViewDataCountGetCancelable {
             session_id,
             class_id,
@@ -206,7 +214,33 @@ pub(crate) async fn count(
             ..Default::default()
         })
         .await
-        .map_err(Error::Count)
+        .map_err(Error::Count)?;
+    while let Some(job) = count.job {
+        wait_for_view_job(job, count.next_ping_timeout)
+            .await
+            .map_err(Error::Count)?;
+        count = client
+            .view_data_count_job_ping(session_id, job)
+            .await
+            .map_err(Error::Count)?;
+    }
+    count.value.ok_or_else(|| {
+        Error::Count(ApiError::UnexpectedResponse {
+            expected: "CountCancelable with Value".into(),
+            actual: "CountCancelable without Value or Job".into(),
+        })
+    })
+}
+
+async fn wait_for_view_job(job: i32, next_ping_timeout: Option<i32>) -> Result<(), ApiError> {
+    let millis = next_ping_timeout
+        .and_then(|timeout| u64::try_from(timeout).ok())
+        .ok_or_else(|| ApiError::UnexpectedResponse {
+            expected: "non-negative NextPingTimeout".into(),
+            actual: format!("Job={job}, NextPingTimeout={next_ping_timeout:?}"),
+        })?;
+    tokio::time::sleep(Duration::from_millis(millis)).await;
+    Ok(())
 }
 
 impl ViewRecords {

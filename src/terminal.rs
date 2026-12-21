@@ -2593,6 +2593,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn view_waits_for_rows_from_a_pending_job() {
+        let (_, output, requests) = record_timed_navigation_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                r#"<Response><ViewData Job="17" NextPingTimeout="20"/></Response>"#,
+                r#"<Response><ViewData Job="17" NextPingTimeout="100"/></Response>"#,
+                REFERENCE_SOURCE[2],
+            ],
+            [],
+            false,
+            None,
+        )
+        .await;
+
+        assert!(output.contains("Link text"), "{output}");
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        for ((request, delay), millis) in requests[3..].iter().zip([20, 100]) {
+            assert!(request.contains(r#"<ViewDataJobPing SessionID="sess" Job="17""#));
+            assert!(*delay >= Duration::from_millis(millis), "{delay:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn record_count_waits_for_a_pending_job() {
+        let (_, output, requests) = record_timed_navigation_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                REFERENCE_SOURCE[2],
+                r#"<Response><CountCancelable Job="23" NextPingTimeout="20"/></Response>"#,
+                r#"<Response><CountCancelable Job="23" NextPingTimeout="100"/></Response>"#,
+                r#"<Response><CountCancelable Value="0"/></Response>"#,
+            ],
+            [key_event(KeyCode::Char('n'))],
+            false,
+            None,
+        )
+        .await;
+
+        assert!(output.contains("Количество записей: 0"), "{output}");
+        assert_eq!(requests.len(), 6, "{requests:?}");
+        for ((request, delay), millis) in requests[4..].iter().zip([20, 100]) {
+            assert!(request.contains(r#"<ViewDataCountJobPing SessionID="sess" Job="23""#));
+            assert!(*delay >= Duration::from_millis(millis), "{delay:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn record_count_uses_the_view_filter() {
         let count = KeyCode::Char('n');
         let empty_rows = "<Response><ViewData/></Response>";
@@ -2726,19 +2775,24 @@ mod tests {
 
     #[tokio::test]
     async fn record_count_displays_a_request_error() {
-        let (_, output, requests) = open_views_recording_requests(
-            REFERENCE_SOURCE
-                .into_iter()
-                .chain(["<Response><ViewData/></Response>"]),
-            [KeyCode::Char('n')].map(key_event),
-        )
-        .await;
+        for response in [
+            "<Response><ViewData/></Response>",
+            "<Response><CountCancelable/></Response>",
+            r#"<Response><CountCancelable Job="23"/></Response>"#,
+            r#"<Response><CountCancelable Job="23" NextPingTimeout="-1"/></Response>"#,
+        ] {
+            let (_, output, requests) = open_views_recording_requests(
+                REFERENCE_SOURCE.into_iter().chain([response]),
+                [key_event(KeyCode::Char('n'))],
+            )
+            .await;
 
-        assert_eq!(requests.len(), 4, "{output}");
-        assert!(
-            output.contains("Не удалось подсчитать записи представления"),
-            "{output}"
-        );
+            assert_eq!(requests.len(), 4, "{output}");
+            assert!(
+                output.contains("Не удалось подсчитать записи представления"),
+                "{output}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3025,10 +3079,26 @@ mod tests {
         filter_from_class: bool,
         startup: Option<InitialView<'_>>,
     ) -> (io::Result<Navigation>, String, Vec<String>) {
+        let (navigation, output, requests) =
+            record_timed_navigation_requests(responses, input, filter_from_class, startup).await;
+        (
+            navigation,
+            output,
+            requests.into_iter().map(|(request, _)| request).collect(),
+        )
+    }
+
+    async fn record_timed_navigation_requests<'a>(
+        responses: impl IntoIterator<Item = &'a str>,
+        input: impl IntoIterator<Item = Event>,
+        filter_from_class: bool,
+        startup: Option<InitialView<'_>>,
+    ) -> (io::Result<Navigation>, String, Vec<(String, Duration)>) {
         use std::{
             io::{BufRead, BufReader, Read},
             net::{TcpListener, TcpStream},
             thread,
+            time::Instant,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3037,6 +3107,7 @@ mod tests {
         let responses: Vec<_> = responses.into_iter().map(str::to_owned).collect();
         let server = thread::spawn(move || {
             let mut requests = Vec::new();
+            let mut response_started = Instant::now();
             for response in responses {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
@@ -3062,7 +3133,11 @@ mod tests {
                 }
                 let mut request = vec![0; content_length];
                 reader.read_exact(&mut request).unwrap();
-                requests.push(String::from_utf8(request).unwrap());
+                requests.push((
+                    String::from_utf8(request).unwrap(),
+                    response_started.elapsed(),
+                ));
+                response_started = Instant::now();
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",
