@@ -193,21 +193,20 @@ where
             .draw(|frame| {
                 let height = frame.area().height;
                 let modal = popup.is_some() || export.is_some() || exit.is_open();
-                let show_search = grid.is_ok()
-                    && details.is_none()
-                    && (position.editing_search || !position.query.is_empty());
+                let show_search = grid.is_ok() && details.is_none();
                 let search_focused = show_search && position.editing_search && !modal;
-                let search_height = match height {
-                    9.. if show_search => 3,
-                    2.. if show_search => 1,
-                    _ => u16::from(search_focused),
-                };
-                let footer_height = u16::from(height > search_height);
                 let status = if marking.is_none() && grid.is_ok() && details.is_none() {
                     export_status.as_deref().or(messages.status)
                 } else {
                     None
                 };
+                let search_height = match height {
+                    9.. if show_search => 3,
+                    2 if status.is_some() && !search_focused => 0,
+                    2.. if show_search => 1,
+                    _ => u16::from(search_focused),
+                };
+                let footer_height = u16::from(height > search_height);
                 let status_height =
                     u16::from(status.is_some() && height > search_height + footer_height);
                 let [table_area, search_area, status_area, footer] = Layout::vertical([

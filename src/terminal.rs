@@ -4029,7 +4029,7 @@ mod tests {
 
     #[test]
     fn records_show_active_marking_in_a_short_terminal() {
-        let mut terminal = Terminal::new(TestBackend::new(80, 3)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 4)).unwrap();
         let data = selection_records(1);
         let result = records::browse(
             &mut terminal,
@@ -4237,6 +4237,18 @@ mod tests {
     }
 
     #[test]
+    fn records_search_stays_visible_without_a_query() {
+        use KeyCode::{Char, Esc};
+        let data = selection_records(1);
+
+        for keys in [vec![Esc], vec![Char('/'), Char('x'), Esc, Esc]] {
+            let (_, _, terminal) = browse_selection(&data, keys.into_iter().map(key_event));
+
+            assert_eq!(terminal.backend().buffer()[(1, 8)].symbol(), "/");
+        }
+    }
+
+    #[test]
     fn records_search_filters_visible_cells_and_preserves_source_row_identity() {
         use KeyCode::{Backspace, Char, Enter, Esc};
 
@@ -4365,7 +4377,7 @@ mod tests {
         records::Position,
         Terminal<TestBackend>,
     ) {
-        let mut terminal = Terminal::new(TestBackend::new(100, 8)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 11)).unwrap();
         let mut position = records::Position::default();
         let mut events = events.into_iter();
         let action = records::browse(
