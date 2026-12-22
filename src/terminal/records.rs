@@ -806,6 +806,10 @@ impl Grid {
         position.first_column = self.first_column;
     }
 
+    pub(super) fn scale_column_width(&mut self, column: usize, factor: u16) {
+        self.widths[column] = self.widths[column].saturating_mul(factor);
+    }
+
     pub(super) fn selected_width(&self, width: u16) -> u16 {
         self.widths[self.column].min(width)
     }

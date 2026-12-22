@@ -743,6 +743,7 @@ impl<'a> Editor<'a> {
         self.position.row = self.row;
         self.position.column = self.cell;
         let mut grid = Grid::new(&headers, &rows, &self.position);
+        grid.scale_column_width(FIRST_VALUE, 2);
         if let Mode::Text { cursor, .. } = self.mode {
             let value = &mut rows[self.row][self.cell];
             *value = cursor_text(value, cursor, grid.selected_width(area.width));
@@ -1077,6 +1078,8 @@ mod tests {
             positions.windows(2).all(|pair| pair[0] < pair[1]),
             "{header}"
         );
+        let value_header = &header[positions[FIRST_VALUE]..positions[FIRST_VALUE + 1]];
+        assert_eq!(value_header.chars().count(), 17, "{header}");
         let grid_row = row(terminal.backend(), 2);
         for text in [
             "C_1",
