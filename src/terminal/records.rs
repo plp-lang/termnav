@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use caseless::default_case_fold_str;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame, Terminal,
@@ -19,7 +20,7 @@ use super::{
     data_block, data_title,
     exit_confirmation::{ExitConfirmation, KeyAction},
     export_dialog, filter, help, info, interrupted, menu_border_type, move_selection, named_title,
-    pipe, refresh_key, render_footer, render_scrolling_cell,
+    pipe, refresh_key, render_footer, render_list_search, render_scrolling_cell, search_key,
 };
 use crate::{
     names::single_line,
@@ -55,6 +56,8 @@ pub(super) struct Position {
     pub(super) column: usize,
     first_column: usize,
     selection: Selection,
+    query: String,
+    editing_search: bool,
 }
 
 impl Position {
@@ -110,7 +113,7 @@ impl Selection {
 
     fn focused_index(&self, grid: &Grid) -> Option<usize> {
         match self.focus {
-            Focus::Rows => grid.state.selected(),
+            Focus::Rows => grid.selected_source_row(),
             Focus::Headers => Some(grid.column),
         }
     }
@@ -169,10 +172,11 @@ where
 {
     let received_rows = records.map_or(0, |records| records.rows.len());
     let mut grid = records.map(|records| {
-        (
-            records,
-            Grid::new(&records.headers, &records.rows, position),
-        )
+        let mut grid = Grid::new(&records.headers, &records.rows, position);
+        if !position.query.is_empty() {
+            grid.apply_search(records, &position.query, position.row, position.offset);
+        }
+        (records, grid)
     });
     let mut popup = messages.count.map(help::Popup::count);
     let mut details: Option<info::Table> = None;
@@ -187,22 +191,35 @@ where
         let mut next_target = None;
         terminal
             .draw(|frame| {
+                let height = frame.area().height;
+                let modal = popup.is_some() || export.is_some() || exit.is_open();
+                let show_search = grid.is_ok()
+                    && details.is_none()
+                    && (position.editing_search || !position.query.is_empty());
+                let search_focused = show_search && position.editing_search && !modal;
+                let search_height = match height {
+                    9.. if show_search => 3,
+                    2.. if show_search => 1,
+                    _ => u16::from(search_focused),
+                };
+                let footer_height = u16::from(height > search_height);
                 let status = if marking.is_none() && grid.is_ok() && details.is_none() {
                     export_status.as_deref().or(messages.status)
                 } else {
                     None
                 };
-                let status_height = u16::from(status.is_some() && frame.area().height > 1);
-                let [table_area, status_area, footer] = Layout::vertical([
+                let status_height =
+                    u16::from(status.is_some() && height > search_height + footer_height);
+                let [table_area, search_area, status_area, footer] = Layout::vertical([
                     Constraint::Fill(1),
+                    Constraint::Length(search_height),
                     Constraint::Length(status_height),
-                    Constraint::Length(1),
+                    Constraint::Length(footer_height),
                 ])
                 .areas(frame.area());
                 let has_grid = details.is_some()
                     || grid.as_ref().is_ok_and(|(_, grid)| !grid.widths.is_empty());
-                let modal = popup.is_some() || export.is_some() || exit.is_open();
-                let border_type = menu_border_type(!modal);
+                let border_type = menu_border_type(!modal && !search_focused);
                 let (mut block, borders) =
                     data_block(table_area, 1 + u16::from(has_grid), border_type);
                 let marking_label = marking.map(|action| match action {
@@ -229,12 +246,19 @@ where
                 }
                 let body = block.inner(table_area);
                 frame.render_widget(block, table_area);
+                let empty_message = |default| {
+                    if position.query.is_empty() {
+                        default
+                    } else {
+                        "Ничего не найдено"
+                    }
+                };
                 match (&mut details, &mut grid) {
                     (Some(details), _) => {
                         next_target = details.render(frame, body, scroll_target, scroll_step);
                     }
                     (_, Ok((_, grid))) if grid.widths.is_empty() => {
-                        frame.render_widget(Paragraph::new("Нет колонок"), body);
+                        frame.render_widget(Paragraph::new(empty_message("Нет колонок")), body);
                     }
                     (_, Ok((records, grid))) => {
                         let (offset, first_column) = (grid.state.offset(), grid.first_column);
@@ -250,9 +274,9 @@ where
                             *grid.state.offset_mut() = offset;
                             grid.first_column = first_column;
                         }
-                        if records.rows.is_empty() {
+                        if grid.row_count(records.rows.len()) == 0 {
                             frame.render_widget(
-                                Paragraph::new("Нет записей"),
+                                Paragraph::new(empty_message("Нет записей")),
                                 Rect {
                                     y: body.y.saturating_add(1),
                                     height: body.height.saturating_sub(1),
@@ -267,6 +291,9 @@ where
                             body,
                         );
                     }
+                }
+                if show_search {
+                    render_list_search(frame, search_area, &position.query, search_focused);
                 }
                 if let Some(status) = status {
                     frame.render_widget(Paragraph::new(single_line(status)), status_area);
@@ -320,9 +347,10 @@ where
         if key.kind == KeyEventKind::Repeat && key.code == KeyCode::Esc {
             continue;
         }
-        if !export
-            .as_ref()
-            .is_some_and(export_dialog::Dialog::is_editing_path)
+        if !position.editing_search
+            && !export
+                .as_ref()
+                .is_some_and(export_dialog::Dialog::is_editing_path)
             && pipe::show_if_requested(messages.pipe, key, terminal, connection, &mut read_event)?
         {
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
@@ -359,7 +387,7 @@ where
             }
             continue;
         }
-        if help::Popup::opens(key) {
+        if !position.editing_search && help::Popup::opens(key) {
             marking = None;
             let page = if details.is_some() {
                 help::Page::RecordInfo
@@ -378,13 +406,60 @@ where
             }
             continue;
         }
+        if let Ok((records, grid)) = &mut grid {
+            let query_changed = match (key.code, key.modifiers) {
+                _ if !position.editing_search && search_key(key) => {
+                    position.editing_search = true;
+                    marking = None;
+                    continue;
+                }
+                (KeyCode::Esc, _) if position.editing_search || !position.query.is_empty() => {
+                    position.editing_search = false;
+                    if position.query.is_empty() {
+                        continue;
+                    }
+                    position.query.clear();
+                    true
+                }
+                (KeyCode::Enter, _) if position.editing_search => {
+                    if key.kind == KeyEventKind::Press {
+                        position.editing_search = false;
+                    }
+                    continue;
+                }
+                (KeyCode::Backspace, _) if position.editing_search => {
+                    position.query.pop().is_some()
+                }
+                (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT)
+                    if position.editing_search && !ch.is_control() =>
+                {
+                    position.query.push(ch);
+                    true
+                }
+                _ => false,
+            };
+            if query_changed {
+                grid.apply_search(records, &position.query, 0, 0);
+                marking = None;
+                scroll_target = None;
+                continue;
+            }
+            if position.editing_search
+                && !refresh_key(key)
+                && !matches!(
+                    key.code,
+                    KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+                )
+            {
+                continue;
+            }
+        }
         if info::opens(key)
             && let Ok((records, grid)) = &grid
             && (!records.columns.is_empty() || grid.state.selected().is_some())
         {
             let items = grid
-                .state
-                .selected()
+                .selected_source_row()
                 .map(|row| records.rows[row].items.as_slice())
                 .unwrap_or_default();
             details = Some(info::record(&records.columns, items)?);
@@ -404,7 +479,7 @@ where
             {
                 grid.save_position(position);
                 return Ok(Action::Filter {
-                    row: grid.state.selected(),
+                    row: grid.selected_source_row(),
                     column: grid.column,
                 });
             }
@@ -419,7 +494,7 @@ where
                     && key.modifiers == KeyModifiers::NONE
                     && position.selection.focus == Focus::Rows
                     && let Ok((records, grid)) = &grid
-                    && let Some(row) = grid.state.selected() =>
+                    && let Some(row) = grid.selected_source_row() =>
             {
                 if let Some((class_id, filter)) = records.reference_at(row, grid.column) {
                     grid.save_position(position);
@@ -469,7 +544,7 @@ where
                                     || matches!(code, KeyCode::Left | KeyCode::Right)) =>
                         {
                             let previous = selection.focused_index(grid);
-                            grid.move_selection(code, records.rows.len());
+                            grid.move_selection(code, grid.row_count(records.rows.len()));
                             if let Some(index) = selection.focused_index(grid)
                                 && Some(index) != previous
                             {
@@ -498,6 +573,7 @@ pub(super) struct Grid {
     pub(super) state: TableState,
     first_column: usize,
     column: usize,
+    matching_rows: Option<Vec<usize>>,
 }
 
 impl Grid {
@@ -524,7 +600,45 @@ impl Grid {
                 .with_offset(position.offset.min(row)),
             first_column: position.first_column.min(column),
             column,
+            matching_rows: None,
         }
+    }
+
+    fn apply_search(&mut self, records: &ViewRecords, query: &str, row: usize, offset: usize) {
+        self.matching_rows = (!query.is_empty()).then(|| {
+            let query = default_case_fold_str(query);
+            records
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, record)| {
+                    record
+                        .cells
+                        .iter()
+                        .any(|cell| default_case_fold_str(&single_line(cell)).contains(&query))
+                })
+                .map(|(index, _)| index)
+                .collect()
+        });
+        let count = self.row_count(records.rows.len());
+        let row = row.min(count.saturating_sub(1));
+        self.state = TableState::new()
+            .with_selected((count > 0).then_some(row))
+            .with_offset(offset.min(row));
+    }
+
+    fn row_count(&self, source_count: usize) -> usize {
+        self.matching_rows.as_ref().map_or(source_count, Vec::len)
+    }
+
+    fn source_row(&self, index: usize) -> usize {
+        self.matching_rows
+            .as_ref()
+            .map_or(index, |rows| rows[index])
+    }
+
+    fn selected_source_row(&self) -> Option<usize> {
+        self.state.selected().map(|index| self.source_row(index))
     }
 
     pub(super) fn position(&self) -> Position {
@@ -633,8 +747,19 @@ impl Grid {
             })
             .collect();
         let header_focus = selection.is_some_and(|selection| selection.focus == Focus::Headers);
-        let row_is_marked =
-            |index| selection.is_some_and(|selection| selection.rows.contains(&index));
+        let widths = self.visible_widths(body.width, &numbered_headers);
+        let columns = self.first_column..self.first_column + widths.len();
+        let focus = self.column - self.first_column;
+        let visible_rows = usize::from(body.height.saturating_sub(1));
+        let row = self.state.selected();
+        let mut offset = self.state.offset();
+        if let Some(row) = row.filter(|_| visible_rows > 0) {
+            offset = offset.min(row).max((row + 1).saturating_sub(visible_rows));
+            *self.state.offset_mut() = offset;
+        }
+        let row_is_marked = |index| {
+            selection.is_some_and(|selection| selection.rows.contains(&self.source_row(index)))
+        };
         let row_style = |index| {
             if row_is_marked(index) {
                 MARKED_STYLE
@@ -642,21 +767,11 @@ impl Grid {
                 Style::default()
             }
         };
-        let widths = self.visible_widths(body.width, &numbered_headers);
-        let columns = self.first_column..self.first_column + widths.len();
-        let focus = self.column - self.first_column;
-        let visible_rows = usize::from(body.height.saturating_sub(1));
-        let row = self.state.selected();
         let focused_cell_style = if row.is_some_and(row_is_marked) {
             SELECTED_MARKED_CELL_STYLE
         } else {
             SELECTED_CELL_STYLE
         };
-        let mut offset = self.state.offset();
-        if let Some(row) = row.filter(|_| visible_rows > 0) {
-            offset = offset.min(row).max((row + 1).saturating_sub(visible_rows));
-            *self.state.offset_mut() = offset;
-        }
         let header = columns.clone().map(|index| {
             let focused = header_focus && index == self.column;
             let (text, style) = match (numbered_headers.get(&index), focused) {
@@ -667,19 +782,17 @@ impl Grid {
             };
             Cell::new(text).style(style)
         });
-        let visible =
-            rows.iter()
-                .enumerate()
-                .skip(offset)
-                .take(visible_rows)
-                .map(|(index, row)| {
-                    Row::new(
-                        row.as_ref()[columns.clone()]
-                            .iter()
-                            .map(|cell| single_line(cell)),
-                    )
-                    .style(row_style(index))
-                });
+        let visible = (offset..self.row_count(rows.len()))
+            .take(visible_rows)
+            .map(|index| {
+                let row = &rows[self.source_row(index)];
+                Row::new(
+                    row.as_ref()[columns.clone()]
+                        .iter()
+                        .map(|cell| single_line(cell)),
+                )
+                .style(row_style(index))
+            });
         let table = Table::new(visible, widths.iter().copied().map(Constraint::Length))
             .header(Row::new(header).style(Style::new().add_modifier(Modifier::BOLD)))
             .row_highlight_style(GRID_AXIS_STYLE)
@@ -701,7 +814,9 @@ impl Grid {
         let row = row?;
         let line = line? as u16;
         let cell_width = widths[focus];
-        let value = Span::raw(single_line(&rows[row].as_ref()[self.column]));
+        let value = Span::raw(single_line(
+            &rows[self.source_row(row)].as_ref()[self.column],
+        ));
         if value.width() <= usize::from(cell_width) {
             return None;
         }

@@ -1745,9 +1745,7 @@ where
             continue;
         }
         match (key.code, key.modifiers) {
-            (KeyCode::Char('/' | '.'), KeyModifiers::NONE | KeyModifiers::SHIFT)
-                if !list.editing =>
-            {
+            _ if !list.editing && search_key(key) => {
                 list.editing = true;
                 continue;
             }
@@ -1854,6 +1852,16 @@ fn q_key(key: KeyEvent) -> bool {
                 KeyCode::Char('Q' | 'Й'),
                 KeyModifiers::NONE | KeyModifiers::SHIFT
             )
+    )
+}
+
+fn search_key(key: KeyEvent) -> bool {
+    matches!(
+        (key.code, key.modifiers),
+        (
+            KeyCode::Char('/' | '.'),
+            KeyModifiers::NONE | KeyModifiers::SHIFT
+        )
     )
 }
 
@@ -4229,6 +4237,100 @@ mod tests {
     }
 
     #[test]
+    fn records_search_filters_visible_cells_and_preserves_source_row_identity() {
+        use KeyCode::{Backspace, Char, Enter, Esc};
+
+        let mut data = selection_records(2);
+        data.rows[0].items = quick_xml::de::from_str::<as2mca_api::responses::Row>(
+            r#"<Row><RowItem ColumnName="REF3" Value="ТЕСТ!"/></Row>"#,
+        )
+        .unwrap()
+        .row_item;
+        data.rows[1].cells[0] = "Selected record".into();
+        data.rows[1].cells[2] = "Длинное значение за границей: Тест".into();
+
+        let query = [Char('.'), Char('т'), Char('Е'), Char('с'), Char('т')];
+        let (action, _, terminal) = browse_selection(
+            &data,
+            query
+                .into_iter()
+                .chain([Char('!'), Enter, Char('f')])
+                .map(key_event),
+        );
+        assert!(matches!(action, records::Action::Filter { row: None, .. }));
+        assert!(terminal_text(&terminal).contains("Ничего не найдено"));
+
+        let (action, _, terminal) = browse_selection(
+            &data,
+            query
+                .into_iter()
+                .chain([Char('!'), Backspace, Enter, Char('f')])
+                .map(key_event),
+        );
+        assert!(matches!(
+            action,
+            records::Action::Filter { row: Some(1), .. }
+        ));
+        let output = terminal_text(&terminal);
+        assert!(output.contains("Selected record"), "{output}");
+        assert!(!output.contains("three"), "{output}");
+
+        let (_, _, terminal) = browse_selection(
+            &data,
+            query
+                .into_iter()
+                .chain([Enter, Esc, Char('f')])
+                .map(key_event),
+        );
+        assert!(terminal_text(&terminal).contains("three"));
+    }
+
+    #[test]
+    fn records_search_ignores_unicode_case_variants() {
+        use KeyCode::{Char, Enter};
+        let mut data = selection_records(2);
+        data.rows[1].cells[2] = "ΟΣ".into();
+
+        let (action, _, _) = browse_selection(
+            &data,
+            [Char('/'), Char('Σ'), Enter, Char('f')].map(key_event),
+        );
+
+        assert!(matches!(
+            action,
+            records::Action::Filter { row: Some(1), .. }
+        ));
+    }
+
+    #[test]
+    fn records_search_cancel_without_typing_preserves_the_selected_row() {
+        use KeyCode::{Char, Down, Esc};
+        let data = selection_records(2);
+        let (action, _, _) =
+            browse_selection(&data, [Down, Char('/'), Esc, Char('f')].map(key_event));
+
+        assert!(matches!(
+            action,
+            records::Action::Filter { row: Some(1), .. }
+        ));
+    }
+
+    #[test]
+    fn records_search_shows_no_matches_for_empty_tables() {
+        use KeyCode::{Char, Enter};
+        let mut no_columns = selection_records(0);
+        no_columns.headers.clear();
+        for data in [selection_records(0), no_columns] {
+            let (_, _, terminal) = browse_selection(
+                &data,
+                [Char('/'), Char('x'), Enter, Char('f')].map(key_event),
+            );
+
+            assert!(terminal_text(&terminal).contains("Ничего не найдено"));
+        }
+    }
+
+    #[test]
     fn records_do_not_mark_missing_rows() {
         use KeyCode::{Char, Down, Esc};
         let data = selection_records(0);
@@ -5387,6 +5489,7 @@ mod tests {
             assert!(!text.contains("Tab — Переключить режим"), "{text}");
         }
 
+        let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
         let empty = ViewRecords {
             columns: Vec::new(),
             headers: vec!["ID".into()],
@@ -5413,7 +5516,8 @@ mod tests {
             );
             assert!(text.contains("i — Инспектор колонок"), "{text}");
             assert!(text.contains("Esc или q — Снять все отметки"), "{text}");
-            assert!(!text.contains("Backspace"), "{text}");
+            assert!(text.contains("/ или . — Поиск по видимым полям"), "{text}");
+            assert!(text.contains("Backspace"), "{text}");
             assert!(!text.contains("1–9"), "{text}");
         }
     }
