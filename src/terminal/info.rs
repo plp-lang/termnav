@@ -107,7 +107,7 @@ pub(super) struct Table {
 }
 
 impl Table {
-    fn new(headers: Vec<&'static str>, rows: Vec<Vec<String>>) -> Self {
+    pub(super) fn new(headers: Vec<&'static str>, rows: Vec<Vec<String>>) -> Self {
         let grid = Grid::new(&headers, &rows, &Position::default());
         Self {
             headers,
@@ -128,6 +128,10 @@ impl Table {
 
     pub(super) fn move_selection(&mut self, key: KeyCode) {
         self.grid.move_selection(key, self.rows.len());
+    }
+
+    pub(super) fn row_count(&self) -> usize {
+        self.rows.len()
     }
 
     pub(super) fn state(&self) -> &TableState {

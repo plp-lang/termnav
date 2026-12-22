@@ -33,6 +33,16 @@ pub(crate) struct ViewRecord {
     pub(crate) items: Vec<RowItem>,
 }
 
+impl ViewRecord {
+    pub(crate) fn system_field(&self, name: &str) -> Option<&str> {
+        self.items
+            .iter()
+            .rfind(|item| item.column_name == name)
+            .map(|item| item.value.trim())
+            .filter(|value| !value.is_empty())
+    }
+}
+
 impl AsRef<[String]> for ViewRecord {
     fn as_ref(&self) -> &[String] {
         &self.cells

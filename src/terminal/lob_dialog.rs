@@ -78,15 +78,12 @@ pub(super) struct Dialog {
 impl Dialog {
     pub(super) fn new(kind: Kind, column: &Column, row: &ViewRecord) -> Result<Self, &'static str> {
         let [id, class] = SYSTEM_COLUMNS;
-        let field = |name| {
-            row.items
-                .iter()
-                .rfind(|item| item.column_name == name)
-                .map(|item| item.value.trim())
-                .filter(|value| !value.is_empty())
-        };
-        let object_id = field(id).ok_or("В записи отсутствует ID объекта")?;
-        let class_id = field(class).ok_or("В записи отсутствует CLASS_ID объекта")?;
+        let object_id = row
+            .system_field(id)
+            .ok_or("В записи отсутствует ID объекта")?;
+        let class_id = row
+            .system_field(class)
+            .ok_or("В записи отсутствует CLASS_ID объекта")?;
         let qual = column.qual.trim();
         if qual.is_empty() {
             return Err("В колонке отсутствует Qual");

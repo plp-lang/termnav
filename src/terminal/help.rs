@@ -83,6 +83,7 @@ pub(super) enum Page {
     Views,
     Records,
     RecordInfo,
+    History,
     Filter,
 }
 
@@ -145,6 +146,8 @@ impl Page {
                 "f — Фильтр по колонкам",
                 "e — Экспортировать записи",
                 "n — Количество записей",
+                "s — История состояний выбранной записи",
+                "v — История значения выбранной ячейки",
                 "/ или . — Поиск по видимым полям загруженных записей",
                 "Backspace — Удалить символ в запросе",
                 "Enter (в поиске) — Перевести фокус на таблицу",
@@ -154,6 +157,10 @@ impl Page {
             ]],
             Self::RecordInfo => &[&[
                 "i, Esc или q — Закрыть инспектор",
+                "↑/↓ — Прокрутка строк · ←/→ — Прокрутка колонок",
+            ]],
+            Self::History => &[&[
+                "Esc или q — Закрыть историю",
                 "↑/↓ — Прокрутка строк · ←/→ — Прокрутка колонок",
             ]],
             Self::Filter => &[&[
@@ -171,8 +178,8 @@ impl Page {
                 "Esc или q (в таблице) — Выйти без применения",
             ]],
         };
-        let refresh =
-            (!matches!(self, Self::RecordInfo | Self::Filter)).then_some("r - Обновить данные");
+        let refresh = (!matches!(self, Self::RecordInfo | Self::History | Self::Filter))
+            .then_some("r - Обновить данные");
         sections
             .iter()
             .copied()

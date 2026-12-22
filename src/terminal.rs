@@ -50,6 +50,7 @@ mod export_dialog;
 mod filter;
 mod filter_command;
 mod help;
+mod history;
 mod info;
 mod loading;
 mod lob_dialog;
@@ -756,21 +757,25 @@ where
             }
         }
         let mut count_message: Option<String> = None;
+        let mut history_screen = None;
+        let mut history_error: Option<String> = None;
         loop {
             if let Some(notice) = session.notice.take() {
                 error = Some(notice);
             }
             let result = data.as_ref().ok_or(error.as_deref().unwrap_or_default());
+            let history_status = history_error.take();
             let action = records::browse(
                 terminal,
                 [&view_short_name, &view_name],
                 result,
                 records::Messages {
-                    status: error.as_deref(),
+                    status: history_status.as_deref().or(error.as_deref()),
                     count: count_message.take().as_deref(),
                     elapsed,
                     filtered: request.is_some(),
                     pipe: session.pipe,
+                    history: history_screen.take(),
                 },
                 &mut position,
                 session.connection,
@@ -883,6 +888,28 @@ where
                         Outcome::Cancelled => continue,
                     };
                     count_message = Some(message);
+                }
+                records::Action::LoadHistory(request) => {
+                    match loading::run(
+                        terminal,
+                        session,
+                        "Загрузка истории",
+                        read_event,
+                        request.load(session.client, session.id),
+                    )
+                    .await?
+                    {
+                        Outcome::Completed(Ok(screen)) => history_screen = Some(screen),
+                        Outcome::Completed(Err(load_error)) => {
+                            history_error = Some(
+                                names::single_line(&format!(
+                                    "Не удалось загрузить историю: {load_error}"
+                                ))
+                                .into_owned(),
+                            );
+                        }
+                        Outcome::Cancelled => {}
+                    }
                 }
                 records::Action::LoadExport(limit) => {
                     let Some(records) = data.as_ref() else {
@@ -1986,6 +2013,134 @@ mod tests {
             properties: None,
             group_id: None,
         }
+    }
+
+    const HISTORY_SOURCE: [&str; 3] = [
+        r#"<Response><Views><View ID="42" ShortName="DETAIL" Name="Детали" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/></Views></Response>"#,
+        concat!(
+            "<Response><Columns>",
+            r#"<Column Name="First" Width="12" Align="2" Position="1" Qual="FIRST" Alias="C_FIRST" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>"#,
+            r#"<Column Name="Hidden" Width="7" Align="1" Position="2" Qual="SECRET" Alias="C_SECRET" Base="STRING" IsSizeable="1" IsInvisible="2" AbilityPerformOperation="false"/>"#,
+            r#"<Column Name="Second" Width="12" Align="2" Position="3" Qual="SECOND" Alias="C_SECOND" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>"#,
+            "</Columns></Response>",
+        ),
+        concat!(
+            "<Response><ViewData>",
+            r#"<Row><RowItem ColumnName="ID" Value="17"/><RowItem ColumnName="CLASS_ID" Value="ACCOUNT"/><RowItem ColumnName="C_1" Value="Other"/></Row>"#,
+            r#"<Row><RowItem ColumnName="ID" Value="42"/><RowItem ColumnName="CLASS_ID" Value="SUBCLASS"/><RowItem ColumnName="C_1" Value="Pick"/><RowItem ColumnName="C_2" Value="Current value"/></Row>"#,
+            "</ViewData></Response>",
+        ),
+    ];
+
+    #[tokio::test]
+    async fn state_history_shortcuts_load_the_selected_object() {
+        for (letter, modifiers) in [
+            ('s', KeyModifiers::NONE),
+            ('S', KeyModifiers::SHIFT),
+            ('ы', KeyModifiers::NONE),
+            ('Ы', KeyModifiers::SHIFT),
+        ] {
+            let (_, output, requests) = open_views_recording_requests(
+                HISTORY_SOURCE.into_iter().chain([
+                    r#"<Response><StatesHistory><StatesHistoryItem Time="01/01/2026 00:00:00" StateName="Previous state" UserName="Operator" UserID="123"/></StatesHistory></Response>"#,
+                ]),
+                [
+                    key_event(KeyCode::Down),
+                    Event::Key(event::KeyEvent::new(KeyCode::Char(letter), modifiers)),
+                ],
+            )
+            .await;
+
+            assert_eq!(requests.len(), 4, "Shortcut {letter}: {output}");
+            assert!(requests[3].contains("<ObjectStatesHistoryGet"));
+            assert!(requests[3].contains(r#"ObjectID="42""#));
+            assert!(requests[3].contains(r#"ClassID="SUBCLASS""#));
+            assert!(output.contains("История состояний"), "{output}");
+            assert!(output.contains("Previous state"), "{output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn value_history_uses_the_filtered_row_and_visible_column_after_returning() {
+        for (letter, modifiers) in [
+            ('v', KeyModifiers::NONE),
+            ('V', KeyModifiers::SHIFT),
+            ('м', KeyModifiers::NONE),
+            ('М', KeyModifiers::SHIFT),
+        ] {
+            let shortcut = Event::Key(event::KeyEvent::new(KeyCode::Char(letter), modifiers));
+            let (_, output, requests) = open_views_recording_requests(
+                HISTORY_SOURCE.into_iter().chain([
+                    "<Response><ValuesHistory/></Response>",
+                    r#"<Response><ValuesHistory><ValuesHistoryItem Time="01/01/2026 00:00:00" Value="Previous value" UserName="Operator" UserID="123"/></ValuesHistory></Response>"#,
+                ]),
+                [
+                    key_event(KeyCode::Char('/')),
+                    key_event(KeyCode::Char('P')),
+                    key_event(KeyCode::Enter),
+                    key_event(KeyCode::Right),
+                    shortcut.clone(),
+                    key_event(KeyCode::Char('q')),
+                    shortcut,
+                ],
+            )
+            .await;
+
+            assert_eq!(requests.len(), 5, "Shortcut {letter}: {output}");
+            assert!(requests[3].contains("<ObjectValuesHistoryGet"));
+            assert!(requests[3].contains(r#"ObjectID="42""#));
+            assert!(requests[3].contains(r#"ClassID="SUBCLASS""#));
+            assert!(requests[3].contains(r#"Qual="SECOND""#));
+            assert_eq!(requests[4], requests[3]);
+            assert!(output.contains("История значения: Second"), "{output}");
+            assert!(output.contains("Previous value"), "{output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_history_displays_an_explicit_message() {
+        let (_, output, _) = open_views_recording_requests(
+            HISTORY_SOURCE
+                .into_iter()
+                .chain(["<Response><StatesHistory/></Response>"]),
+            [key_event(KeyCode::Char('s'))],
+        )
+        .await;
+
+        assert!(output.contains("История пуста"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn history_with_invalid_object_id_does_not_send_a_request() {
+        let rows = HISTORY_SOURCE[2].replace(r#"Value="17""#, r#"Value="?""#);
+        let (_, output, requests) = open_views_recording_requests(
+            [HISTORY_SOURCE[0], HISTORY_SOURCE[1], rows.as_str()],
+            [key_event(KeyCode::Char('s'))],
+        )
+        .await;
+
+        assert_eq!(requests.len(), 3, "{output}");
+        assert!(output.contains("Некорректный ID объекта"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn successful_history_retry_does_not_leave_a_stale_error() {
+        let (_, output, requests) = open_views_recording_requests(
+            HISTORY_SOURCE.into_iter().chain([
+                "<Response><ValuesHistory/></Response>",
+                "<Response><StatesHistory/></Response>",
+            ]),
+            [
+                key_event(KeyCode::Char('s')),
+                key_event(KeyCode::Char('s')),
+                key_event(KeyCode::Esc),
+            ],
+        )
+        .await;
+
+        assert_eq!(requests.len(), 5, "{output}");
+        assert!(output.contains("DETAIL"), "{output}");
+        assert!(!output.contains("Не удалось загрузить историю"), "{output}");
     }
 
     #[tokio::test]
