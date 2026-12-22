@@ -6,10 +6,10 @@ use ratatui::{
     layout::Rect,
     style::Style,
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    widgets::{Clear, Paragraph},
 };
 
-use super::{back_key, count_key, menu_block, refresh_key};
+use super::{back_key, count_key, popup_block, refresh_key};
 use crate::names::single_line;
 
 #[derive(Default)]
@@ -337,18 +337,7 @@ impl<'a> Popup<'a> {
         )
         .scroll((0, self.horizontal));
         if bordered {
-            let mut block = if matches!(self.content, Content::Shortcuts(_)) {
-                menu_block(Borders::ALL, BorderType::Thick)
-            } else {
-                Block::bordered()
-            }
-            .title(title);
-            if max_horizontal > 0 {
-                block = block.title_bottom(" ←/→ — прокрутка команд ");
-            } else if max_scroll > 0 {
-                block = block.title_bottom(" ↑/↓ — прокрутка ");
-            }
-            frame.render_widget(paragraph.block(block), popup);
+            frame.render_widget(paragraph.block(popup_block().title(title)), popup);
         } else {
             frame.render_widget(paragraph, popup);
         }

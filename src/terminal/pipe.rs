@@ -12,14 +12,14 @@ use ratatui::{
     backend::Backend,
     layout::{Constraint, Layout, Rect},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph},
+    widgets::{Clear, Paragraph},
 };
 use tokio::{task::JoinHandle, time};
 
 use super::{
     SELECTION_STYLE, back_key, clip_menu_label,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    interrupted, menu_block, menu_border_type, menu_borders, render_footer, tab_line,
+    interrupted, menu_block, menu_border_type, menu_borders, popup_block, render_footer, tab_line,
     tab_separator,
 };
 use crate::names::single_line;
@@ -345,11 +345,11 @@ impl NameInput {
             width,
             height,
         );
-        let block = Block::bordered().title(" Имя pipe ");
+        let block = popup_block().title(" Имя pipe ");
         let inner = block.inner(popup);
         frame.render_widget(Clear, popup);
         frame.render_widget(block, popup);
-        let [field, hint] =
+        let [field, status] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
         let text = Line::from(vec![Span::raw(&self.name), Span::raw("▏")]);
         let scroll = text.width().saturating_sub(usize::from(field.width));
@@ -357,12 +357,14 @@ impl NameInput {
             Paragraph::new(text).scroll((0, scroll.try_into().unwrap_or(u16::MAX))),
             field,
         );
-        let hint_text = if self.opening {
-            "Ожидание остановки опроса · Esc — отмена"
+        let status_text = if self.opening {
+            Some("Ожидание остановки опроса")
         } else {
-            self.error.unwrap_or("Enter — открыть · Esc — отмена")
+            self.error
         };
-        frame.render_widget(Paragraph::new(hint_text), hint);
+        if let Some(text) = status_text {
+            frame.render_widget(Paragraph::new(text), status);
+        }
     }
 }
 

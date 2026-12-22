@@ -15,11 +15,11 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::Style,
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph, Wrap},
+    widgets::{Clear, Paragraph, Wrap},
 };
 use tempfile::NamedTempFile;
 
-use super::{SELECTION_STYLE, back_key, help, save_path};
+use super::{SELECTION_STYLE, back_key, help, popup_block, save_path};
 use crate::{
     names::single_line,
     view_records::{SYSTEM_COLUMNS, ViewRecord},
@@ -248,20 +248,19 @@ impl Dialog {
             height,
         );
         let title = format!(" {} · {} ", self.kind.name(), single_line(&self.title));
-        let block = Block::bordered().title(title);
+        let block = popup_block().title(title);
         let content = block.inner(popup);
         frame.render_widget(Clear, popup);
         frame.render_widget(block, popup);
-        let [label, path, footer] = Layout::vertical([
+        let [label, path, message] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(u16::from(self.is_editing_input())),
             Constraint::Fill(1),
         ])
         .areas(content);
-        let hint = if self.is_editing_input() {
+        if self.is_editing_input() {
             frame.render_widget(Paragraph::new("Путь сохранения:"), label);
             save_path::render(frame, path, &self.path, self.cursor, true);
-            "Enter — скачать · Esc — назад · Ctrl+U — очистить путь"
         } else {
             let choices = [(" Посмотреть ", false), (" Скачать ", true)].map(|(text, download)| {
                 Span::styled(
@@ -274,14 +273,13 @@ impl Dialog {
                 )
             });
             frame.render_widget(Paragraph::new(Line::from_iter(choices).centered()), label);
-            "←/→ — действие · Enter — выбрать · Esc — закрыть"
-        };
-        let message = self
-            .error
-            .as_deref()
-            .map(single_line)
-            .unwrap_or(Cow::Borrowed(hint));
-        frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: true }), footer);
+        }
+        if let Some(error) = &self.error {
+            frame.render_widget(
+                Paragraph::new(single_line(error)).wrap(Wrap { trim: true }),
+                message,
+            );
+        }
     }
 }
 

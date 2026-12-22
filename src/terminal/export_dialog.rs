@@ -10,11 +10,11 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph, Wrap},
+    widgets::{Clear, Paragraph, Wrap},
 };
 use tempfile::NamedTempFile;
 
-use super::{SELECTION_STYLE, save_path};
+use super::{SELECTION_STYLE, popup_block, save_path};
 use crate::{export::Format, names::single_line, view_records::ViewRecords};
 
 const FORMATS: [Format; 3] = [Format::Tsv, Format::Csv, Format::Xlsx];
@@ -295,7 +295,7 @@ impl Dialog {
             width,
             height,
         );
-        let block = Block::bordered().title(" Экспорт записей ");
+        let block = popup_block().title(" Экспорт записей ");
         let content = block.inner(popup);
         frame.render_widget(Clear, popup);
         frame.render_widget(block, popup);
@@ -304,7 +304,7 @@ impl Dialog {
         }
         if matches!(self.focus, Focus::ConfirmOverwrite(_)) {
             let reason = self.error.as_deref().unwrap_or("Файл уже существует");
-            let message = format!("{reason}\ny — перезаписать · Esc — назад\n{}", self.path);
+            let message = format!("{reason}\nПерезаписать файл?\n{}", self.path);
             frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: true }), content);
             return;
         }
@@ -372,12 +372,12 @@ impl Dialog {
             self.cursor,
             matches!(self.focus, Focus::Path),
         );
-        let hint =
-            "Tab — поле · ←/→ — формат · Enter — сохранить · Esc — отмена\nCtrl+U — очистить поле";
-        frame.render_widget(
-            Paragraph::new(self.error.as_deref().unwrap_or(hint)).wrap(Wrap { trim: true }),
-            message,
-        );
+        if let Some(error) = &self.error {
+            frame.render_widget(
+                Paragraph::new(error.as_str()).wrap(Wrap { trim: true }),
+                message,
+            );
+        }
     }
 }
 
@@ -501,6 +501,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(text.contains("y — перезаписать"), "{text}");
+        assert!(text.contains("Перезаписать файл?"), "{text}");
+        assert!(!text.contains("Esc — назад"), "{text}");
     }
 }

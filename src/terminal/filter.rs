@@ -17,7 +17,7 @@ use ratatui::{
 use super::{
     NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTION_STYLE, back_key, data_block,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    filter_command, help, interrupted, menu_block, menu_border_type, named_title, pipe,
+    filter_command, help, interrupted, menu_border_type, named_title, pipe, popup_block,
     records::{Grid, Position, ScrollTarget},
     render_footer,
 };
@@ -657,7 +657,7 @@ impl<'a> Editor<'a> {
             self.render_grid(frame, body, scroll_target, scroll_step)
         };
         if let Mode::Menu { choices, selected } = &self.mode {
-            render_menu(frame, popup_area(frame.area()), choices, *selected, focused);
+            render_menu(frame, popup_area(frame.area()), choices, *selected);
         }
         target
     }
@@ -778,7 +778,7 @@ fn popup_area(mut area: Rect) -> Rect {
     area
 }
 
-fn render_menu(frame: &mut Frame, area: Rect, choices: &[Choice], selected: usize, focused: bool) {
+fn render_menu(frame: &mut Frame, area: Rect, choices: &[Choice], selected: usize) {
     if area.is_empty() {
         return;
     }
@@ -816,7 +816,7 @@ fn render_menu(frame: &mut Frame, area: Rect, choices: &[Choice], selected: usiz
             Choice::Operator(_) => " Тип сравнения ",
             Choice::Boolean(_) => " Значение ",
         };
-        menu = menu.block(menu_block(Borders::ALL, menu_border_type(focused)).title(title));
+        menu = menu.block(popup_block().title(title));
     }
     frame.render_widget(Clear, popup);
     frame.render_widget(menu, popup);
@@ -1019,7 +1019,8 @@ mod tests {
             row.starts_with(concat!("termnav ", env!("CARGO_PKG_VERSION"))),
             "{row}"
         );
-        assert!(row.contains("Повторите Ctrl+C для выхода"), "{row}");
+        assert!(row.contains("Выйти?"), "{row}");
+        assert!(!row.contains("Ctrl+C"), "{row}");
     }
 
     #[test]

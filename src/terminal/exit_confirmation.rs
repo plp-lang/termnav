@@ -4,10 +4,10 @@ use ratatui::{
     layout::Rect,
     style::Modifier,
     text::Line,
-    widgets::{BorderType, Borders, Clear, Paragraph, Wrap},
+    widgets::{Clear, Paragraph, Wrap},
 };
 
-use super::{menu_block, q_key};
+use super::{popup_block, q_key};
 
 #[derive(Debug, Default)]
 pub(super) struct ExitConfirmation {
@@ -55,28 +55,9 @@ impl ExitConfirmation {
     }
 
     pub(super) fn render(&self, frame: &mut Frame<'_>, area: Rect) {
-        if area.is_empty() {
-            return;
+        if self.is_open() {
+            render_confirmation(frame, area, " Выход ", Line::raw("Выйти?"));
         }
-        let Some(key) = self.pending else {
-            return;
-        };
-        let KeyCode::Char(ch) = key.code else {
-            return;
-        };
-        let shortcut = match key.modifiers {
-            KeyModifiers::CONTROL => format!("Ctrl+{}", ch.to_uppercase()),
-            KeyModifiers::SHIFT => format!("Shift+{ch}"),
-            _ => ch.to_string(),
-        };
-
-        render_confirmation(
-            frame,
-            area,
-            " Выход ",
-            Line::raw(format!("Повторите {shortcut} для выхода")),
-            "Esc — отмена",
-        );
     }
 }
 
@@ -85,31 +66,28 @@ pub(super) fn render_confirmation(
     area: Rect,
     title: &str,
     prompt: Line<'_>,
-    controls: &str,
 ) {
     if area.is_empty() {
         return;
     }
     let width = area.width.min(48);
-    let text_width = prompt.width().max(Line::raw(controls).width());
-    let bordered = usize::from(width) >= text_width + 2 && area.height >= 4;
-    let height = if bordered || usize::from(width) < text_width {
-        4
+    let bordered = width >= 3 && area.height >= 3;
+    let border = if bordered { 2 } else { 0 };
+    let text_height = if prompt.width() <= usize::from(width - border) {
+        1
     } else {
         2
     };
-    let height = height.min(area.height);
+    let height = (text_height + border).min(area.height);
     let popup = Rect::new(
         area.x + (area.width - width) / 2,
         area.y + (area.height - height) / 2,
         width,
         height,
     );
-    let mut message = Paragraph::new(vec![prompt, Line::raw(controls)]).wrap(Wrap { trim: true });
+    let mut message = Paragraph::new(prompt).wrap(Wrap { trim: true });
     if bordered {
-        message = message.block(
-            menu_block(Borders::ALL, BorderType::Plain).title(Line::styled(title, Modifier::BOLD)),
-        );
+        message = message.block(popup_block().title(Line::styled(title, Modifier::BOLD)));
     }
     frame.render_widget(Clear, popup);
     frame.render_widget(message, popup);

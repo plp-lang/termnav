@@ -186,7 +186,6 @@ where
                     area,
                     " Отмена запроса ",
                     Line::raw("Отменить запрос?"),
-                    "Enter — да, Esc — продолжить",
                 );
             }
             exit.render(frame, area);

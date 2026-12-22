@@ -1091,6 +1091,10 @@ fn menu_block(borders: Borders, border_type: BorderType) -> Block<'static> {
         .border_type(border_type)
 }
 
+fn popup_block() -> Block<'static> {
+    menu_block(Borders::ALL, BorderType::Thick)
+}
+
 fn data_block(area: Rect, body_rows: u16, border_type: BorderType) -> (Block<'static>, Borders) {
     let borders = menu_borders(area, body_rows);
     let block = menu_block(borders, border_type);
@@ -3132,7 +3136,7 @@ mod tests {
             assert_eq!(requests.len(), 7, "{output}");
             assert!(requests[6].contains(r#"<ObjectFilter ObjectID="123""#));
             assert!(output.contains("Object found"), "{output}");
-            assert!(!output.contains("┌ Value"), "{output}");
+            assert!(!output.contains("┏ Value"), "{output}");
         }
     }
 
@@ -3193,7 +3197,7 @@ mod tests {
             .await;
 
             assert_eq!(requests.len(), 3, "{output}");
-            assert_eq!(output.contains("┌ Link ─"), popup_visible, "{output}");
+            assert_eq!(output.contains("┏ Link ━"), popup_visible, "{output}");
         }
     }
 
@@ -3239,7 +3243,7 @@ mod tests {
             )
             .await;
 
-            assert!(output.contains("┌ Attachment ─"), "{output}");
+            assert!(output.contains("┏ Attachment ━"), "{output}");
             assert!(output.contains(expected), "{output}");
             assert!(requests[3].contains(&format!("<{kind}Load ")));
             assert!(requests[3].contains(r#"ObjectID="86753""#));
@@ -5637,6 +5641,8 @@ mod tests {
                 lines.iter().map(|line| line.trim_end()).collect::<Vec<_>>(),
                 expected
             );
+            assert_eq!(buffer[(0, 0)].fg, Color::DarkGray);
+            assert!(!terminal_text(&terminal).contains("↑/↓"), "{buffer:?}");
             assert!(
                 terminal_text(&terminal)
                     .chars()
@@ -5753,11 +5759,13 @@ mod tests {
             });
             assert!(matches!(action, Ok(ListAction::Quit)), "{key:?}");
             assert_eq!(input.len(), 0, "{key:?}");
-            assert!(terminal_text(&terminal).contains("Повторите"), "{key:?}");
+            let text = terminal_text(&terminal);
+            assert!(text.contains("Выйти?"), "{text}");
+            assert!(!text.contains("Esc — отмена"), "{text}");
             let buffer = terminal.backend().buffer();
             assert!((0..8).any(|y| {
                 let corner = &buffer[(26, y)];
-                corner.symbol() == "┌" && corner.fg == Color::DarkGray
+                corner.symbol() == "┏" && corner.fg == Color::DarkGray
             }));
         }
     }
@@ -6138,7 +6146,9 @@ mod tests {
             },
         );
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
-        assert!(terminal_text(&terminal).contains("Ctrl+C"));
+        let text = terminal_text(&terminal);
+        assert!(text.contains("Выйти?"), "{text}");
+        assert!(!text.contains("Ctrl+C"), "{text}");
     }
 
     fn keys<const N: usize>(
