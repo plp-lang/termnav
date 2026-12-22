@@ -273,7 +273,7 @@ impl Dialog {
                     },
                 )
             });
-            frame.render_widget(Paragraph::new(Line::from_iter(choices)), label);
+            frame.render_widget(Paragraph::new(Line::from_iter(choices).centered()), label);
             "←/→ — действие · Enter — выбрать · Esc — закрыть"
         };
         let message = self
