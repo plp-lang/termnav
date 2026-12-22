@@ -920,7 +920,7 @@ mod tests {
             &columns,
             ColumnFilters::new(1),
             0,
-            Some(Condition::new(Operator::Equal, "31.02.2026")),
+            Some(Condition::new(Operator::Equal, "31/02/2026")),
         );
         editor.error = Some("Дата недействительна");
         let source = Source {
@@ -945,7 +945,7 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(screen.contains("C_1"), "{screen}");
-        assert!(screen.contains("31.02.2026"), "{screen}");
+        assert!(screen.contains("31/02/2026"), "{screen}");
         assert!(screen.contains("Дата недействительна"), "{screen}");
     }
 

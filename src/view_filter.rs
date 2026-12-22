@@ -1,5 +1,7 @@
 use as2mca_api::{
-    requests::owned::{CaseInsensitiveFilter, Filter, SimpleFilter, UserFilter},
+    requests::owned::{
+        CaseInsensitiveFilter, DateFilter, Filter, RoundFilter, SimpleFilter, UserFilter,
+    },
     responses::ColumnBase,
 };
 
@@ -160,18 +162,35 @@ impl ColumnFilters {
                 })?;
                 let column_name = format!("C_{}", column + 1);
                 let operator_name = operator.label().into();
-                alternatives.push(if use_simple_filter {
-                    Filter::Simple(SimpleFilter {
+                alternatives.push(match base {
+                    ColumnBase::Number => Filter::Round(RoundFilter {
+                        column_name,
+                        operator: operator_name,
+                        precision: value.as_ref().map(|_| "2".into()),
+                        value,
+                    }),
+                    ColumnBase::Date => Filter::Date(DateFilter {
+                        column_name,
+                        operator: operator_name,
+                        format: value.as_ref().map(|value| {
+                            if value.contains(' ') {
+                                "DD/MM/YYYY HH24:MI:SS".into()
+                            } else {
+                                "DD/MM/YYYY".into()
+                            }
+                        }),
+                        value,
+                    }),
+                    _ if use_simple_filter => Filter::Simple(SimpleFilter {
                         column_name,
                         operator: operator_name,
                         value,
-                    })
-                } else {
-                    Filter::CaseInsensitive(CaseInsensitiveFilter {
+                    }),
+                    _ => Filter::CaseInsensitive(CaseInsensitiveFilter {
                         column_name,
                         operator: operator_name,
                         value: value.map(|value| value.to_uppercase()),
-                    })
+                    }),
                 });
             }
             if let Some(filter) = group(alternatives, Filter::Or) {
@@ -200,16 +219,16 @@ fn normalize(condition: &Condition, base: ColumnBase) -> Result<Option<String>, 
     if !condition.operator.needs_value() {
         return Ok(None);
     }
-    let value = condition.value.trim();
+    let value = condition.value.as_str();
     let normalized = match base {
-        ColumnBase::Boolean => match value {
+        ColumnBase::Boolean => match value.trim() {
             "true" => "1".into(),
             "false" => "0".into(),
             _ => return Err("Выберите «Да», «Нет» или «Без условия»"),
         },
         ColumnBase::Date if valid_date(value) => value.into(),
-        ColumnBase::Date => return Err("Введите дату: ДД.ММ.ГГГГ [чч:мм:сс]"),
-        ColumnBase::Number => decimal(value).ok_or("Введите число, например 20.5")?,
+        ColumnBase::Date => return Err("Введите дату: ДД/ММ/ГГГГ [чч:мм:сс]"),
+        ColumnBase::Number => decimal(value.trim()).ok_or("Введите число, например 20.5")?,
         _ => condition.value.clone(),
     };
     Ok(Some(normalized))
@@ -236,7 +255,7 @@ fn decimal(value: &str) -> Option<String> {
 fn valid_date(value: &str) -> bool {
     let (date, time) = value.split_once(' ').unwrap_or((value, "00:00:00"));
     let (Some([day, month, year]), Some([hour, minute, second])) = (
-        date_parts(date, '.', [2, 2, 4]),
+        date_parts(date, '/', [2, 2, 4]),
         date_parts(time, ':', [2, 2, 2]),
     ) else {
         return false;
@@ -268,10 +287,14 @@ fn date_parts(value: &str, separator: char, widths: [usize; 3]) -> Option<[u16; 
 
 fn oracle_date_from_cell(value: &str) -> String {
     let (date, time) = value.split_once(['T', ' ']).unwrap_or((value, ""));
-    let Some([year, month, day]) = date_parts(date, '-', [4, 2, 2]) else {
+    let (day, month, year) = if let Some([year, month, day]) = date_parts(date, '-', [4, 2, 2]) {
+        (day, month, year)
+    } else if let Some([day, month, year]) = date_parts(date, '.', [2, 2, 4]) {
+        (day, month, year)
+    } else {
         return value.into();
     };
-    let mut oracle = format!("{day:02}.{month:02}.{year:04}");
+    let mut oracle = format!("{day:02}/{month:02}/{year:04}");
     if let Some(time) = time.get(..8) {
         oracle.push(' ');
         oracle.push_str(time);
@@ -315,7 +338,7 @@ mod tests {
                 "<UserFilter><AND><OR>",
                 "<CaseInsensitiveFilter ColumnName=\"C_1\" Operator=\"LIKE\" Value=\"А&amp;%\"/>",
                 "<CaseInsensitiveFilter ColumnName=\"C_1\" Operator=\"=\" Value=\"Б\"/></OR>",
-                "<SimpleFilter ColumnName=\"C_2\" Operator=\"&lt;\" Value=\"9007199254740993.5\"/>",
+                "<RoundFilter ColumnName=\"C_2\" Operator=\"&lt;\" Value=\"9007199254740993.5\" Precision=\"2\"/>",
                 "<SimpleFilter ColumnName=\"C_3\" Operator=\"=\" Value=\"Link text\"/>",
                 "<CaseInsensitiveFilter ColumnName=\"C_4\" Operator=\"=\" Value=\"MEMO TEXT\"/>",
                 "</AND></UserFilter>"
@@ -367,15 +390,69 @@ mod tests {
     fn validates_calendar_dates() {
         let columns = [ColumnBase::Date];
         let mut draft = ColumnFilters::new(1);
-        for date in ["31.02.2026", "29.02.2026", "29.02.2024 24:00:00"] {
+        for date in [
+            "31/02/2026",
+            "29/02/2026",
+            "29/02/2024 24:00:00",
+            "29.02.2024",
+            "2024-02-29",
+            "29/02/2024 12:30",
+            "29/02/2024 ",
+            " 29/02/2024 12:30:45",
+        ] {
             draft.0[0].conditions = vec![Condition::new(Operator::Equal, date)];
             assert!(draft.to_request(&columns).is_err(), "{date}");
         }
-        draft.0[0].conditions = vec![Condition::new(Operator::Equal, "29.02.2024")];
-        let filter = draft.to_request(&columns).unwrap().unwrap();
+    }
+
+    #[test]
+    fn serializes_date_filter_with_format_matching_the_value() {
+        let mut draft = ColumnFilters::new(1);
+        for (date, format) in [
+            ("29/02/2024", "DD/MM/YYYY"),
+            ("29/02/2024 12:30:45", "DD/MM/YYYY HH24:MI:SS"),
+        ] {
+            draft.0[0].conditions = vec![Condition::new(Operator::Equal, date)];
+            let filter = draft.to_request(&[ColumnBase::Date]).unwrap().unwrap();
+            let xml = quick_xml::se::to_string(&filter.as_borrowed()).unwrap();
+            assert!(
+                xml.contains(&format!(
+                    r#"<DateFilter ColumnName="C_1" Operator="=" Value="{date}" Format="{format}"/>"#
+                )),
+                "{xml}"
+            );
+        }
+    }
+
+    #[test]
+    fn copies_dates_from_cells_in_filter_format() {
+        for (cell, expected) in [
+            ("2024-02-29", "29/02/2024"),
+            ("2024-02-29T12:30:45.123", "29/02/2024 12:30:45"),
+            ("29.02.2024 12:30:45", "29/02/2024 12:30:45"),
+        ] {
+            assert_eq!(
+                Condition::from_cell(ColumnBase::Date, Some(cell)),
+                Some(Condition::new(Operator::Equal, expected))
+            );
+        }
+    }
+
+    #[test]
+    fn serializes_number_and_date_null_checks_without_a_value() {
+        let mut draft = ColumnFilters::new(2);
+        draft.0[0].conditions = vec![Condition::new(Operator::IsNull, "")];
+        draft.0[1].conditions = vec![Condition::new(Operator::IsNotNull, "")];
+        let filter = draft
+            .to_request(&[ColumnBase::Number, ColumnBase::Date])
+            .unwrap()
+            .unwrap();
         let xml = quick_xml::se::to_string(&filter.as_borrowed()).unwrap();
         assert!(
-            xml.contains("<SimpleFilter ColumnName=\"C_1\" Operator=\"=\" Value=\"29.02.2024\"/>"),
+            xml.contains(concat!(
+                r#"<RoundFilter ColumnName="C_1" Operator="IS NULL"/>"#,
+                r#"<DateFilter ColumnName="C_2" Operator="IS NOT NULL"/>"#
+            )),
             "{xml}"
         );
     }
