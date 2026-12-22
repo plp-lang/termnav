@@ -217,6 +217,7 @@ where
         (records, grid)
     });
     let mut popup = messages.count.map(help::Popup::count);
+    let mut guide: Option<help::Guide> = None;
     let mut details = messages.history.map(|screen| Details {
         table: screen.table,
         history_title: Some(screen.title),
@@ -234,7 +235,11 @@ where
         terminal
             .draw(|frame| {
                 let height = frame.area().height;
-                let modal = popup.is_some() || export.is_some() || lob.is_some() || exit.is_open();
+                let modal = guide.is_some()
+                    || popup.is_some()
+                    || export.is_some()
+                    || lob.is_some()
+                    || exit.is_open();
                 let show_search = grid.is_ok() && details.is_none();
                 let search_focused = show_search && position.editing_search && !modal;
                 let status = if marking.is_none() && grid.is_ok() && details.is_none() {
@@ -379,6 +384,9 @@ where
                         popup_area
                     },
                 );
+                if let Some(guide) = &mut guide {
+                    guide.render(frame, popup_area);
+                }
             })
             .map_err(io::Error::other)?;
 
@@ -388,7 +396,13 @@ where
             scroll_deadline = Instant::now() + NAME_SCROLL_DELAY;
         }
         let timeout = scroll_target
-            .filter(|_| popup.is_none() && export.is_none() && lob.is_none() && !exit.is_open())
+            .filter(|_| {
+                guide.is_none()
+                    && popup.is_none()
+                    && export.is_none()
+                    && lob.is_none()
+                    && !exit.is_open()
+            })
             .map(|_| scroll_deadline.saturating_duration_since(Instant::now()));
         let Some(input) = read_event(timeout)? else {
             scroll_step += 1;
@@ -407,6 +421,28 @@ where
             continue;
         }
         if key.kind == KeyEventKind::Repeat && key.code == KeyCode::Esc {
+            continue;
+        }
+        let section = if exit.is_open() {
+            Some(help::Section::Exit)
+        } else if let Some(window) = &popup {
+            Some(window.section())
+        } else if let Some(dialog) = &export {
+            dialog.help_section()
+        } else if let Some(dialog) = &lob {
+            dialog.help_section()
+        } else if let Some(details) = &details {
+            Some(if details.history_title.is_some() {
+                help::Section::History
+            } else {
+                help::Section::RecordInfo
+            })
+        } else {
+            (!position.editing_search).then_some(help::Section::Records)
+        };
+        if help::route(&mut guide, key, section) {
+            marking = None;
+            scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
             continue;
         }
         if !position.editing_search
@@ -474,16 +510,6 @@ where
                 popup = None;
                 scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
             }
-            continue;
-        }
-        if !position.editing_search && help::Popup::opens(key) {
-            marking = None;
-            let page = match &details {
-                Some(details) if details.history_title.is_some() => help::Page::History,
-                Some(_) => help::Page::RecordInfo,
-                None => help::Page::Records,
-            };
-            popup = Some(help::Popup::new(page));
             continue;
         }
         if let Some(current) = &mut details {

@@ -14,7 +14,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use super::{
     Session, back_key,
     exit_confirmation::{ExitConfirmation, KeyAction, render_confirmation},
-    interrupted, render_footer,
+    help, interrupted, render_footer,
 };
 
 pub(super) enum Outcome<T> {
@@ -55,6 +55,7 @@ where
     B::Error: Send + Sync + 'static,
 {
     let mut exit = ExitConfirmation::default();
+    let mut guide = None;
     let mut cancel = false;
     let mut animation = LoadingAnimation::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(16));
@@ -69,20 +70,22 @@ where
             animation.frame,
             cancel,
             &exit,
+            None,
         )?;
         loop {
-            if completed.is_none() || cancel || exit.is_open() {
+            if completed.is_none() || cancel || exit.is_open() || guide.is_some() {
                 tokio::select! {
                     result = &mut request, if completed.is_none() => completed = Some(result),
                     _ = ticker.tick() => {}
-                    _ = animation.advance(), if completed.is_none() => {
-                        draw(terminal, session.connection, message, animation.frame, cancel, &exit)?;
+                    _ = animation.advance(), if completed.is_none() && guide.is_none() => {
+                        draw(terminal, session.connection, message, animation.frame, cancel, &exit, None)?;
                     }
                 }
             }
             // Keep queued shortcuts on this screen even if the response just arrived.
             let Some(event) = read_event(Some(Duration::ZERO))? else {
                 if !exit.is_open()
+                    && guide.is_none()
                     && !cancel
                     && let Some(result) = completed.take()
                 {
@@ -90,7 +93,15 @@ where
                 }
                 continue;
             };
+            let section = if exit.is_open() {
+                help::Section::Exit
+            } else if cancel {
+                help::Section::Cancel
+            } else {
+                help::Section::Loading
+            };
             match event {
+                Event::Key(key) if help::route(&mut guide,key,Some(section)) => {}
                 Event::Key(key) => match exit.handle_key(key, false) {
                     KeyAction::Interrupt => break Err(interrupted()),
                     KeyAction::Handled => cancel = false,
@@ -119,6 +130,7 @@ where
                 animation.frame,
                 cancel,
                 &exit,
+                guide.as_mut(),
             )?;
         }
     }
@@ -139,6 +151,7 @@ where
                 animation_frame,
                 false,
                 &exit,
+                None,
             )
         };
         let mut display = redraw(animation.frame);
@@ -169,6 +182,7 @@ fn draw<B: Backend>(
     animation_frame: usize,
     cancel: bool,
     exit: &ExitConfirmation,
+    guide: Option<&mut help::Guide>,
 ) -> io::Result<()>
 where
     B::Error: Send + Sync + 'static,
@@ -189,6 +203,9 @@ where
                 );
             }
             exit.render(frame, area);
+            if let Some(guide) = guide {
+                guide.render(frame, body);
+            }
         })
         .map(|_| ())
         .map_err(io::Error::other)
@@ -244,6 +261,7 @@ mod tests {
             0,
             false,
             &ExitConfirmation::default(),
+            None,
         )
         .unwrap();
         let buffer = terminal.backend().buffer();
@@ -264,12 +282,51 @@ mod tests {
             0,
             false,
             &ExitConfirmation::default(),
+            None,
         )
         .unwrap();
         let buffer = terminal.backend().buffer();
 
         let row: String = (0..31).map(|x| buffer[(x, 0)].symbol()).collect();
         assert_eq!(row.trim(), "Загрузка");
+    }
+
+    #[tokio::test]
+    async fn help_defers_completed_response() {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+        let client = as2mca_api::client::Client::new("http://127.0.0.1/").unwrap();
+        let session = Session {
+            client: &client,
+            id: "sess",
+            rows_limit: 10,
+            connection: "",
+            pipe: None,
+            job: std::cell::Cell::new(None),
+            notice: std::cell::RefCell::new(None),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let mut reads = 0;
+        let outcome = run(
+            &mut terminal,
+            &session,
+            "Загрузка",
+            &mut |_| {
+                reads += 1;
+                let code = match reads {
+                    1 => KeyCode::Char('h'),
+                    2 => return Ok(None),
+                    3 => KeyCode::Esc,
+                    4 => return Ok(None),
+                    _ => panic!("request did not finish after closing help"),
+                };
+                Ok(Some(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))))
+            },
+            async { 42 },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reads, 4);
+        assert!(matches!(outcome, Outcome::Completed(42)));
     }
 
     #[tokio::test]

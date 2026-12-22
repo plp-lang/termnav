@@ -114,6 +114,14 @@ impl Dialog {
         matches!(self.screen, Screen::Path)
     }
 
+    pub(super) fn help_section(&self) -> Option<help::Section> {
+        match self.screen {
+            Screen::Choice => Some(help::Section::File),
+            Screen::Preview(_) => Some(help::Section::Value),
+            Screen::Path => None,
+        }
+    }
+
     pub(super) async fn load(&self, client: &Client, session: &str) -> Result<Vec<u8>, String> {
         let [object, class, qual] = [&*self.object_id, &*self.class_id, &*self.qual];
         let api_error = |error| format!("Не удалось загрузить {}: {error}", self.kind.name());

@@ -78,120 +78,10 @@ impl KeyRepeats {
     }
 }
 
-pub(super) enum Page {
-    Classes,
-    Views,
-    Records,
-    RecordInfo,
-    History,
-    Filter,
-}
-
-const MENU: &[&str] = &[
-    "1 — Все справочники (первая страница)",
-    "2 — Справочники без группы (первая страница)",
-    "1–9 — Выбрать пункт меню вне ввода запроса",
-    "→ — Следующая страница групп",
-    "← — Предыдущая страница групп",
-];
-const SEARCH: &[&str] = &[
-    "/ — Ввести поисковый запрос",
-    "Backspace — Удалить символ в запросе",
-    "Esc (в поиске) — Сбросить фильтр",
-];
-const COMMON: &[&str] = &[
-    "h — Открыть справку",
-    "h, Esc или q — Закрыть справку",
-    "p — Открыть отладочный канал",
-];
-
-impl Page {
-    fn shortcuts(&self) -> impl Iterator<Item = &'static str> {
-        let sections: &[&[&str]] = match self {
-            Self::Classes => &[
-                &[
-                    "↑/↓ — Выбрать класс",
-                    "Enter — Открыть список представлений",
-                    "f — Фильтр для представления по умолчанию",
-                    "i — Инспектор справочников",
-                ],
-                MENU,
-                SEARCH,
-                &[
-                    "Esc — Сбросить фильтр",
-                    "q — Выйти из приложения (нажать дважды)",
-                ],
-            ],
-            Self::Views => &[
-                &[
-                    "↑/↓ — Выбрать представление",
-                    "Enter — Открыть записи",
-                    "f — Задать фильтр и открыть записи",
-                    "i — Инспектор представлений",
-                ],
-                SEARCH,
-                &["Esc или q — Вернуться к списку справочников"],
-            ],
-            Self::Records => &[&[
-                "Tab — Переключить режим: строки / заголовки колонок",
-                "↑/↓ (строки) — Перейти к записи",
-                "←/→ (строки) — Перейти к ячейке",
-                "←/→ (колонки) — Перейти к заголовку",
-                "Space — Включить или завершить выделение и снятие отметок",
-                "Стрелки добавляют отметки или снимают их, если начальная позиция была отмечена",
-                "Два нажатия без движения — Отметить или снять отметку с одной позиции",
-                "Колонки нумеруются по порядку отметки",
-                "Enter (строки) — Открыть ссылку, коллекцию, файл или значение",
-                "i — Инспектор колонок",
-                "f — Фильтр по колонкам",
-                "e — Экспортировать записи",
-                "n — Количество записей",
-                "s — История состояний выбранной записи",
-                "v — История значения выбранной ячейки",
-                "/ или . — Поиск по видимым полям загруженных записей",
-                "Backspace — Удалить символ в запросе",
-                "Enter (в поиске) — Перевести фокус на таблицу",
-                "Esc (при активном поиске) — Сбросить поиск",
-                "Esc или q — Снять все отметки или, если их нет, вернуться назад",
-                "Если терминал не различает автоповтор, нажимайте Space, Esc и q коротко",
-            ]],
-            Self::RecordInfo => &[&[
-                "i, Esc или q — Закрыть инспектор",
-                "↑/↓ — Прокрутка строк · ←/→ — Прокрутка колонок",
-            ]],
-            Self::History => &[&[
-                "Esc или q — Закрыть историю",
-                "↑/↓ — Прокрутка строк · ←/→ — Прокрутка колонок",
-            ]],
-            Self::Filter => &[&[
-                "↑/↓/←/→ — Перейти к ячейке",
-                "Enter — Изменить значение, выбрать сравнение или раскрыть имя",
-                "Enter или Space — Переключить «Учитывать регистр» для STRING и MEMO",
-                "↑/↓, Enter — Выбрать пункт в меню",
-                "a — Добавить ИЛИ и сразу начать ввод · Enter на + — Добавить ИЛИ",
-                "d — Удалить последнее ИЛИ · c / с — Очистить текущую колонку",
-                "Delete — Удалить выбранное значение",
-                "r — Сбросить все колонки",
-                "f — Применить фильтр",
-                "e / у — Показать команды для TUI и CLI",
-                "Esc — Вернуться из редактирования к фильтру",
-                "Esc или q (в таблице) — Выйти без применения",
-            ]],
-        };
-        let refresh = (!matches!(self, Self::RecordInfo | Self::History | Self::Filter))
-            .then_some("r - Обновить данные");
-        sections
-            .iter()
-            .copied()
-            .flatten()
-            .copied()
-            .chain(refresh)
-            .chain(COMMON.iter().copied())
-    }
-}
+mod guide;
+pub(super) use guide::{Guide, Section, route};
 
 enum Content<'a> {
-    Shortcuts(Page),
     Value {
         title: Cow<'a, str>,
         value: Cow<'a, str>,
@@ -207,14 +97,6 @@ pub(super) struct Popup<'a> {
 }
 
 impl<'a> Popup<'a> {
-    pub(super) fn new(page: Page) -> Self {
-        Self {
-            content: Content::Shortcuts(page),
-            scroll: 0,
-            horizontal: 0,
-        }
-    }
-
     pub(super) fn value(title: impl Into<Cow<'a, str>>, value: impl Into<Cow<'a, str>>) -> Self {
         Self {
             content: Content::Value {
@@ -242,26 +124,18 @@ impl<'a> Popup<'a> {
         }
     }
 
-    pub(super) fn opens(key: KeyEvent) -> bool {
-        key.kind == KeyEventKind::Press
-            && matches!(
-                (key.code, key.modifiers),
-                (KeyCode::Char('h' | 'р'), KeyModifiers::NONE)
-                    | (
-                        KeyCode::Char('H' | 'Р'),
-                        KeyModifiers::NONE | KeyModifiers::SHIFT
-                    )
-            )
+    pub(super) fn section(&self) -> Section {
+        match self.content {
+            Content::Value { .. } => Section::Value,
+            Content::Commands(_) => Section::Commands,
+            Content::Count(_) => Section::Count,
+        }
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> bool {
         if back_key(key)
-            || (matches!(self.content, Content::Shortcuts(_)) && Self::opens(key))
             || (matches!(self.content, Content::Count(_)) && count_key(key))
-            || (matches!(
-                self.content,
-                Content::Value { .. } | Content::Count(_) | Content::Commands(_)
-            ) && key.kind == KeyEventKind::Press
+            || (key.kind == KeyEventKind::Press
                 && key.modifiers == KeyModifiers::NONE
                 && key.code == KeyCode::Enter)
         {
@@ -276,31 +150,33 @@ impl<'a> Popup<'a> {
         }
         false
     }
+}
 
+fn opens(key: KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && matches!(
+            (key.code, key.modifiers),
+            (KeyCode::Char('h' | 'р'), KeyModifiers::NONE)
+                | (
+                    KeyCode::Char('H' | 'Р'),
+                    KeyModifiers::NONE | KeyModifiers::SHIFT
+                )
+        )
+}
+
+impl Popup<'_> {
     pub(super) fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
         if area.is_empty() {
             return;
         }
 
-        const SHORTCUTS_TITLE: &str = " Горячие клавиши ";
         let width = match &self.content {
-            Content::Shortcuts(page) => {
-                let content_width = page
-                    .shortcuts()
-                    .map(|shortcut| Span::raw(shortcut).width())
-                    .fold(Span::raw(SHORTCUTS_TITLE).width(), usize::max);
-                (content_width + 2).min(64).min(usize::from(area.width)) as u16
-            }
             Content::Commands(_) => area.width,
             _ => area.width.min(64),
         };
         let bordered = area.height >= 3 && width >= 3;
         let border = if bordered { 2 } else { 0 };
         let (title, lines) = match &self.content {
-            Content::Shortcuts(page) => (
-                Line::raw(SHORTCUTS_TITLE),
-                wrap_shortcuts(page.shortcuts(), width - border),
-            ),
             Content::Value { title, value } => (
                 Line::raw(format!(" {} ", single_line(title))),
                 wrap_value(value, width - border),

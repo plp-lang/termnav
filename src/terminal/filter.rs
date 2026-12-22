@@ -104,6 +104,7 @@ where
     let bases: Vec<_> = source.columns.iter().map(|(_, base)| *base).collect();
     let mut exit = ExitConfirmation::default();
     let mut popup: Option<help::Popup<'_>> = None;
+    let mut guide: Option<help::Guide> = None;
     let mut scroll_target = None;
     let mut scroll_step = 0;
     let mut scroll_deadline = Instant::now();
@@ -111,16 +112,20 @@ where
         let mut next_target = None;
         terminal
             .draw(|frame| {
-                let focused = popup.is_none() && !exit.is_open();
+                let focused = guide.is_none() && popup.is_none() && !exit.is_open();
                 next_target = editor.render(frame, &source, scroll_target, scroll_step, focused);
                 let popup_area = popup_area(frame.area());
                 if let Some(popup) = &mut popup {
                     popup.render(frame, popup_area);
                 }
                 exit.render(frame, popup_area);
+                if let Some(guide) = &mut guide {
+                    guide.render(frame, popup_area);
+                }
             })
             .map_err(io::Error::other)?;
-        let next_target = next_target.filter(|_| popup.is_none() && !exit.is_open());
+        let next_target =
+            next_target.filter(|_| guide.is_none() && popup.is_none() && !exit.is_open());
         if next_target != scroll_target {
             scroll_target = next_target;
             scroll_step = 0;
@@ -142,6 +147,20 @@ where
         if key.kind == KeyEventKind::Release {
             continue;
         }
+        let section = if exit.is_open() {
+            Some(help::Section::Exit)
+        } else if let Some(window) = &popup {
+            Some(window.section())
+        } else {
+            match editor.mode {
+                Mode::Navigate => Some(help::Section::Filter),
+                Mode::Menu { .. } => Some(help::Section::Menu),
+                Mode::Text { .. } => None,
+            }
+        };
+        if help::route(&mut guide, key, section) {
+            continue;
+        }
         if !editor.mode.is_text()
             && pipe::show_if_requested(source.pipe, key, terminal, source.connection, read_event)?
         {
@@ -157,10 +176,6 @@ where
             if window.handle_key(key) {
                 popup = None;
             }
-            continue;
-        }
-        if !editor.mode.is_text() && help::Popup::opens(key) {
-            popup = Some(help::Popup::new(help::Page::Filter));
             continue;
         }
         if back_key(key) && (key.code == KeyCode::Esc || !editor.mode.is_text()) {
@@ -644,11 +659,7 @@ impl<'a> Editor<'a> {
             frame,
             footer,
             source.connection,
-            Some(if status.is_empty() {
-                self.error.unwrap_or("e — команды · h — горячие клавиши")
-            } else {
-                "e — команды · h — горячие клавиши"
-            }),
+            self.error.filter(|_| status.is_empty()),
         );
         let target = if self.columns.is_empty() {
             frame.render_widget(Paragraph::new("Нет отображаемых колонок"), body);
@@ -979,9 +990,7 @@ mod tests {
             .map(|x| terminal.backend().buffer()[(x, 4)].symbol())
             .collect();
         assert!(
-            footer
-                .trim_end()
-                .ends_with(" · e — команды · h — горячие клавиши"),
+            footer.starts_with("termnav ") && !footer.contains("команды"),
             "{footer}"
         );
     }
@@ -1082,11 +1091,7 @@ mod tests {
             assert!(grid_row.contains(text), "{grid_row}");
         }
         let footer = row(terminal.backend(), 19);
-        assert!(
-            footer
-                .trim_end()
-                .ends_with(" · e — команды · h — горячие клавиши")
-        );
+        assert!(!footer.contains("горячие клавиши"), "{footer}");
         for key in [KeyCode::Left, KeyCode::Left, KeyCode::Enter] {
             editor.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
         }

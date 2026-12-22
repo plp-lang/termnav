@@ -14,7 +14,7 @@ use ratatui::{
 };
 use tempfile::NamedTempFile;
 
-use super::{SELECTION_STYLE, popup_block, save_path};
+use super::{SELECTION_STYLE, help, popup_block, save_path};
 use crate::{export::Format, names::single_line, view_records::ViewRecords};
 
 const FORMATS: [Format; 3] = [Format::Tsv, Format::Csv, Format::Xlsx];
@@ -102,6 +102,14 @@ impl Dialog {
 
     pub(super) fn is_editing_input(&self) -> bool {
         matches!(self.focus, Focus::Path | Focus::Count)
+    }
+
+    pub(super) fn help_section(&self) -> Option<help::Section> {
+        match self.focus {
+            Focus::Format => Some(help::Section::Export),
+            Focus::ConfirmOverwrite(_) => Some(help::Section::Overwrite),
+            Focus::Path | Focus::Count => None,
+        }
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent, records: &ViewRecords) -> Action {

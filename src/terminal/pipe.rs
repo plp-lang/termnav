@@ -19,13 +19,12 @@ use tokio::{task::JoinHandle, time};
 use super::{
     SELECTION_STYLE, back_key, clip_menu_label,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    interrupted, menu_block, menu_border_type, menu_borders, popup_block, render_footer, tab_line,
-    tab_separator,
+    help, interrupted, menu_block, menu_border_type, menu_borders, popup_block, render_footer,
+    tab_line, tab_separator,
 };
 use crate::names::single_line;
 
 const TAB_KEYS: [char; 10] = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
-const HINT: &str = "a — добавить · d — удалить · 1–9, 0 — вкладки · r — очистить · Esc — назад";
 
 pub(crate) struct Pipes {
     client: Client,
@@ -73,6 +72,7 @@ impl Pipes {
         B::Error: Send + Sync + 'static,
     {
         let mut exit = ExitConfirmation::default();
+        let mut guide: Option<help::Guide> = None;
         let mut tabs = self.tabs.borrow_mut();
         let mut input: Option<NameInput> = None;
         let mut page = 1usize;
@@ -127,7 +127,7 @@ impl Pipes {
                     if let Some(error) = &contents.error {
                         frame.render_widget(Paragraph::new(error.as_str()), status);
                     }
-                    render_footer(frame, footer, connection, Some(HINT));
+                    render_footer(frame, footer, connection, None);
                     drop(contents);
                     if !tab_area.is_empty() {
                         frame.render_widget(tabs.header(tab_area.width), tab_area);
@@ -137,12 +137,29 @@ impl Pipes {
                         input.render(frame, area);
                     }
                     exit.render(frame, area);
+                    if let Some(guide) = &mut guide {
+                        guide.render(
+                            frame,
+                            Rect {
+                                height: area.height.saturating_sub(footer.height),
+                                ..area
+                            },
+                        );
+                    }
                 })
                 .map_err(io::Error::other)?;
 
             let Some(Event::Key(key)) = read_event(Some(Duration::from_millis(100)))? else {
                 continue;
             };
+            let section = if exit.is_open() {
+                Some(help::Section::Exit)
+            } else {
+                input.is_none().then_some(help::Section::Pipe)
+            };
+            if help::route(&mut guide, key, section) {
+                continue;
+            }
             match exit.handle_key(key, false) {
                 KeyAction::Interrupt | KeyAction::Quit => return Err(interrupted()),
                 KeyAction::Handled => continue,
@@ -529,6 +546,8 @@ mod tests {
             &mut terminal,
             &[
                 KeyCode::Char('Ф'),
+                KeyCode::Char('h'),
+                KeyCode::Char('Р'),
                 KeyCode::Char('p'),
                 KeyCode::Char('2'),
                 KeyCode::Enter,
@@ -539,7 +558,7 @@ mod tests {
         let header: String = (0..80)
             .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
             .collect();
-        assert!(header.starts_with("│ 1 session │ 2 p2 │"), "{header}");
+        assert!(header.starts_with("│ 1 session │ 2 hРp2 │"), "{header}");
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(0, 1)].symbol(), "┏");
         assert_eq!(buffer[(14, 0)].bg, ratatui::style::Color::Indexed(238));
@@ -572,6 +591,7 @@ mod tests {
             footer.ends_with("tester · https://example.test"),
             "{footer}"
         );
+        assert!(!footer.contains("добавить"), "{footer}");
     }
 
     #[tokio::test]
