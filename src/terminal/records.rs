@@ -39,6 +39,7 @@ pub(super) enum Action<'a> {
     Quit,
     Refresh,
     Count,
+    LoadExport(i64),
     Filter {
         row: Option<usize>,
         column: usize,
@@ -58,6 +59,8 @@ pub(super) struct Position {
     selection: Selection,
     query: String,
     editing_search: bool,
+    pending_export: Option<export_dialog::Dialog>,
+    export_status: Option<String>,
 }
 
 impl Position {
@@ -70,6 +73,19 @@ impl Position {
         self.selection.rows.clear();
         if !same_columns {
             self.selection.columns.clear();
+        }
+    }
+
+    pub(super) fn finish_export(
+        &mut self,
+        records: &ViewRecords,
+        result: Result<ViewRecords, String>,
+    ) {
+        if let Some(dialog) = &mut self.pending_export
+            && let export_dialog::Action::Saved(path) = dialog.finish_load(records, result)
+        {
+            self.pending_export = None;
+            self.export_status = Some(format!("Сохранено: {}", path.display()));
         }
     }
 }
@@ -180,10 +196,10 @@ where
     });
     let mut popup = messages.count.map(help::Popup::count);
     let mut details: Option<info::Table> = None;
-    let mut export: Option<export_dialog::Dialog> = None;
+    let mut export = position.pending_export.take();
     let mut exit = ExitConfirmation::default();
     let mut marking = None;
-    let mut export_status: Option<String> = None;
+    let mut export_status = position.export_status.take();
     let mut scroll_target = None;
     let mut scroll_step = 0;
     let mut scroll_deadline = Instant::now();
@@ -304,9 +320,9 @@ where
                     popup.render(frame, popup_area);
                 }
                 if !exit.is_open()
-                    && let (Some(dialog), Ok(records)) = (&export, records)
+                    && let Some(dialog) = &export
                 {
-                    dialog.render(frame, popup_area, records.rows.len());
+                    dialog.render(frame, popup_area);
                 }
                 exit.render(
                     frame,
@@ -349,7 +365,7 @@ where
         if !position.editing_search
             && !export
                 .as_ref()
-                .is_some_and(export_dialog::Dialog::is_editing_path)
+                .is_some_and(export_dialog::Dialog::is_editing_input)
             && pipe::show_if_requested(messages.pipe, key, terminal, connection, &mut read_event)?
         {
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
@@ -370,6 +386,13 @@ where
         if let (Some(dialog), Ok(records)) = (&mut export, records) {
             match dialog.handle_key(key, records) {
                 export_dialog::Action::Continue => continue,
+                export_dialog::Action::Load(limit) => {
+                    if let Ok((_, grid)) = &grid {
+                        grid.save_position(position);
+                    }
+                    position.pending_export = export.take();
+                    return Ok(Action::LoadExport(limit));
+                }
                 export_dialog::Action::Saved(path) => {
                     export_status = Some(format!("Сохранено: {}", path.display()));
                 }
@@ -467,7 +490,12 @@ where
         }
         if records.is_ok() && export_dialog::Dialog::opens(key) {
             marking = None;
-            export = Some(export_dialog::Dialog::new(full_name));
+            export = Some(export_dialog::Dialog::new(
+                short_name,
+                received_rows,
+                position.selection.rows.clone(),
+                position.selection.columns.clone(),
+            ));
             export_status = None;
             continue;
         }

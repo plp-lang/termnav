@@ -235,13 +235,8 @@ fn view_exports_loaded_records_to_stdout() {
     for (flag, format, expected) in [
         (
             Some("-o"),
-            "json",
-            "{\"columns\":[\"Имя\",\"Имя\"],\"rows\":[[\"Анна & <А>\",\"строка, \\\"цитата\\\"\\nещё\"],[\"\",\"001\"]]}\n",
-        ),
-        (
-            Some("--output"),
-            "xml",
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><view><columns><column>Имя</column><column>Имя</column></columns><rows><row><cell>Анна &amp; &lt;А&gt;</cell><cell>строка, &quot;цитата&quot;\nещё</cell></row><row><cell></cell><cell>001</cell></row></rows></view>\n",
+            "tsv",
+            "Имя\tИмя\nАнна & <А>\tстрока, \"цитата\" ещё\n\t001\n",
         ),
         (
             Some("--output"),
@@ -253,6 +248,7 @@ fn view_exports_loaded_records_to_stdout() {
             "tsv",
             "Имя\tИмя\nАнна & <А>\tстрока, \"цитата\" ещё\n\t001\n",
         ),
+        (Some("--output"), "xlsx", ""),
     ] {
         let mut command = termnav();
         command
@@ -282,12 +278,30 @@ fn view_exports_loaded_records_to_stdout() {
             ],
             true,
         );
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap(),
-            expected,
-            "{format}"
-        );
+        if format == "xlsx" {
+            assert!(output.stdout.starts_with(b"PK\x03\x04"));
+            let sheet = b"xl/worksheets/sheet1.xml";
+            assert!(output.stdout.windows(sheet.len()).any(|name| name == sheet));
+        } else {
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                expected,
+                "{format}"
+            );
+        }
         assert!(output.stderr.is_empty(), "{format}: {:?}", output.stderr);
+    }
+}
+
+#[test]
+fn view_export_rejects_json_and_xml() {
+    for format in ["json", "xml"] {
+        let output = termnav()
+            .args(["view", "ACCOUNT", "DETAIL", "--output", format])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("tsv, csv, xlsx"));
     }
 }
 

@@ -385,12 +385,10 @@ async fn run_mode(
             )
             .await?
             .records;
-            let stdout = io::stdout().lock();
-            match output {
-                Some(format) => format.write(&records, stdout),
-                None => records.write_tsv(stdout),
-            }
-            .map_err(Error::WriteViewRecords)?;
+            output
+                .unwrap_or_default()
+                .write(&records, io::stdout().lock())
+                .map_err(Error::WriteViewRecords)?;
         }
         None => {}
     }

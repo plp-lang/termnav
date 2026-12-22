@@ -1,8 +1,4 @@
-use std::{
-    cell::Cell,
-    io::{self, Write},
-    time::Duration,
-};
+use std::{cell::Cell, time::Duration};
 
 use as2mca_api::{
     client::Client,
@@ -15,9 +11,7 @@ use as2mca_api::{
 };
 use thiserror::Error;
 
-use crate::{
-    filter_args::FilterArgs, names::single_line, time_request, view_filter::ColumnFilters,
-};
+use crate::{filter_args::FilterArgs, time_request, view_filter::ColumnFilters};
 
 pub(crate) const SYSTEM_COLUMNS: [&str; 2] = ["ID", "CLASS_ID"];
 
@@ -348,26 +342,6 @@ impl ViewRecords {
         };
         Some((class_id, filter))
     }
-
-    pub(crate) fn write_tsv(&self, mut output: impl Write) -> io::Result<()> {
-        if !self.headers.is_empty() {
-            write_tsv_line(&mut output, &self.headers)?;
-            for row in &self.rows {
-                write_tsv_line(&mut output, &row.cells)?;
-            }
-        }
-        output.flush()
-    }
-}
-
-fn write_tsv_line(output: &mut impl Write, cells: &[String]) -> io::Result<()> {
-    for (index, cell) in cells.iter().enumerate() {
-        if index > 0 {
-            output.write_all(b"\t")?;
-        }
-        output.write_all(single_line(cell).as_bytes())?;
-    }
-    output.write_all(b"\n")
 }
 
 #[cfg(test)]

@@ -882,6 +882,47 @@ where
                     };
                     count_message = Some(message);
                 }
+                records::Action::LoadExport(limit) => {
+                    let Some(records) = data.as_ref() else {
+                        continue;
+                    };
+                    let result = if changed_columns.is_some() {
+                        Err("Колонки изменились · сначала задайте фильтр заново".into())
+                    } else {
+                        match loading::run(
+                            terminal,
+                            session,
+                            "Загрузка записей для экспорта",
+                            read_event,
+                            async {
+                                let (columns, _) =
+                                    view_records::load_columns(session.client, session.id, view)
+                                        .await
+                                        .map_err(export_load_error)?;
+                                if !same_filter_columns(&records.columns, &columns) {
+                                    return Err("Колонки изменились · обновите таблицу".into());
+                                }
+                                let (rows, _) = view_records::load_rows(
+                                    session.records_request(),
+                                    class_id,
+                                    view,
+                                    limit,
+                                    reference,
+                                    request.as_ref(),
+                                )
+                                .await
+                                .map_err(export_load_error)?;
+                                Ok(ViewRecords::new(columns, rows))
+                            },
+                        )
+                        .await?
+                        {
+                            Outcome::Completed(result) => result,
+                            Outcome::Cancelled => Err("Загрузка отменена".into()),
+                        }
+                    };
+                    position.finish_export(records, result);
+                }
                 records::Action::OpenReference { class_id, filter } => {
                     if matches!(
                         Box::pin(show_views(
@@ -902,6 +943,10 @@ where
             }
         }
     }
+}
+
+fn export_load_error(error: view_records::Error) -> String {
+    names::single_line(&error.to_string()).into_owned()
 }
 
 shadow_rs::shadow!(build);
@@ -5121,6 +5166,166 @@ mod tests {
     }
 
     #[test]
+    fn records_export_uses_marked_rows_and_column_mark_order() {
+        use KeyCode::{Char, Down, Enter, Esc, Left, Right, Tab};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selection.tsv");
+        let mut data = selection_records(3);
+        data.rows[1].cells = ["four", "five", "six"].map(String::from).to_vec();
+        let events = [
+            Down,
+            Char(' '),
+            Char(' '),
+            Tab,
+            Right,
+            Right,
+            Char(' '),
+            Char(' '),
+            Left,
+            Left,
+            Char(' '),
+            Char(' '),
+            Char('e'),
+            Tab,
+        ]
+        .map(key_event)
+        .into_iter()
+        .chain([Event::Key(KeyEvent::new(Char('u'), KeyModifiers::CONTROL))])
+        .chain(path.to_str().unwrap().chars().map(|ch| key_event(Char(ch))))
+        .chain([Enter, Esc, Esc].map(key_event));
+
+        browse_selection(&data, events);
+
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "Third\tFirst\nsix\tfour\n"
+        );
+    }
+
+    #[test]
+    fn records_export_dialog_shows_marked_count() {
+        use KeyCode::{Char, Down};
+
+        let data = selection_records(3);
+        let mut terminal = Terminal::new(TestBackend::new(76, 10)).unwrap();
+        let mut events = [Down, Char(' '), Char(' '), Char('e')].into_iter();
+        let result = records::browse(
+            &mut terminal,
+            ["DETAIL", "Детали"],
+            Ok(&data),
+            records::Messages::default(),
+            &mut records::Position::default(),
+            "",
+            |_| {
+                events
+                    .next()
+                    .map(|code| Some(key_event(code)))
+                    .ok_or(io::ErrorKind::UnexpectedEof.into())
+            },
+        );
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::UnexpectedEof);
+        let text = terminal_text(&terminal);
+        assert!(text.contains("Выделено строк: 1"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn records_export_requests_a_new_limit_without_replacing_the_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.tsv");
+
+        let (_, screen, requests) = record_navigation_requests(
+            REFERENCE_SOURCE.into_iter().chain([
+                REFERENCE_SOURCE[1],
+                r#"<Response><ViewData><Row><RowItem ColumnName="C_1" Value="Fresh"/></Row></ViewData></Response>"#,
+            ]),
+            export_with_new_limit(&path),
+            false,
+            Some(InitialView {
+                name: "SOURCE",
+                filters: &crate::filter_args::FilterArgs::default(),
+                reference: Some(view_records::ReferenceFilter {
+                    object_id: Some(42),
+                    collection_id: None,
+                }),
+            }),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        assert!(requests[4].contains(r#"RowsLimit="3""#), "{}", requests[4]);
+        assert!(requests[4].contains(r#"ObjectID="42""#), "{}", requests[4]);
+        let file = std::fs::read_to_string(path).unwrap();
+        assert!(file.contains("Fresh"), "{file}");
+        assert!(
+            screen.contains("Link text") && !screen.contains("Fresh"),
+            "{screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn records_export_cancel_keeps_the_dialog_and_does_not_write_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cancelled.tsv");
+        let (_, screen, requests) = record_navigation_with_loading_input(
+            REFERENCE_SOURCE.into_iter().chain([
+                REFERENCE_SOURCE[1],
+                r#"<Response><ViewData Job="17" NextPingTimeout="0"/></Response>"#,
+                r#"<Response><ViewData Job="17" NextPingTimeout="250"/></Response>"#,
+                "<Response><Done/></Response>",
+            ]),
+            export_with_new_limit(&path),
+            false,
+            None,
+            Some((
+                "ViewDataJobPing",
+                vec![key_event(KeyCode::Esc), key_event(KeyCode::Enter)],
+            )),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 7, "{requests:?}");
+        assert!(requests[6].0.contains("ViewDataJobDelete"), "{requests:?}");
+        assert!(!path.exists());
+        assert!(screen.contains("Загрузка отменена"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn records_export_refuses_to_use_stale_column_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stale.tsv");
+        let (_, screen, requests) = open_views_recording_requests(
+            REFERENCE_SOURCE
+                .into_iter()
+                .chain([REFERENCE_TARGET_COLUMNS]),
+            export_with_new_limit(&path),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 4, "{requests:?}");
+        assert!(requests[3].contains("ViewColumnsGet"), "{requests:?}");
+        assert!(!path.exists());
+        assert!(screen.contains("Колонки изменились"), "{screen}");
+    }
+
+    fn export_with_new_limit(path: &std::path::Path) -> impl Iterator<Item = Event> + '_ {
+        use KeyCode::{Char, Enter, Tab};
+
+        let clear = Event::Key(KeyEvent::new(Char('u'), KeyModifiers::CONTROL));
+        [Char('e'), Tab]
+            .map(key_event)
+            .into_iter()
+            .chain([clear.clone()])
+            .chain(path.to_str().unwrap().chars().map(|ch| key_event(Char(ch))))
+            .chain([
+                key_event(Tab),
+                clear,
+                key_event(Char('3')),
+                key_event(Enter),
+            ])
+    }
+
+    #[test]
     fn records_export_uses_all_rows_and_requires_overwrite_confirmation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("мои записи.csv");
@@ -5138,7 +5343,7 @@ mod tests {
         for confirmation in [KeyCode::Esc, KeyCode::Char('y')] {
             let mut events = [
                 key_event(KeyCode::Char('e')),
-                key_event(KeyCode::Left),
+                key_event(KeyCode::Right),
                 key_event(KeyCode::Tab),
                 Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
             ]
