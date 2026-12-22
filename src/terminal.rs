@@ -52,8 +52,10 @@ mod filter_command;
 mod help;
 mod info;
 mod loading;
+mod lob_dialog;
 pub(crate) mod pipe;
 mod records;
+mod save_path;
 
 pub(crate) fn is_interactive() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
@@ -922,6 +924,21 @@ where
                         }
                     };
                     position.finish_export(records, result);
+                }
+                records::Action::LoadLob(dialog) => {
+                    let label = format!("Загрузка {}", dialog.kind.name());
+                    match loading::run(
+                        terminal,
+                        session,
+                        &label,
+                        read_event,
+                        dialog.load(session.client, session.id),
+                    )
+                    .await?
+                    {
+                        Outcome::Completed(result) => position.finish_lob(dialog, result),
+                        Outcome::Cancelled => position.pending_lob = Some(dialog),
+                    }
                 }
                 records::Action::OpenReference { class_id, filter } => {
                     if matches!(
@@ -3177,6 +3194,105 @@ mod tests {
 
             assert_eq!(requests.len(), 3, "{output}");
             assert_eq!(output.contains("┌ Link ─"), popup_visible, "{output}");
+        }
+    }
+
+    const LOB_ROWS: &str = r#"<Response><ViewData><Row><RowItem ColumnName="ID" Value="86753"/><RowItem ColumnName="CLASS_ID" Value="ACTUAL_CLASS"/><RowItem ColumnName="REF1" Value="1234"/><RowItem ColumnName="C_1" Value="Placeholder"/></Row></ViewData></Response>"#;
+
+    fn lob_columns(kind: &str) -> String {
+        format!(
+            r#"<Response><Columns><Column Name="Attachment" Position="1" IsInvisible="0" TargetClassID="{kind}" Width="12" Align="1" Qual="CONTENT" Alias="C_CONTENT" Base="OLE" IsSizeable="1" AbilityPerformOperation="false"/></Columns></Response>"#
+        )
+    }
+
+    #[tokio::test]
+    async fn lob_actions_are_offered_before_loading() {
+        let columns = lob_columns("BLOB");
+        let (_, output, requests) = open_views_recording_requests(
+            [REFERENCE_SOURCE[0], &columns, LOB_ROWS],
+            [KeyCode::Enter, KeyCode::Right, KeyCode::Enter].map(key_event),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 3);
+        assert!(output.contains("CONTENT.blob"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn lob_preview_loads_the_selected_field_as_text() {
+        for (kind, response, expected) in [
+            (
+                "CLOB",
+                r#"<Response><CLOB CLOBContent="CLOB text&#10;second line"/></Response>"#,
+                "CLOB text",
+            ),
+            (
+                "BLOB",
+                r#"<Response><BLOB BLOBContent="QkxPQiB0ZXh0/w=="/></Response>"#,
+                "BLOB text�",
+            ),
+        ] {
+            let columns = lob_columns(kind);
+            let (_, output, requests) = open_views_recording_requests(
+                [REFERENCE_SOURCE[0], &columns, LOB_ROWS, response],
+                [KeyCode::Enter, KeyCode::Enter].map(key_event),
+            )
+            .await;
+
+            assert!(output.contains("┌ Attachment ─"), "{output}");
+            assert!(output.contains(expected), "{output}");
+            assert!(requests[3].contains(&format!("<{kind}Load ")));
+            assert!(requests[3].contains(r#"ObjectID="86753""#));
+            assert!(requests[3].contains(r#"ClassID="ACTUAL_CLASS""#));
+            assert!(requests[3].contains(r#"Qualificator="CONTENT""#));
+        }
+    }
+
+    #[tokio::test]
+    async fn lob_download_writes_the_original_content_at_an_edited_path() {
+        let temp = tempfile::tempdir().unwrap();
+        for (kind, response, expected) in [
+            (
+                "BLOB",
+                r#"<Response><BLOB BLOBContent="AP8NCg=="/></Response>"#,
+                &b"\0\xff\r\n"[..],
+            ),
+            (
+                "CLOB",
+                r#"<Response><CLOB CLOBContent="Текст&#10;строка"/></Response>"#,
+                "Текст\nстрока".as_bytes(),
+            ),
+        ] {
+            let columns = lob_columns(kind);
+            let path = temp.path().join(format!("файл@{kind}.dat"));
+            let input = [KeyCode::Enter, KeyCode::Right, KeyCode::Enter]
+                .map(key_event)
+                .into_iter()
+                .chain([Event::Key(KeyEvent::new(
+                    KeyCode::Char('u'),
+                    KeyModifiers::CONTROL,
+                ))])
+                .chain(path.to_str().unwrap().chars().map(|ch| {
+                    if cfg!(windows) && ch == '@' {
+                        Event::Key(KeyEvent::new(
+                            KeyCode::Char(ch),
+                            KeyModifiers::CONTROL | KeyModifiers::ALT,
+                        ))
+                    } else {
+                        key_event(KeyCode::Char(ch))
+                    }
+                }))
+                .chain([key_event(KeyCode::Enter)]);
+            let (_, output, _) = open_views_recording_requests(
+                [REFERENCE_SOURCE[0], &columns, LOB_ROWS, response],
+                input,
+            )
+            .await;
+
+            assert_eq!(
+                std::fs::read(&path).unwrap_or_else(|e| panic!("{e}: {output}")),
+                expected
+            );
         }
     }
 

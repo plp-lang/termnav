@@ -14,7 +14,7 @@ use ratatui::{
 };
 use tempfile::NamedTempFile;
 
-use super::SELECTION_STYLE;
+use super::{SELECTION_STYLE, save_path};
 use crate::{export::Format, names::single_line, view_records::ViewRecords};
 
 const FORMATS: [Format; 3] = [Format::Tsv, Format::Csv, Format::Xlsx];
@@ -208,40 +208,7 @@ impl Dialog {
     }
 
     fn edit_path(&mut self, key: KeyEvent) {
-        let prev = self.path[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map(|(offset, _)| offset);
-        let next = self.path[self.cursor..]
-            .chars()
-            .next()
-            .map(|ch| self.cursor + ch.len_utf8());
-        match (key.code, key.modifiers) {
-            (KeyCode::Home, _) => self.cursor = 0,
-            (KeyCode::End, _) => self.cursor = self.path.len(),
-            (KeyCode::Left, _) => self.cursor = prev.unwrap_or(self.cursor),
-            (KeyCode::Right, _) => self.cursor = next.unwrap_or(self.cursor),
-            (KeyCode::Backspace, _) if let Some(prev) = prev => {
-                self.path.drain(prev..self.cursor);
-                self.cursor = prev;
-            }
-            (KeyCode::Delete, _) if let Some(next) = next => {
-                self.path.drain(self.cursor..next);
-            }
-            (KeyCode::Char('u' | 'г'), KeyModifiers::CONTROL) => {
-                self.path.clear();
-                self.cursor = 0;
-            }
-            (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) if !ch.is_control() => {
-                self.path.insert(self.cursor, ch);
-                self.cursor += ch.len_utf8();
-            }
-            _ => return,
-        }
-        if !matches!(
-            key.code,
-            KeyCode::Home | KeyCode::End | KeyCode::Left | KeyCode::Right
-        ) {
+        if save_path::edit(&mut self.path, &mut self.cursor, key) {
             self.custom_path = true;
             self.error = None;
         }
@@ -398,19 +365,13 @@ impl Dialog {
             Paragraph::new(Span::styled("Путь сохранения:", path_style)),
             label,
         );
-        if !path.is_empty() {
-            let cursor_column = Span::raw(&self.path[..self.cursor]).width();
-            let scroll = cursor_column.saturating_sub(usize::from(path.width - 1));
-            frame.render_widget(
-                Paragraph::new(self.path.as_str())
-                    .scroll((0, u16::try_from(scroll).unwrap_or(u16::MAX))),
-                path,
-            );
-            if matches!(self.focus, Focus::Path) {
-                let visible_column = cursor_column - scroll;
-                frame.set_cursor_position((path.x + visible_column as u16, path.y));
-            }
-        }
+        save_path::render(
+            frame,
+            path,
+            &self.path,
+            self.cursor,
+            matches!(self.focus, Focus::Path),
+        );
         let hint =
             "Tab — поле · ←/→ — формат · Enter — сохранить · Esc — отмена\nCtrl+U — очистить поле";
         frame.render_widget(

@@ -2163,6 +2163,7 @@ name = "termnav"
 version = "0.1.0"
 dependencies = [
  "as2mca-api",
+ "base64",
  "caseless",
  "chrono",
  "clap",

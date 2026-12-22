@@ -19,12 +19,13 @@ use super::{
     COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTION_STYLE, back_key, count_key,
     data_block, data_title,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    export_dialog, filter, help, info, interrupted, menu_border_type, move_selection, named_title,
-    pipe, refresh_key, render_footer, render_list_search, render_scrolling_cell, search_key,
+    export_dialog, filter, help, info, interrupted, lob_dialog, menu_border_type, move_selection,
+    named_title, pipe, refresh_key, render_footer, render_list_search, render_scrolling_cell,
+    search_key,
 };
 use crate::{
     names::single_line,
-    view_records::{ReferenceFilter, ViewRecords},
+    view_records::{ReferenceFilter, ViewRecords, visible_columns},
 };
 
 const MAX_COLUMN_WIDTH: usize = 24;
@@ -40,6 +41,7 @@ pub(super) enum Action<'a> {
     Refresh,
     Count,
     LoadExport(i64),
+    LoadLob(Box<lob_dialog::Dialog>),
     Filter {
         row: Option<usize>,
         column: usize,
@@ -60,7 +62,8 @@ pub(super) struct Position {
     query: String,
     editing_search: bool,
     pending_export: Option<export_dialog::Dialog>,
-    export_status: Option<String>,
+    pub(super) pending_lob: Option<Box<lob_dialog::Dialog>>,
+    save_status: Option<String>,
 }
 
 impl Position {
@@ -85,7 +88,19 @@ impl Position {
             && let export_dialog::Action::Saved(path) = dialog.finish_load(records, result)
         {
             self.pending_export = None;
-            self.export_status = Some(format!("Сохранено: {}", path.display()));
+            self.save_status = Some(format!("Сохранено: {}", path.display()));
+        }
+    }
+
+    pub(super) fn finish_lob(
+        &mut self,
+        mut dialog: Box<lob_dialog::Dialog>,
+        result: Result<Vec<u8>, String>,
+    ) {
+        if let lob_dialog::Action::Saved(path) = dialog.finish_load(result) {
+            self.save_status = Some(format!("Сохранено: {}", path.display()));
+        } else {
+            self.pending_lob = Some(dialog);
         }
     }
 }
@@ -197,9 +212,10 @@ where
     let mut popup = messages.count.map(help::Popup::count);
     let mut details: Option<info::Table> = None;
     let mut export = position.pending_export.take();
+    let mut lob = position.pending_lob.take();
     let mut exit = ExitConfirmation::default();
     let mut marking = None;
-    let mut export_status = position.export_status.take();
+    let mut save_status = position.save_status.take();
     let mut scroll_target = None;
     let mut scroll_step = 0;
     let mut scroll_deadline = Instant::now();
@@ -208,11 +224,11 @@ where
         terminal
             .draw(|frame| {
                 let height = frame.area().height;
-                let modal = popup.is_some() || export.is_some() || exit.is_open();
+                let modal = popup.is_some() || export.is_some() || lob.is_some() || exit.is_open();
                 let show_search = grid.is_ok() && details.is_none();
                 let search_focused = show_search && position.editing_search && !modal;
                 let status = if marking.is_none() && grid.is_ok() && details.is_none() {
-                    export_status.as_deref().or(messages.status)
+                    save_status.as_deref().or(messages.status)
                 } else {
                     None
                 };
@@ -324,6 +340,11 @@ where
                 {
                     dialog.render(frame, popup_area);
                 }
+                if !exit.is_open()
+                    && let Some(dialog) = &mut lob
+                {
+                    dialog.render(frame, popup_area);
+                }
                 exit.render(
                     frame,
                     if popup_area.is_empty() {
@@ -341,7 +362,7 @@ where
             scroll_deadline = Instant::now() + NAME_SCROLL_DELAY;
         }
         let timeout = scroll_target
-            .filter(|_| popup.is_none() && export.is_none() && !exit.is_open())
+            .filter(|_| popup.is_none() && export.is_none() && lob.is_none() && !exit.is_open())
             .map(|_| scroll_deadline.saturating_duration_since(Instant::now()));
         let Some(input) = read_event(timeout)? else {
             scroll_step += 1;
@@ -366,6 +387,9 @@ where
             && !export
                 .as_ref()
                 .is_some_and(export_dialog::Dialog::is_editing_input)
+            && !lob
+                .as_deref()
+                .is_some_and(lob_dialog::Dialog::is_editing_input)
             && pipe::show_if_requested(messages.pipe, key, terminal, connection, &mut read_event)?
         {
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
@@ -394,11 +418,28 @@ where
                     return Ok(Action::LoadExport(limit));
                 }
                 export_dialog::Action::Saved(path) => {
-                    export_status = Some(format!("Сохранено: {}", path.display()));
+                    save_status = Some(format!("Сохранено: {}", path.display()));
                 }
                 export_dialog::Action::Cancel => {}
             }
             export = None;
+            scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
+            continue;
+        }
+        if let Some(mut dialog) = lob.take() {
+            match dialog.handle_key(key) {
+                lob_dialog::Action::Continue => lob = Some(dialog),
+                lob_dialog::Action::Close => {}
+                lob_dialog::Action::Load => {
+                    if let Ok((_, grid)) = &grid {
+                        grid.save_position(position);
+                    }
+                    return Ok(Action::LoadLob(dialog));
+                }
+                lob_dialog::Action::Saved(path) => {
+                    save_status = Some(format!("Сохранено: {}", path.display()));
+                }
+            }
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
             continue;
         }
@@ -496,7 +537,7 @@ where
                 position.selection.rows.clone(),
                 position.selection.columns.clone(),
             ));
-            export_status = None;
+            save_status = None;
             continue;
         }
         match key.code {
@@ -522,6 +563,17 @@ where
                     && let Ok((records, grid)) = &grid
                     && let Some(row) = grid.selected_source_row() =>
             {
+                if let Some(column) = visible_columns(&records.columns).nth(grid.column)
+                    && let Some(kind) = lob_dialog::Kind::of_column(column)
+                {
+                    marking = None;
+                    save_status = None;
+                    match lob_dialog::Dialog::new(kind, column, &records.rows[row]) {
+                        Ok(dialog) => lob = Some(Box::new(dialog)),
+                        Err(message) => popup = Some(help::Popup::value(&column.name, message)),
+                    }
+                    continue;
+                }
                 if let Some((class_id, filter)) = records.reference_at(row, grid.column) {
                     grid.save_position(position);
                     return Ok(Action::OpenReference { class_id, filter });

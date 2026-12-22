@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
@@ -138,7 +140,7 @@ impl Page {
                 "Стрелки добавляют отметки или снимают их, если начальная позиция была отмечена",
                 "Два нажатия без движения — Отметить или снять отметку с одной позиции",
                 "Колонки нумеруются по порядку отметки",
-                "Enter (строки) — Открыть ссылку, коллекцию или значение",
+                "Enter (строки) — Открыть ссылку, коллекцию, файл или значение",
                 "i — Инспектор колонок",
                 "f — Фильтр по колонкам",
                 "e — Экспортировать записи",
@@ -183,7 +185,10 @@ impl Page {
 
 enum Content<'a> {
     Shortcuts(Page),
-    Value { title: &'a str, value: &'a str },
+    Value {
+        title: Cow<'a, str>,
+        value: Cow<'a, str>,
+    },
     Count(&'a str),
     Commands(String),
 }
@@ -203,9 +208,12 @@ impl<'a> Popup<'a> {
         }
     }
 
-    pub(super) fn value(title: &'a str, value: &'a str) -> Self {
+    pub(super) fn value(title: impl Into<Cow<'a, str>>, value: impl Into<Cow<'a, str>>) -> Self {
         Self {
-            content: Content::Value { title, value },
+            content: Content::Value {
+                title: title.into(),
+                value: value.into(),
+            },
             scroll: 0,
             horizontal: 0,
         }
