@@ -1699,7 +1699,7 @@ where
             }
             continue;
         }
-        if refresh_key(key) {
+        if !list.editing && refresh_key(key) {
             return Ok(ListAction::Refresh);
         }
         if !list.editing && filter::opens(key) {
@@ -1872,16 +1872,9 @@ fn count_key(key: KeyEvent) -> bool {
 }
 
 fn refresh_key(key: KeyEvent) -> bool {
-    const CONTROL_SHIFT: KeyModifiers = KeyModifiers::CONTROL.union(KeyModifiers::SHIFT);
     key.kind == KeyEventKind::Press
-        && matches!(
-            (key.code, key.modifiers),
-            (KeyCode::Char('r' | 'к'), KeyModifiers::CONTROL)
-                | (
-                    KeyCode::Char('R' | 'К'),
-                    KeyModifiers::CONTROL | CONTROL_SHIFT
-                )
-        )
+        && matches!(key.code, KeyCode::Char('r' | 'R' | 'к' | 'К'))
+        && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
 }
 
 fn move_selection(state: &mut TableState, key: KeyCode, row_count: usize) {
@@ -2261,7 +2254,7 @@ mod tests {
                 REFERENCE_TARGET_ROWS,
             ],
             [
-                Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+                refresh_event(),
                 key_event(KeyCode::Char('n')),
                 key_event(KeyCode::Esc),
                 key_event(KeyCode::Char('f')),
@@ -2495,7 +2488,7 @@ mod tests {
                 key_event(KeyCode::Tab),
                 key_event(KeyCode::Char('f')),
                 key_event(KeyCode::Char('f')),
-                Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+                refresh_event(),
             ],
         )
         .await;
@@ -2523,7 +2516,7 @@ mod tests {
                 key_event(KeyCode::Char('7')),
                 key_event(KeyCode::Enter),
                 key_event(KeyCode::Char('f')),
-                Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+                refresh_event(),
                 key_event(KeyCode::Char('f')),
                 key_event(KeyCode::Char('f')),
             ],
@@ -2657,7 +2650,7 @@ mod tests {
                 key_event(KeyCode::Left),
                 key_event(KeyCode::Enter),
                 key_event(KeyCode::Char('f')),
-                Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+                refresh_event(),
             ],
         )
         .await;
@@ -3820,18 +3813,22 @@ mod tests {
 
     #[test]
     fn refresh_shortcut_accepts_both_layouts_and_ignores_repeat() {
-        for ch in ['r', 'к', 'R', 'К'] {
+        for (ch, modifiers) in [
+            ('r', KeyModifiers::NONE),
+            ('к', KeyModifiers::NONE),
+            ('R', KeyModifiers::NONE),
+            ('К', KeyModifiers::NONE),
+            ('R', KeyModifiers::SHIFT),
+            ('К', KeyModifiers::SHIFT),
+        ] {
             use event::KeyEvent;
 
             let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
             let mut list = List::classes(&[]);
             let mut input = [
-                KeyEvent::new_with_kind(
-                    KeyCode::Char(ch),
-                    KeyModifiers::CONTROL,
-                    KeyEventKind::Repeat,
-                ),
-                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+                KeyEvent::new_with_kind(KeyCode::Char(ch), modifiers, KeyEventKind::Repeat),
+                KeyEvent::new(KeyCode::Char(ch), modifiers),
                 KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
             ]
             .into_iter();
@@ -3847,11 +3844,7 @@ mod tests {
     #[test]
     fn refresh_shortcut_retries_from_a_records_error_screen() {
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
-        let mut input = [
-            event::KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-        ]
-        .into_iter();
+        let mut input = [refresh_event(), key_event(KeyCode::Esc)].into_iter();
         let action = records::browse(
             &mut terminal,
             ["DETAIL", "Детали"],
@@ -3859,7 +3852,7 @@ mod tests {
             records::Messages::default(),
             &mut records::Position::default(),
             "",
-            |_| Ok(input.next().map(Event::Key)),
+            |_| Ok(input.next()),
         )
         .unwrap();
         assert!(matches!(action, records::Action::Refresh));
@@ -3871,7 +3864,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         let mut list = List::<View>::new(Vec::new());
         let mut key_repeats = help::KeyRepeats::default();
-        let refresh = Event::Key(KeyEvent::new(KeyCode::Char('к'), KeyModifiers::CONTROL));
+        let refresh = key_event(KeyCode::Char('к'));
         let mut input = [
             key_event(KeyCode::Char('h')),
             refresh.clone(),
@@ -4301,11 +4294,11 @@ mod tests {
     fn records_search_ignores_unicode_case_variants() {
         use KeyCode::{Char, Enter};
         let mut data = selection_records(2);
-        data.rows[1].cells[2] = "ΟΣ".into();
+        data.rows[1].cells[2] = "ΟΣrК".into();
 
         let (action, _, _) = browse_selection(
             &data,
-            [Char('/'), Char('Σ'), Enter, Char('f')].map(key_event),
+            [Char('/'), Char('Σ'), Char('r'), Char('К'), Enter, Char('f')].map(key_event),
         );
 
         assert!(matches!(
@@ -4502,7 +4495,7 @@ mod tests {
             key_event(KeyCode::Down),
             key_event(KeyCode::Down),
             key_event(KeyCode::Down),
-            Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            refresh_event(),
         ]
         .into_iter();
         let action = records::browse(
@@ -4736,14 +4729,14 @@ mod tests {
             "{text}"
         );
 
-        browse(
+        let result = browse(
             &mut terminal,
             &mut list,
             page,
             "",
-            keys_then_refresh([KeyCode::Char('/')]),
-        )
-        .unwrap();
+            finite_keys([KeyCode::Char('/')]),
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(10, 0)].symbol(), "│");
         assert_eq!(buffer[(10, 0)].fg, buffer[(0, 0)].fg);
@@ -4756,14 +4749,14 @@ mod tests {
         list.elapsed = Some(Duration::from_millis(183));
         let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
         let connection = "operator · bank.example";
-        browse(
+        let result = browse(
             &mut terminal,
             &mut list,
             ListPage::Classes,
             connection,
-            keys_then_refresh([KeyCode::Char('/'), KeyCode::Char('ч')]),
-        )
-        .unwrap();
+            finite_keys([KeyCode::Char('/'), KeyCode::Char('ч')]),
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
 
         let text = terminal_text(&terminal);
         assert!(
@@ -5478,7 +5471,7 @@ mod tests {
                 }),
                 "{text}"
             );
-            assert!(text.contains("Ctrl+R — Обновить данные"), "{text}");
+            assert!(text.contains("r - Обновить данные"), "{text}");
             assert!(text.contains("h — Открыть справку"), "{text}");
             assert!(text.contains("h, Esc или q — Закрыть справку"), "{text}");
             match page {
@@ -5520,7 +5513,7 @@ mod tests {
             assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
             let text = terminal_text(&terminal);
             assert!(text.contains("Горячие клавиши"), "{text}");
-            assert!(text.contains("Ctrl+R — Обновить данные"), "{text}");
+            assert!(text.contains("r - Обновить данные"), "{text}");
             assert!(text.contains("Tab — Переключить режим"), "{text}");
             assert!(
                 text.contains("Space — Включить или завершить выделение"),
@@ -5743,7 +5736,7 @@ mod tests {
     #[test]
     fn search_shortcut_accepts_both_layouts_and_preserves_typed_characters() {
         let mut terminal = Terminal::new(TestBackend::new(100, 4)).unwrap();
-        let classes = [class("TEST", "Йq.")];
+        let classes = [class("TEST", "Йq.rК")];
         for trigger in ['/', '.'] {
             let mut list = List::new(classes.iter().collect());
             let action = browse(
@@ -5756,13 +5749,15 @@ mod tests {
                     KeyCode::Char('Й'),
                     KeyCode::Char('q'),
                     KeyCode::Char('.'),
+                    KeyCode::Char('r'),
+                    KeyCode::Char('К'),
                     KeyCode::Enter,
                     KeyCode::Char('q'),
                 ]),
             )
             .unwrap();
             assert!(matches!(action, ListAction::Open(_)));
-            assert_eq!(list.query, "Йq.", "search trigger {trigger:?}");
+            assert_eq!(list.query, "Йq.rК", "search trigger {trigger:?}");
         }
     }
 
@@ -5844,7 +5839,7 @@ mod tests {
     }
 
     fn refresh_event() -> Event {
-        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
+        key_event(KeyCode::Char('r'))
     }
 
     fn terminal_text(terminal: &Terminal<TestBackend>) -> String {

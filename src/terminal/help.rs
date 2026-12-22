@@ -169,8 +169,8 @@ impl Page {
                 "Esc или q (в таблице) — Выйти без применения",
             ]],
         };
-        let refresh = (!matches!(self, Self::RecordInfo | Self::Filter))
-            .then_some("Ctrl+R — Обновить данные");
+        let refresh =
+            (!matches!(self, Self::RecordInfo | Self::Filter)).then_some("r - Обновить данные");
         sections
             .iter()
             .copied()

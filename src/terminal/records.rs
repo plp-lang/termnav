@@ -444,7 +444,6 @@ where
                 continue;
             }
             if position.editing_search
-                && !refresh_key(key)
                 && !matches!(
                     key.code,
                     KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
