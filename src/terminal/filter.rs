@@ -101,7 +101,7 @@ where
     ]);
     let mut editor = Editor::new(&columns, draft, row, seed).with_system_rows(system);
     editor.error = source.error;
-    let bases: Vec<_> = source.columns.iter().map(|(_, base)| *base).collect();
+    let bases: Vec<_> = source.columns.iter().map(|(_, base)| base).collect();
     let mut exit = ExitConfirmation::default();
     let mut popup: Option<help::Popup<'_>> = None;
     let mut guide: Option<help::Guide> = None;
@@ -253,7 +253,7 @@ impl SystemRows {
     fn to_request(
         self,
         draft: &ColumnFilters,
-        bases: &[ColumnBase],
+        bases: &[&ColumnBase],
     ) -> Result<Option<RequestFilters>, InvalidCondition> {
         let user_filter = draft.to_request(bases)?;
         let id = draft.0[self.id_row].conditions[0].value.trim();
@@ -350,7 +350,7 @@ impl<'a> Editor<'a> {
                 cell += index;
             }
         }
-        for (filter, &(_, base)) in draft.0.iter_mut().zip(columns) {
+        for (filter, (_, base)) in draft.0.iter_mut().zip(columns) {
             let conditions = &mut filter.conditions;
             if conditions.is_empty() {
                 conditions.push(Condition::new(Operator::default_for(base), ""));
@@ -481,7 +481,7 @@ impl<'a> Editor<'a> {
                 if self.cell == CASE_SENSITIVE
                     && key.kind == KeyEventKind::Press
                     && !self.is_system_row(self.row)
-                    && supports_case_sensitivity(self.columns[self.row].1) =>
+                    && supports_case_sensitivity(&self.columns[self.row].1) =>
             {
                 let filter = &mut self.draft.0[self.row];
                 filter.case_sensitive = !filter.case_sensitive;
@@ -510,7 +510,7 @@ impl<'a> Editor<'a> {
             {
                 let mut operator = self.operator(self.row);
                 if !operator.needs_value() {
-                    operator = Operator::default_for(self.columns[self.row].1);
+                    operator = Operator::default_for(&self.columns[self.row].1);
                 }
                 let values = &mut self.draft.0[self.row].conditions;
                 values.truncate(1);
@@ -568,7 +568,7 @@ impl<'a> Editor<'a> {
         if self.is_fixed_id(self.row) {
             return Mode::Navigate;
         }
-        let base = self.columns[self.row].1;
+        let base = &self.columns[self.row].1;
         let operator = self.operator(self.row);
         match self.cell {
             COMPARISON if self.is_system_row(self.row) => Mode::Navigate,
@@ -589,7 +589,7 @@ impl<'a> Editor<'a> {
             }
             FIRST_VALUE.. => {
                 let condition = &self.draft.0[self.row].conditions[self.cell - FIRST_VALUE];
-                if base == ColumnBase::Boolean {
+                if *base == ColumnBase::Boolean {
                     let values = ["true", "false", ""];
                     let selected = values
                         .iter()
@@ -705,7 +705,7 @@ impl<'a> Editor<'a> {
             .map(|(row, (name, base))| {
                 let operator = self.operator(row);
                 let filter = &self.draft.0[row];
-                let checkbox = if self.is_system_row(row) || !supports_case_sensitivity(*base) {
+                let checkbox = if self.is_system_row(row) || !supports_case_sensitivity(base) {
                     ""
                 } else if filter.case_sensitive {
                     "[✓]"
@@ -719,7 +719,7 @@ impl<'a> Editor<'a> {
                         format!("C_{}", row + 1)
                     },
                     name.clone(),
-                    base_name(*base).into(),
+                    base.as_str().into(),
                     checkbox.into(),
                     operator.label().into(),
                 ];
@@ -760,21 +760,6 @@ fn boolean_label(value: &str) -> &str {
         "false" => "Нет",
         "" => "Без условия",
         _ => value,
-    }
-}
-
-fn base_name(base: ColumnBase) -> &'static str {
-    match base {
-        ColumnBase::Memo => "MEMO",
-        ColumnBase::Date => "DATE",
-        ColumnBase::String => "STRING",
-        ColumnBase::Number => "NUMBER",
-        ColumnBase::Boolean => "BOOLEAN",
-        ColumnBase::Reference => "REFERENCE",
-        ColumnBase::Collection => "COLLECTION",
-        ColumnBase::Ole => "OLE",
-        ColumnBase::Null => "NULL",
-        ColumnBase::State => "STATE",
     }
 }
 
@@ -923,6 +908,38 @@ mod tests {
         assert_eq!((editor.row, editor.cell), (1, FIRST_VALUE));
         editor.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
         assert_eq!(editor.draft.0[1].conditions[0].value, "A long cell value");
+    }
+
+    #[test]
+    fn filter_editor_shows_unknown_column_type() {
+        let column: as2mca_api::responses::Column = quick_xml::de::from_str(
+            r#"<Column Name="Future" Width="12" Align="0" Position="1" Qual="FUTURE" Alias="C_FUTURE" Base="FUTURE_TYPE" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>"#,
+        )
+        .unwrap();
+        let columns = [(column.name, column.base)];
+        let mut editor = Editor::new(&columns, ColumnFilters::new(1), 0, None);
+        let source = Source {
+            target: TARGET,
+            names: ["V", "View"],
+            columns: &columns,
+            connection: "",
+            pipe: None,
+            error: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        terminal
+            .draw(|frame| {
+                editor.render(frame, &source, None, 0, true);
+            })
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("FUTURE_TYPE"), "{screen}");
     }
 
     #[test]
@@ -1254,7 +1271,11 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(matches!(action, Action::Apply(_, None)), "{base:?}");
+            assert!(
+                matches!(action, Action::Apply(_, None)),
+                "{:?}",
+                columns[0].1
+            );
         }
     }
 
@@ -1336,7 +1357,7 @@ mod tests {
     fn boolean_picker_labels_and_focus_match_copied_values() {
         let columns = [("Flag".into(), ColumnBase::Boolean)];
         for (value, expected_index) in [("true", 0), ("1", 0), ("false", 1), ("0", 1)] {
-            let seed = Condition::from_cell(ColumnBase::Boolean, Some(value));
+            let seed = Condition::from_cell(&ColumnBase::Boolean, Some(value));
             let mut editor = Editor::new(&columns, ColumnFilters::new(1), 0, seed);
             editor.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             let Mode::Menu { choices, selected } = editor.mode else {
@@ -1351,7 +1372,7 @@ mod tests {
     #[test]
     fn missing_boolean_cell_focuses_the_null_operator() {
         let columns = [("Flag".into(), ColumnBase::Boolean)];
-        let seed = Condition::from_cell(ColumnBase::Boolean, None);
+        let seed = Condition::from_cell(&ColumnBase::Boolean, None);
         let mut editor = Editor::new(&columns, ColumnFilters::new(1), 0, seed);
         assert_eq!(editor.cell, COMPARISON);
         editor.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -1431,7 +1452,11 @@ mod tests {
                 let mut editor = Editor::new(&columns, ColumnFilters::new(1), 0, None);
                 editor.cell = CASE_SENSITIVE;
                 editor.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
-                assert_eq!(editor.draft.0[0].case_sensitive, expected, "{base:?}");
+                assert_eq!(
+                    editor.draft.0[0].case_sensitive, expected,
+                    "{:?}",
+                    columns[0].1
+                );
             }
         }
     }

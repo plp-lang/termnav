@@ -123,7 +123,7 @@ pub(crate) async fn load(
         (ColumnFilters::default(), None)
     } else {
         let bases: Vec<_> = visible_columns(&columns)
-            .map(|column| column.base)
+            .map(|column| &column.base)
             .collect();
         let (draft, user_filter) = filters.resolve(&bases)?;
         let request = user_filter.map(|user_filter| RequestFilters {

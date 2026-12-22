@@ -33,7 +33,7 @@ pub(super) enum Kind {
 
 impl Kind {
     pub(super) fn of_column(column: &Column) -> Option<Self> {
-        match (column.base, column.target_class_id.as_deref()) {
+        match (&column.base, column.target_class_id.as_deref()) {
             (ColumnBase::Ole, Some("CLOB")) => Some(Self::Clob),
             (ColumnBase::Ole, Some("BLOB")) => Some(Self::Blob),
             _ => None,

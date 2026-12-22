@@ -124,7 +124,7 @@ impl FilterArgs {
 
     pub(crate) fn resolve(
         &self,
-        bases: &[ColumnBase],
+        bases: &[&ColumnBase],
     ) -> Result<(ColumnFilters, Option<UserFilter>), Error> {
         let mut draft = ColumnFilters::new(bases.len());
         for expression in &self.filter {

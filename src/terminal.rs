@@ -459,7 +459,7 @@ where
 
 fn filter_columns(columns: &[Column]) -> Vec<(String, ColumnBase)> {
     visible_columns(columns)
-        .map(|column| (column.name.clone(), column.base))
+        .map(|column| (column.name.clone(), column.base.clone()))
         .collect()
 }
 
@@ -469,13 +469,13 @@ fn same_filter_columns(previous: &[Column], current: &[Column]) -> bool {
         .eq(visible_columns(current).map(column_identity))
 }
 
-fn column_identity(column: &Column) -> (u32, &str, &str, &str, ColumnBase) {
+fn column_identity(column: &Column) -> (u32, &str, &str, &str, &ColumnBase) {
     (
         column.position,
         &column.name,
         &column.qual,
         &column.alias,
-        column.base,
+        &column.base,
     )
 }
 
@@ -803,7 +803,7 @@ where
                         )
                     } else {
                         let seed = row.zip(columns.get(column)).and_then(|(row, (_, base))| {
-                            Condition::from_cell(*base, records.cell(row, column))
+                            Condition::from_cell(base, records.cell(row, column))
                         });
                         (applied.clone(), column, seed)
                     };

@@ -5,14 +5,13 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-as2mca-api = "0.5.0"
+as2mca-api = "0.6.0"
 base64 = "0.23"
 caseless = "0.2.2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.29"
 csv = "1"
-quick-xml = "0.42"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
 rpassword = "7"
 rust_xlsxwriter = "0.107"
@@ -27,4 +26,5 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "tim
 shadow-rs = { version = "2", default-features = false, features = ["build"] }
 
 [dev-dependencies]
+quick-xml = { version = "0.43", features = ["serialize"] }
 zip = { version = "9", default-features = false }
