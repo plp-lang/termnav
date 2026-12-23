@@ -38,7 +38,7 @@ use crate::{
     load_classes,
     names::{self, Named},
     time_request,
-    view_filter::{ColumnFilters, Condition},
+    view_filter::{Condition, ViewFilterDraft},
     view_records::{self, InitialRecords, ReferenceFilter, ViewRecords, visible_columns},
 };
 
@@ -111,13 +111,13 @@ impl InitialView<'_> {
 
 enum InitialFilter<'a> {
     Args(&'a FilterArgs),
-    Loaded(InitialRecords),
+    Loaded(Box<InitialRecords>),
 }
 
 pub(crate) async fn show_classes(
     client: &Client,
     session_id: &str,
-    rows_limit: i64,
+    row_options: view_records::RowOptions<'_>,
     mut class_short_name: Option<&str>,
     mut initial_view: Option<InitialView<'_>>,
     connection: &str,
@@ -143,9 +143,11 @@ pub(crate) async fn show_classes(
         let session = Session {
             client,
             id: session_id,
-            rows_limit,
+            rows_limit: row_options.limit,
+            default_hint: row_options.default_hint,
             connection,
             pipe: Some(pipes),
+            interactive: true,
             job: Cell::new(None),
             notice: RefCell::new(None),
         };
@@ -285,8 +287,10 @@ struct Session<'a> {
     client: &'a Client,
     id: &'a str,
     rows_limit: i64,
+    default_hint: &'a str,
     connection: &'a str,
     pipe: Option<&'a pipe::Pipes>,
+    interactive: bool,
     job: Cell<Option<i32>>,
     notice: RefCell<Option<String>>,
 }
@@ -297,6 +301,7 @@ impl Session<'_> {
             client: self.client,
             id: self.id,
             job: Some(&self.job),
+            default_hint: self.default_hint,
         }
     }
 }
@@ -578,28 +583,32 @@ where
     };
     let loading = format!("Загрузка записей: {title}");
     let visible = filter_columns(&columns);
-    let mut draft = ColumnFilters::new(visible.len());
+    let mut draft = ViewFilterDraft::default();
     let mut error: Option<String> = None;
     loop {
         if let Some(notice) = session.notice.take() {
             error = Some(notice);
         }
-        let filter::Action::Apply(next, request) = filter::edit(
-            terminal,
-            filter::Source {
-                target,
-                names: [&short_name, &title],
-                columns: &visible,
-                connection: session.connection,
-                error: error.as_deref(),
-                pipe: session.pipe,
-            },
-            draft,
-            0,
-            None,
-            read_event,
-        )?
-        else {
+        let action = {
+            let _paste = filter::BracketedPaste::enable(session.interactive);
+            filter::edit(
+                terminal,
+                filter::Source {
+                    target,
+                    names: [&short_name, &title],
+                    columns: &visible,
+                    connection: session.connection,
+                    default_hint: view_records::default_hint(view, session.default_hint),
+                    error: error.as_deref(),
+                    pipe: session.pipe,
+                },
+                draft,
+                0,
+                None,
+                read_event,
+            )?
+        };
+        let filter::Action::Apply(next, request) = action else {
             return Ok(Navigation::Back);
         };
         match loading::run(
@@ -625,12 +634,12 @@ where
                     session,
                     view,
                     target,
-                    Some(InitialFilter::Loaded(InitialRecords {
+                    Some(InitialFilter::Loaded(Box::new(InitialRecords {
                         records: ViewRecords::new(columns, rows),
                         elapsed: columns_elapsed + rows_elapsed,
                         draft: next,
                         request,
-                    })),
+                    }))),
                     read_event,
                 )
                 .await;
@@ -667,7 +676,8 @@ where
         Some(InitialFilter::Loaded(records)) => (Some(records), None),
         None => (None, None),
     };
-    let mut applied = ColumnFilters::default();
+    let mut applied = ViewFilterDraft::default();
+    let mut rejected_draft: Option<ViewFilterDraft> = None;
     let mut request = None;
     let mut data: Option<ViewRecords> = None;
     let mut elapsed = None;
@@ -725,12 +735,14 @@ where
                 Outcome::Completed(Ok((columns, _)))
                     if request
                         .as_ref()
-                        .is_some_and(|request| request.user_filter.is_some())
+                        .and_then(|request| request.user_filter.as_ref())
+                        .is_some_and(|filter| !filter.filters.is_empty())
                         && data.as_ref().is_some_and(|previous| {
                             !same_filter_columns(&previous.columns, &columns)
                         }) =>
                 {
                     changed_columns = Some(columns);
+                    rejected_draft = None;
                     error = Some("Колонки изменились · задайте фильтр заново".into());
                 }
                 Outcome::Completed(Ok((columns, columns_elapsed))) => {
@@ -758,6 +770,7 @@ where
                             });
                             let records = ViewRecords::new(columns, rows);
                             if let Some(previous) = data.as_ref().filter(|_| !same_columns) {
+                                rejected_draft = None;
                                 applied = filter::reset_column_filters(
                                     &applied,
                                     previous.headers.len(),
@@ -807,7 +820,12 @@ where
                         .or(row_limit_status.as_deref().filter(|_| at_row_limit)),
                     count: count_message.take().as_deref(),
                     elapsed,
-                    filtered: referencing || request.is_some(),
+                    filtered: referencing
+                        || request.as_ref().is_some_and(|request| {
+                            request.user_filter.is_some()
+                                || request.object_id.is_some()
+                                || !request.class_ids.is_empty()
+                        }),
                     pipe: session.pipe,
                     history: history_screen.take(),
                 },
@@ -816,7 +834,12 @@ where
                 &mut *read_event,
             )?;
             match action {
-                records::Action::Refresh => break,
+                records::Action::Refresh => {
+                    if changed_columns.is_some() {
+                        rejected_draft = None;
+                    }
+                    break;
+                }
                 records::Action::Back => return Ok(Navigation::Back),
                 records::Action::Quit => return Ok(Navigation::Quit),
                 records::Action::Filter { row, column } => {
@@ -825,7 +848,9 @@ where
                     };
                     let columns =
                         filter_columns(changed_columns.as_deref().unwrap_or(&records.columns));
-                    let (draft, column, seed) = if changed_columns.is_some() {
+                    let (draft, column, seed) = if let Some(draft) = &rejected_draft {
+                        (draft.clone(), column, None)
+                    } else if changed_columns.is_some() {
                         (
                             filter::reset_column_filters(
                                 &applied,
@@ -841,22 +866,29 @@ where
                         });
                         (applied.clone(), column, seed)
                     };
-                    let filter::Action::Apply(draft, next_request) = filter::edit(
-                        terminal,
-                        filter::Source {
-                            target,
-                            names: [&view_short_name, &view_name],
-                            columns: &columns,
-                            connection: session.connection,
-                            error: None,
-                            pipe: session.pipe,
-                        },
-                        draft,
-                        column,
-                        seed,
-                        read_event,
-                    )?
-                    else {
+                    let action = {
+                        let _paste = filter::BracketedPaste::enable(session.interactive);
+                        filter::edit(
+                            terminal,
+                            filter::Source {
+                                target,
+                                names: [&view_short_name, &view_name],
+                                columns: &columns,
+                                connection: session.connection,
+                                default_hint: view_records::default_hint(
+                                    view,
+                                    session.default_hint,
+                                ),
+                                error: None,
+                                pipe: session.pipe,
+                            },
+                            draft,
+                            column,
+                            seed,
+                            read_event,
+                        )?
+                    };
+                    let filter::Action::Apply(draft, next_request) = action else {
                         continue;
                     };
                     match loading::run(
@@ -884,12 +916,14 @@ where
                                 records.set_rows(rows);
                             }
                             applied = draft;
+                            rejected_draft = None;
                             request = next_request;
                             position.reset_row();
                             elapsed = Some(rows_elapsed);
                             error = None;
                         }
                         Outcome::Completed(Err(load_error)) => {
+                            rejected_draft = Some(draft);
                             error = Some(names::single_line(&load_error.to_string()).into_owned())
                         }
                         Outcome::Cancelled => {}
@@ -2527,6 +2561,8 @@ mod tests {
             "C_1 LIKE Obj%",
             "--case-sensitive",
             "C_1",
+            "--extra-filter",
+            "C_2 IS NOT NULL",
         ])
         .unwrap();
         let Some(crate::Mode::Tui {
@@ -2588,7 +2624,7 @@ mod tests {
                 "{request}"
             );
             assert!(
-                request.contains(r#"<UserFilter><AND><SimpleFilter ColumnName="C_1" Operator="LIKE" Value="Obj%"/></AND></UserFilter>"#),
+                request.contains(r#"<UserFilter ExtraFilter="C_2 IS NOT NULL"><AND><SimpleFilter ColumnName="C_1" Operator="LIKE" Value="Obj%"/></AND></UserFilter>"#),
                 "{request}"
             );
         }
@@ -2599,10 +2635,132 @@ mod tests {
         };
         for mode in ["tui", "view"] {
             let command = format!(
-                "termnav {mode} ACCOUNT LINK --id 42 --collection-id items-01 -f {condition} --case-sensitive C_1"
+                "termnav {mode} ACCOUNT LINK --id 42 --collection-id items-01 -f {condition} --case-sensitive C_1 --extra-filter='C_2 IS NOT NULL'"
             );
             assert!(output.contains(&command), "{output}");
         }
+    }
+
+    #[tokio::test]
+    async fn startup_extra_filter_applies_without_column_conditions() {
+        let args = <crate::Args as clap::Parser>::try_parse_from([
+            "termnav",
+            "tui",
+            "ACCOUNT",
+            "LINK",
+            "--extra-filter",
+            "C_1 < 5",
+        ])
+        .unwrap();
+        let Some(crate::Mode::Tui { filters, .. }) = args.mode else {
+            panic!("expected TUI mode");
+        };
+        let views = reference_views_with_default();
+        let (_, output, requests) = record_navigation_requests(
+            [
+                views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+                r#"<Response><CountCancelable Value="1"/></Response>"#,
+            ],
+            [key_event(KeyCode::Char('n'))],
+            false,
+            Some(InitialView {
+                name: "LINK",
+                filters: &filters,
+                reference: None,
+            }),
+        )
+        .await;
+        assert_eq!(requests.len(), 4, "{output}");
+        assert!(requests[2].contains(r#"Hint="""#));
+        assert!(!requests[3].contains("Hint="));
+        for request in &requests[2..] {
+            assert!(
+                request.contains(r#"<UserFilter ExtraFilter="C_1 &lt; 5"/>"#),
+                "{request}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_apply_keeps_sql_text_available_for_correction() {
+        let views = reference_views_with_default();
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+                "not XML",
+                REFERENCE_TARGET_ROWS,
+            ],
+            [
+                KeyCode::Enter,
+                KeyCode::Char('f'),
+                KeyCode::Tab,
+                KeyCode::Char('1'),
+                KeyCode::Esc,
+                KeyCode::Char('f'),
+                KeyCode::Char('f'),
+                KeyCode::Tab,
+                KeyCode::End,
+                KeyCode::Char('='),
+                KeyCode::Char('1'),
+                KeyCode::Esc,
+                KeyCode::Char('f'),
+            ]
+            .map(key_event),
+        )
+        .await;
+        assert_eq!(requests.len(), 5, "{output}");
+        assert!(
+            requests[4].contains(r#"ExtraFilter="1=1""#),
+            "{}",
+            requests[4]
+        );
+    }
+
+    #[tokio::test]
+    async fn filter_panels_keep_multiline_text_until_applied_or_reset() {
+        let views = reference_views_with_default().replace("<View ", r#"<View Hints="VIEW_ROWS" "#);
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+                REFERENCE_TARGET_ROWS,
+            ],
+            [key_event(KeyCode::Char('f')), key_event(KeyCode::Tab)]
+                .into_iter()
+                .chain([Event::Paste("1\r\n\t=1".into())])
+                .chain(
+                    [
+                        KeyCode::End,
+                        KeyCode::Enter,
+                        KeyCode::Char(' '),
+                        KeyCode::Tab,
+                        KeyCode::End,
+                        KeyCode::Char('f'),
+                        KeyCode::BackTab,
+                        KeyCode::BackTab,
+                        KeyCode::Char('f'),
+                        KeyCode::Char('f'),
+                        KeyCode::Char('r'),
+                        KeyCode::Char('f'),
+                    ]
+                    .map(key_event),
+                ),
+        )
+        .await;
+        assert_eq!(requests.len(), 4, "{output}");
+        assert!(
+            requests[2].contains(r#"ExtraFilter="1&#10;&#9;=1&#10; ""#),
+            "{}",
+            requests[2]
+        );
+        assert!(requests[2].contains(r#"Hint="VIEW_ROWSf""#));
+        assert!(!requests[3].contains("ExtraFilter="));
+        assert!(requests[3].contains(r#"Hint="VIEW_ROWS""#));
     }
 
     #[tokio::test]
@@ -3118,8 +3276,10 @@ mod tests {
             client: &client,
             id: "sess",
             rows_limit: 10,
+            default_hint: "",
             connection: "",
             pipe: None,
+            interactive: false,
             job: Cell::new(None),
             notice: RefCell::new(None),
         };
@@ -3163,8 +3323,10 @@ mod tests {
             client: &client,
             id: "sess",
             rows_limit: 10,
+            default_hint: "",
             connection: "",
             pipe: None,
+            interactive: false,
             job: Cell::new(None),
             notice: RefCell::new(None),
         };
@@ -4091,8 +4253,10 @@ mod tests {
             client: &client,
             id: "sess",
             rows_limit: 10,
+            default_hint: "",
             connection: "",
             pipe: None,
+            interactive: false,
             job: Cell::new(None),
             notice: RefCell::new(None),
         };

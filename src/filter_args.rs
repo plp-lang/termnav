@@ -4,7 +4,9 @@ use as2mca_api::{requests::owned::UserFilter, responses::ColumnBase};
 use clap::Args;
 use thiserror::Error;
 
-use crate::view_filter::{ColumnFilters, Condition, Operator, supports_case_sensitivity};
+use crate::view_filter::{
+    ColumnFilters, Condition, Operator, ViewFilterDraft, supports_case_sensitivity,
+};
 
 #[derive(Args, Debug, Default)]
 pub(crate) struct FilterArgs {
@@ -19,6 +21,10 @@ pub(crate) struct FilterArgs {
     /// Учитывать регистр для всех условий колонки STRING или MEMO. Можно повторять.
     #[arg(long, value_name = "C_N", requires = "filter")]
     case_sensitive: Vec<ColumnNumber>,
+
+    /// Дополнительное SQL-условие после WHERE (без слова WHERE).
+    #[arg(long, value_name = "УСЛОВИЕ")]
+    extra_filter: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -119,17 +125,17 @@ pub(crate) enum Error {
 
 impl FilterArgs {
     pub(crate) fn is_empty(&self) -> bool {
-        self.filter.is_empty()
+        self.filter.is_empty() && self.extra_filter.is_none()
     }
 
     pub(crate) fn resolve(
         &self,
         bases: &[&ColumnBase],
-    ) -> Result<(ColumnFilters, Option<UserFilter>), Error> {
-        let mut draft = ColumnFilters::new(bases.len());
+    ) -> Result<(ViewFilterDraft, Option<UserFilter>), Error> {
+        let mut columns = ColumnFilters::new(bases.len());
         for expression in &self.filter {
             let index = expression.column.0;
-            let filter = draft
+            let filter = columns
                 .0
                 .get_mut(index)
                 .ok_or(Error::UnknownColumn(index + 1))?;
@@ -147,14 +153,19 @@ impl FilterArgs {
             if !supports_case_sensitivity(base) {
                 return Err(Error::UnsupportedCaseSensitivity(index + 1));
             }
-            let filter = &mut draft.0[index];
+            let filter = &mut columns.0[index];
             if filter.conditions.is_empty() {
                 return Err(Error::MissingCondition(index + 1));
             }
             filter.case_sensitive = true;
         }
+        let draft = ViewFilterDraft {
+            columns,
+            extra_filter: self.extra_filter.clone().unwrap_or_default(),
+            ..Default::default()
+        };
         let request = draft
-            .to_request(bases)
+            .user_filter(bases)
             .map_err(|error| Error::InvalidCondition {
                 column: error.column + 1,
                 condition: error.condition + 1,

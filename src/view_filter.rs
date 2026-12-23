@@ -130,6 +130,31 @@ pub(crate) struct ColumnFilter {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ColumnFilters(pub(crate) Vec<ColumnFilter>);
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ViewFilterDraft {
+    pub(crate) columns: ColumnFilters,
+    pub(crate) extra_filter: String,
+    pub(crate) hint: String,
+}
+
+impl ViewFilterDraft {
+    pub(crate) fn user_filter(
+        &self,
+        bases: &[&ColumnBase],
+    ) -> Result<Option<UserFilter>, InvalidCondition> {
+        let mut user_filter = self.columns.to_request(bases)?;
+        if !self.extra_filter.trim().is_empty() {
+            user_filter
+                .get_or_insert_with(|| UserFilter {
+                    extra_filter: None,
+                    filters: Vec::new(),
+                })
+                .extra_filter = Some(self.extra_filter.clone());
+        }
+        Ok(user_filter)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct InvalidCondition {
     pub(crate) column: usize,

@@ -14,6 +14,7 @@ fn termnav() -> Command {
         .env_remove("TERMNAV_USERNAME")
         .env_remove("TERMNAV_PASSWORD")
         .env_remove("TERMNAV_ROWS_LIMIT")
+        .env_remove("TERMNAV_HINT")
         .env_remove("TERMNAV_PIPE_INTERVAL")
         .stdin(Stdio::null());
     command
@@ -269,7 +270,7 @@ fn view_exports_loaded_records_to_stdout() {
                     </Columns></Response>"#,
                 ),
                 (
-                    r#"<ViewDataGetCancelable SessionID="sess" ViewShortName="DETAIL" ClassID="ACCOUNT" Hint="FIRST_ROWS" AllowTimestampMilliseconds="true" RowsLimit="2""#,
+                    r#"<ViewDataGetCancelable SessionID="sess" ViewShortName="DETAIL" ClassID="ACCOUNT" Hint="" AllowTimestampMilliseconds="true" RowsLimit="2""#,
                     r#"<Response><ViewData>
                     <Row><RowItem ColumnName="C_1" Value="Анна &amp; &lt;А&gt;"/><RowItem ColumnName="C_2" Value="строка, &quot;цитата&quot;&#10;ещё"/></Row>
                     <Row><RowItem ColumnName="C_2" Value="001"/></Row>
@@ -290,6 +291,54 @@ fn view_exports_loaded_records_to_stdout() {
             );
         }
         assert!(output.stderr.is_empty(), "{format}: {:?}", output.stderr);
+    }
+}
+
+#[test]
+fn view_uses_metadata_before_global_hint_defaults() {
+    for (hints, flags, env, expected) in [
+        (
+            Some("METADATA_ROWS"),
+            vec!["--hint", "CLI_ROWS"],
+            Some("ENV_ROWS"),
+            "METADATA_ROWS",
+        ),
+        (
+            Some("  "),
+            vec!["--hint", "CLI_ROWS"],
+            Some("ENV_ROWS"),
+            "CLI_ROWS",
+        ),
+        (None, vec![], Some("ENV_ROWS"), "ENV_ROWS"),
+        (None, vec![], None, ""),
+    ] {
+        let mut command = termnav();
+        command.args(["view", "ACCOUNT", "DETAIL"]).args(flags);
+        if let Some(env) = env {
+            command.env("TERMNAV_HINT", env);
+        }
+        let views = if let Some(hints) = hints {
+            VIEW_LOOKUP
+                .1
+                .replace("<View ", &format!("<View Hints=\"{hints}\" "))
+        } else {
+            VIEW_LOOKUP.1.to_owned()
+        };
+        let request = format!(
+            r#"<ViewDataGetCancelable SessionID="sess" ViewShortName="DETAIL" ClassID="ACCOUNT" Hint="{expected}""#
+        );
+        run_with_api(
+            command,
+            vec![
+                (VIEW_LOOKUP.0, &views),
+                (
+                    r#"<ViewColumnsGet SessionID="sess" ViewID="42""#,
+                    "<Response><Columns/></Response>",
+                ),
+                (&request, "<Response><ViewData/></Response>"),
+            ],
+            true,
+        );
     }
 }
 
@@ -343,7 +392,7 @@ fn view_records_align_visible_columns_and_send_configured_limit() {
             command.env("TERMNAV_ROWS_LIMIT", limit);
         }
         let request = format!(
-            r#"<ViewDataGetCancelable SessionID="sess" ViewShortName="DETAIL" ClassID="ACCOUNT" Hint="FIRST_ROWS" AllowTimestampMilliseconds="true" RowsLimit="{expected_limit}""#
+            r#"<ViewDataGetCancelable SessionID="sess" ViewShortName="DETAIL" ClassID="ACCOUNT" Hint="" AllowTimestampMilliseconds="true" RowsLimit="{expected_limit}""#
         );
         let data = format!("<Response>{data}</Response>");
         let output = run_with_api(

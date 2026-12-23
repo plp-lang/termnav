@@ -12,15 +12,33 @@ use as2mca_api::{
 };
 use thiserror::Error;
 
-use crate::{filter_args::FilterArgs, time_request, view_filter::ColumnFilters};
+use crate::{filter_args::FilterArgs, time_request, view_filter::ViewFilterDraft};
 
 pub(crate) const SYSTEM_COLUMNS: [&str; 2] = ["ID", "CLASS_ID"];
 
-#[derive(Default)]
 pub(crate) struct RequestFilters {
     pub(crate) user_filter: Option<UserFilter>,
+    pub(crate) hint: Option<String>,
     pub(crate) object_id: Option<i64>,
     pub(crate) class_ids: Vec<String>,
+}
+
+impl RequestFilters {
+    pub(crate) fn new(
+        user_filter: Option<UserFilter>,
+        hint: &str,
+        object_id: Option<i64>,
+        class_ids: Vec<String>,
+    ) -> Option<Self> {
+        let hint = (!hint.trim().is_empty()).then(|| hint.to_owned());
+        (user_filter.is_some() || hint.is_some() || object_id.is_some() || !class_ids.is_empty())
+            .then_some(Self {
+                user_filter,
+                hint,
+                object_id,
+                class_ids,
+            })
+    }
 }
 
 pub(crate) struct ViewRecords {
@@ -146,8 +164,14 @@ pub(crate) enum Error {
 pub(crate) struct InitialRecords {
     pub(crate) records: ViewRecords,
     pub(crate) elapsed: Duration,
-    pub(crate) draft: ColumnFilters,
+    pub(crate) draft: ViewFilterDraft,
     pub(crate) request: Option<RequestFilters>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RowOptions<'a> {
+    pub(crate) limit: i64,
+    pub(crate) default_hint: &'a str,
 }
 
 #[derive(Clone, Copy)]
@@ -155,6 +179,14 @@ pub(crate) struct RequestSession<'a> {
     pub(crate) client: &'a Client,
     pub(crate) id: &'a str,
     pub(crate) job: Option<&'a Cell<Option<i32>>>,
+    pub(crate) default_hint: &'a str,
+}
+
+pub(crate) fn default_hint<'a>(view: &'a View, global: &'a str) -> &'a str {
+    view.hints
+        .as_deref()
+        .filter(|hint| !hint.trim().is_empty())
+        .unwrap_or(global)
 }
 
 pub(crate) async fn load(
@@ -167,16 +199,13 @@ pub(crate) async fn load(
 ) -> Result<InitialRecords, Error> {
     let (columns, columns_elapsed) = load_columns(session.client, session.id, view).await?;
     let (draft, request) = if filters.is_empty() {
-        (ColumnFilters::default(), None)
+        (ViewFilterDraft::default(), None)
     } else {
         let bases: Vec<_> = visible_columns(&columns)
             .map(|column| &column.base)
             .collect();
         let (draft, user_filter) = filters.resolve(&bases)?;
-        let request = user_filter.map(|user_filter| RequestFilters {
-            user_filter: Some(user_filter),
-            ..RequestFilters::default()
-        });
+        let request = RequestFilters::new(user_filter, &draft.hint, None, Vec::new());
         (draft, request)
     };
     let (rows, rows_elapsed) = load_rows(
@@ -235,6 +264,9 @@ pub(crate) async fn load_rows(
         session_id: session.id,
         class_id,
         view_short_name: &view.short_name,
+        hint: filters
+            .and_then(|filters| filters.hint.as_deref())
+            .unwrap_or_else(|| default_hint(view, session.default_hint)),
         rows_limit: Some(rows_limit),
         object_filter,
         collection_filter,

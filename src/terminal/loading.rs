@@ -299,8 +299,10 @@ mod tests {
             client: &client,
             id: "sess",
             rows_limit: 10,
+            default_hint: "",
             connection: "",
             pipe: None,
+            interactive: false,
             job: std::cell::Cell::new(None),
             notice: std::cell::RefCell::new(None),
         };
@@ -336,8 +338,10 @@ mod tests {
             client: &client,
             id: "sess",
             rows_limit: 10,
+            default_hint: "",
             connection: "",
             pipe: None,
+            interactive: false,
             job: std::cell::Cell::new(None),
             notice: std::cell::RefCell::new(None),
         };

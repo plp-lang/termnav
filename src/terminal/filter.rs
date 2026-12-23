@@ -4,7 +4,13 @@ use std::{
 };
 
 use as2mca_api::responses::ColumnBase;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::{
+    event::{
+        DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers,
+    },
+    execute,
+};
 use ratatui::{
     Frame, Terminal,
     backend::Backend,
@@ -24,20 +30,39 @@ use super::{
 use crate::{
     names::single_line,
     view_filter::{
-        ColumnFilter, ColumnFilters, Condition, InvalidCondition, Operator,
+        ColumnFilter, ColumnFilters, Condition, InvalidCondition, Operator, ViewFilterDraft,
         supports_case_sensitivity,
     },
     view_records::{ReferenceFilter, RequestFilters, SYSTEM_COLUMNS},
 };
+
+mod sql_text;
+use sql_text::SqlText;
 
 const NAME: usize = 1;
 const CASE_SENSITIVE: usize = 3;
 const COMPARISON: usize = 4;
 const FIRST_VALUE: usize = 5;
 
+pub(super) struct BracketedPaste(bool);
+
+impl BracketedPaste {
+    pub(super) fn enable(interactive: bool) -> Self {
+        Self(interactive && execute!(io::stderr(), EnableBracketedPaste).is_ok())
+    }
+}
+
+impl Drop for BracketedPaste {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = execute!(io::stderr(), DisableBracketedPaste);
+        }
+    }
+}
+
 pub(super) enum Action {
     Cancel,
-    Apply(ColumnFilters, Option<RequestFilters>),
+    Apply(ViewFilterDraft, Option<RequestFilters>),
 }
 
 pub(super) struct Source<'a> {
@@ -45,6 +70,7 @@ pub(super) struct Source<'a> {
     pub(super) names: [&'a str; 2],
     pub(super) columns: &'a [(String, ColumnBase)],
     pub(super) connection: &'a str,
+    pub(super) default_hint: &'a str,
     pub(super) error: Option<&'a str>,
     pub(super) pipe: Option<&'a pipe::Pipes>,
 }
@@ -54,12 +80,16 @@ pub(super) fn opens(key: KeyEvent) -> bool {
 }
 
 pub(super) fn reset_column_filters(
-    draft: &ColumnFilters,
+    draft: &ViewFilterDraft,
     old_count: usize,
     new_count: usize,
-) -> ColumnFilters {
-    let mut reset = ColumnFilters::new(new_count);
-    reset.0.extend(draft.0.iter().skip(old_count).cloned());
+) -> ViewFilterDraft {
+    let mut reset = draft.clone();
+    reset.columns = ColumnFilters::new(new_count);
+    reset
+        .columns
+        .0
+        .extend(draft.columns.0.iter().skip(old_count).cloned());
     reset
 }
 
@@ -79,7 +109,7 @@ fn commands_key(key: KeyEvent) -> bool {
 pub(super) fn edit<B: Backend>(
     terminal: &mut Terminal<B>,
     source: Source<'_>,
-    draft: ColumnFilters,
+    draft: ViewFilterDraft,
     row: usize,
     seed: Option<Condition>,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
@@ -99,7 +129,14 @@ where
         (SYSTEM_COLUMNS[0].into(), ColumnBase::Number),
         (SYSTEM_COLUMNS[1].into(), ColumnBase::String),
     ]);
-    let mut editor = Editor::new(&columns, draft, row, seed).with_system_rows(system);
+    let mut editor = Editor::new(&columns, draft.columns, row, seed).with_system_rows(system);
+    editor.extra_filter.value = draft.extra_filter;
+    editor.default_hint = source.default_hint;
+    editor.hint.value = if draft.hint.trim().is_empty() {
+        source.default_hint.to_owned()
+    } else {
+        draft.hint
+    };
     editor.error = source.error;
     let bases: Vec<_> = source.columns.iter().map(|(_, base)| base).collect();
     let mut exit = ExitConfirmation::default();
@@ -142,6 +179,13 @@ where
             if matches!(event, Event::Resize(..)) {
                 scroll_target = None;
             }
+            if let Event::Paste(text) = event
+                && guide.is_none()
+                && popup.is_none()
+                && !exit.is_open()
+            {
+                editor.paste(&text);
+            }
             continue;
         };
         if key.kind == KeyEventKind::Release {
@@ -152,16 +196,16 @@ where
         } else if let Some(window) = &popup {
             Some(window.section())
         } else {
-            match editor.mode {
-                Mode::Navigate => Some(help::Section::Filter),
-                Mode::Menu { .. } => Some(help::Section::Menu),
-                Mode::Text { .. } => None,
+            match (&editor.panel, &editor.mode) {
+                (Panel::Columns, Mode::Navigate) => Some(help::Section::Filter),
+                (Panel::Columns, Mode::Menu { .. }) => Some(help::Section::Menu),
+                _ => None,
             }
         };
         if help::route(&mut guide, key, section) {
             continue;
         }
-        if !editor.mode.is_text()
+        if !editor.is_text()
             && pipe::show_if_requested(source.pipe, key, terminal, source.connection, read_event)?
         {
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
@@ -178,20 +222,34 @@ where
             }
             continue;
         }
-        if back_key(key) && (key.code == KeyCode::Esc || !editor.mode.is_text()) {
-            if key.code == KeyCode::Esc && !matches!(editor.mode, Mode::Navigate) {
+        if back_key(key) && (key.code == KeyCode::Esc || !editor.is_text()) {
+            if key.code == KeyCode::Esc
+                && (!matches!(editor.panel, Panel::Columns)
+                    || !matches!(editor.mode, Mode::Navigate))
+            {
+                editor.panel = Panel::Columns;
                 editor.mode = Mode::Navigate;
                 continue;
             }
             return Ok(Action::Cancel);
         }
-        if matches!(editor.mode, Mode::Navigate) && (opens(key) || commands_key(key)) {
+        let navigating =
+            matches!(editor.panel, Panel::Columns) && matches!(editor.mode, Mode::Navigate);
+        if navigating && (opens(key) || commands_key(key)) {
             if commands_key(key) && source.target.ambiguous {
                 editor.error = Some("Короткое имя представления неоднозначно");
                 continue;
             }
-            let mut draft = editor.draft.clone();
-            for filter in &mut draft.0 {
+            let mut draft = ViewFilterDraft {
+                columns: editor.draft.clone(),
+                extra_filter: editor.extra_filter.value.clone(),
+                hint: if editor.hint.value == editor.default_hint {
+                    String::new()
+                } else {
+                    editor.hint.value.clone()
+                },
+            };
+            for filter in &mut draft.columns.0 {
                 let conditions = &mut filter.conditions;
                 if !conditions[0].operator.needs_value() {
                     conditions.truncate(1);
@@ -200,7 +258,7 @@ where
             }
             match system.to_request(&draft, &bases) {
                 Ok(request) => {
-                    for filter in &mut draft.0 {
+                    for filter in &mut draft.columns.0 {
                         filter.conditions.retain(Condition::is_active);
                     }
                     if opens(key) {
@@ -229,7 +287,7 @@ where
                             });
                         }
                     }
-                    draft.0.truncate(system.id_row);
+                    draft.columns.0.truncate(system.id_row);
                     popup = Some(help::Popup::commands(target.commands(&draft)));
                 }
                 Err(error) => {
@@ -238,7 +296,7 @@ where
                     editor.error = Some(error.message);
                 }
             }
-        } else if matches!(editor.mode, Mode::Navigate)
+        } else if navigating
             && editor.cell == NAME
             && key.code == KeyCode::Enter
             && letter_shortcut(key)
@@ -260,11 +318,12 @@ struct SystemRows {
 impl SystemRows {
     fn to_request(
         self,
-        draft: &ColumnFilters,
+        draft: &ViewFilterDraft,
         bases: &[&ColumnBase],
     ) -> Result<Option<RequestFilters>, InvalidCondition> {
-        let user_filter = draft.to_request(bases)?;
-        let id = draft.0[self.id_row].conditions[0].value.trim();
+        let user_filter = draft.user_filter(bases)?;
+        let columns = &draft.columns.0;
+        let id = columns[self.id_row].conditions[0].value.trim();
         let object_id = if self.fixed_id.is_none() && !id.is_empty() {
             Some(id.parse().map_err(|_| InvalidCondition {
                 column: self.id_row,
@@ -274,22 +333,19 @@ impl SystemRows {
         } else {
             None
         };
-        let class_ids: Vec<_> = draft.0[self.id_row + 1]
+        let class_ids = columns[self.id_row + 1]
             .conditions
             .iter()
             .map(|condition| condition.value.trim())
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
             .collect();
-        Ok(
-            (user_filter.is_some() || object_id.is_some() || !class_ids.is_empty()).then_some(
-                RequestFilters {
-                    user_filter,
-                    object_id,
-                    class_ids,
-                },
-            ),
-        )
+        Ok(RequestFilters::new(
+            user_filter,
+            &draft.hint,
+            object_id,
+            class_ids,
+        ))
     }
 }
 
@@ -307,10 +363,11 @@ enum Mode {
     },
 }
 
-impl Mode {
-    fn is_text(&self) -> bool {
-        matches!(self, Self::Text { .. })
-    }
+#[derive(Clone, Copy)]
+enum Panel {
+    Columns,
+    ExtraFilter,
+    Hint,
 }
 
 #[derive(Clone, Copy)]
@@ -335,6 +392,10 @@ struct Editor<'a> {
     cell: usize,
     position: Position,
     mode: Mode,
+    panel: Panel,
+    extra_filter: SqlText,
+    hint: SqlText,
+    default_hint: &'a str,
     error: Option<&'a str>,
     system: Option<SystemRows>,
 }
@@ -371,6 +432,10 @@ impl<'a> Editor<'a> {
             cell,
             position: Position::default(),
             mode: Mode::Navigate,
+            panel: Panel::Columns,
+            extra_filter: SqlText::default(),
+            hint: SqlText::default(),
+            default_hint: "",
             error: None,
             system: None,
         };
@@ -420,10 +485,59 @@ impl<'a> Editor<'a> {
         }
     }
 
+    fn is_text(&self) -> bool {
+        !matches!(self.panel, Panel::Columns) || matches!(self.mode, Mode::Text { .. })
+    }
+
+    fn paste(&mut self, text: &str) {
+        match self.panel {
+            Panel::ExtraFilter => self.extra_filter.paste(text),
+            Panel::Hint => self.hint.paste(text),
+            Panel::Columns => {
+                let Mode::Text { cursor, .. } = &mut self.mode else {
+                    return;
+                };
+                let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
+                self.draft.0[self.row].conditions[self.cell - FIRST_VALUE]
+                    .value
+                    .insert_str(*cursor, &text);
+                *cursor += text.len();
+            }
+        }
+        self.error = None;
+    }
+
     fn handle_key(&mut self, key: KeyEvent) {
-        if self.columns.is_empty()
-            || !matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
-        {
+        if !matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
+            return;
+        }
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            if key.kind == KeyEventKind::Press {
+                let reverse = key.code == KeyCode::BackTab || key.modifiers == KeyModifiers::SHIFT;
+                if matches!(self.mode, Mode::Text { .. }) {
+                    self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                }
+                self.mode = Mode::Navigate;
+                self.panel = match (self.panel, reverse) {
+                    (Panel::Columns, false) | (Panel::Hint, true) => Panel::ExtraFilter,
+                    (Panel::ExtraFilter, false) | (Panel::Columns, true) => Panel::Hint,
+                    (Panel::Hint, false) | (Panel::ExtraFilter, true) => Panel::Columns,
+                };
+            }
+            return;
+        }
+        let text = match self.panel {
+            Panel::Columns => None,
+            Panel::ExtraFilter => Some(&mut self.extra_filter),
+            Panel::Hint => Some(&mut self.hint),
+        };
+        if let Some(text) = text {
+            if text.handle_key(key.code) {
+                self.error = None;
+            }
+            return;
+        }
+        if self.columns.is_empty() {
             return;
         }
         self.mode = match std::mem::take(&mut self.mode) {
@@ -553,6 +667,8 @@ impl<'a> Editor<'a> {
                 if let Some(system) = self.system {
                     reset = reset.with_system_rows(system);
                 }
+                reset.default_hint = self.default_hint;
+                reset.hint.value = self.default_hint.to_owned();
                 *self = reset;
             }
             _ => {}
@@ -640,15 +756,28 @@ impl<'a> Editor<'a> {
         scroll_step: usize,
         focused: bool,
     ) -> Option<ScrollTarget> {
-        let status_height = u16::from(self.error.is_some() && frame.area().height > 1);
-        let [table_area, status, footer] = Layout::vertical([
+        let height = frame.area().height;
+        let table_focused = matches!(self.panel, Panel::Columns);
+        let status_height = u16::from(self.error.is_some() && height > 1);
+        let footer_height = u16::from(table_focused || height > status_height + 1);
+        let fields_height = match height.saturating_sub(status_height + footer_height) {
+            14.. => 5,
+            10.. => 3,
+            4.. => 1,
+            _ => 0,
+        };
+        let extra_height = fields_height.max(u16::from(matches!(self.panel, Panel::ExtraFilter)));
+        let hint_height = fields_height.max(u16::from(matches!(self.panel, Panel::Hint)));
+        let [table_area, extra_area, hint_area, status, footer] = Layout::vertical([
             Constraint::Fill(1),
+            Constraint::Length(extra_height),
+            Constraint::Length(hint_height),
             Constraint::Length(status_height),
-            Constraint::Length(1),
+            Constraint::Length(footer_height),
         ])
         .areas(frame.area());
         let menu_open = matches!(self.mode, Mode::Menu { .. });
-        let border_type = menu_border_type(focused && !menu_open);
+        let border_type = menu_border_type(focused && table_focused && !menu_open);
         let (mut block, borders) = data_block(
             table_area,
             1 + u16::from(!self.columns.is_empty()),
@@ -675,10 +804,22 @@ impl<'a> Editor<'a> {
         } else {
             self.render_grid(frame, body, scroll_target, scroll_step)
         };
+        self.extra_filter.render(
+            frame,
+            extra_area,
+            "ExtraFilter",
+            focused && matches!(self.panel, Panel::ExtraFilter),
+        );
+        self.hint.render(
+            frame,
+            hint_area,
+            "Hint",
+            focused && matches!(self.panel, Panel::Hint),
+        );
         if let Mode::Menu { choices, selected } = &self.mode {
             render_menu(frame, popup_area(frame.area()), choices, *selected);
         }
-        target
+        target.filter(|_| table_focused)
     }
 
     fn render_grid(
@@ -879,9 +1020,48 @@ mod tests {
         view: "DETAIL",
         reference: None,
         ambiguous: false,
+        view_hint: "",
     };
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn sql_fields_are_visible_below_the_table_while_editing() {
+        let columns = [("A visible column".into(), ColumnBase::String)];
+        let mut editor = Editor::new(&columns, ColumnFilters::new(1), 0, None);
+        editor.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        editor.paste("C_1 IS NULL\nOR C_1 = 5");
+        editor.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        editor.paste("ALL_ROWS");
+        let source = Source {
+            target: TARGET,
+            names: ["V", "View"],
+            columns: &columns,
+            connection: "",
+            default_hint: "",
+            pipe: None,
+            error: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                editor.render(frame, &source, None, 0, true);
+            })
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let table = screen.find("A visible column").expect(&screen);
+        let extra = screen.find("C_1 IS NULL").expect(&screen);
+        let hint = screen.find("ALL_ROWS").expect(&screen);
+        assert!(table < extra && extra < hint, "{screen}");
+        assert!(screen.contains("OR C_1 = 5"), "{screen}");
+        assert!(!screen.contains("Tab:"), "{screen}");
+    }
 
     #[test]
     fn filter_shortcut_accepts_both_layouts_and_only_presses() {
@@ -931,6 +1111,7 @@ mod tests {
             names: ["V", "View"],
             columns: &columns,
             connection: "",
+            default_hint: "",
             pipe: None,
             error: None,
         };
@@ -965,6 +1146,7 @@ mod tests {
             names: ["V", "View"],
             columns: &columns,
             connection: "",
+            default_hint: "",
             pipe: None,
             error: None,
         };
@@ -994,6 +1176,7 @@ mod tests {
             names: ["V", "View"],
             columns: &[],
             connection: "",
+            default_hint: "",
             pipe: None,
             error: None,
         };
@@ -1001,7 +1184,7 @@ mod tests {
         let result = edit(
             &mut terminal,
             source,
-            ColumnFilters::new(0),
+            ViewFilterDraft::default(),
             0,
             None,
             &mut |_| {
@@ -1029,6 +1212,7 @@ mod tests {
             names: ["V", "View"],
             columns: &[],
             connection: "",
+            default_hint: "",
             pipe: None,
             error: None,
         };
@@ -1036,7 +1220,7 @@ mod tests {
         let result = edit(
             &mut terminal,
             source,
-            ColumnFilters::new(0),
+            ViewFilterDraft::default(),
             0,
             None,
             &mut |_| {
@@ -1071,6 +1255,7 @@ mod tests {
             names: ["V", "View"],
             columns: &columns,
             connection: "",
+            default_hint: "",
             pipe: None,
             error: None,
         };
@@ -1170,6 +1355,7 @@ mod tests {
             names: ["V", "View"],
             columns: &columns,
             connection: "",
+            default_hint: "",
             pipe: None,
             error: None,
         };
@@ -1267,10 +1453,11 @@ mod tests {
                     names: ["V", "View"],
                     columns: &columns,
                     connection: "",
+                    default_hint: "",
                     pipe: None,
                     error: None,
                 },
-                ColumnFilters::new(1),
+                ViewFilterDraft::default(),
                 0,
                 None,
                 &mut |_| {
@@ -1415,10 +1602,14 @@ mod tests {
                 names: ["V", "View"],
                 columns: &columns,
                 connection: "",
+                default_hint: "",
                 pipe: None,
                 error: None,
             },
-            draft,
+            ViewFilterDraft {
+                columns: draft,
+                ..Default::default()
+            },
             0,
             None,
             &mut |_| {
@@ -1431,7 +1622,7 @@ mod tests {
             panic!("expected an applied null check");
         };
         assert_eq!(
-            applied.0[0].conditions,
+            applied.columns.0[0].conditions,
             [Condition::new(Operator::IsNotNull, "")]
         );
         let xml = quick_xml::se::to_string(&request.user_filter.unwrap().as_borrowed()).unwrap();
@@ -1500,10 +1691,11 @@ mod tests {
                 names: ["V", "View"],
                 columns: &columns,
                 connection: "",
+                default_hint: "",
                 pipe: None,
                 error: None,
             },
-            ColumnFilters::new(1),
+            ViewFilterDraft::default(),
             0,
             None,
             &mut |timeout| {

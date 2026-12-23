@@ -3,8 +3,8 @@ use std::fmt::Write;
 use as2mca_api::responses::View;
 
 use crate::{
-    view_filter::{ColumnFilters, Operator},
-    view_records::ReferenceFilter,
+    view_filter::{Operator, ViewFilterDraft},
+    view_records::{ReferenceFilter, default_hint},
 };
 
 #[derive(Clone, Copy)]
@@ -13,6 +13,7 @@ pub(super) struct Target<'a> {
     pub(super) view: &'a str,
     pub(super) reference: Option<ReferenceFilter<'a>>,
     pub(super) ambiguous: bool,
+    pub(super) view_hint: &'a str,
 }
 
 impl<'a> Target<'a> {
@@ -33,10 +34,11 @@ impl<'a> Target<'a> {
             view: &view.short_name,
             reference,
             ambiguous,
+            view_hint: default_hint(view, ""),
         }
     }
 
-    pub(super) fn commands(self, filters: &ColumnFilters) -> String {
+    pub(super) fn commands(self, draft: &ViewFilterDraft) -> String {
         let mut flags = String::new();
         if let Some(reference) = self.reference {
             if let Some(id) = reference.object_id {
@@ -47,7 +49,7 @@ impl<'a> Target<'a> {
                 let _ = write!(flags, " --collection-id{separator}{}", shell_arg(id));
             }
         }
-        for (index, filter) in filters.0.iter().enumerate() {
+        for (index, filter) in draft.columns.0.iter().enumerate() {
             let column = format!("C_{}", index + 1);
             for condition in &filter.conditions {
                 let label = condition.operator.label();
@@ -66,12 +68,25 @@ impl<'a> Target<'a> {
                 let _ = write!(flags, " --case-sensitive {column}");
             }
         }
+        if !draft.extra_filter.trim().is_empty() {
+            let _ = write!(flags, " --extra-filter={}", shell_arg(&draft.extra_filter));
+        }
+        let mut note = "";
+        if !draft.hint.trim().is_empty() {
+            if self.view_hint.is_empty() {
+                let _ = write!(flags, " --hint={}", shell_arg(&draft.hint));
+            } else if draft.hint != self.view_hint {
+                note = "\n# Команды используют Hints представления.";
+            }
+        }
         let class = shell_arg(self.class_id);
         let view = shell_arg(self.view);
         if self.class_id.starts_with('-') || self.view.starts_with('-') {
-            format!("termnav tui{flags} -- {class} {view}\ntermnav view{flags} -- {class} {view}")
+            format!(
+                "termnav tui{flags} -- {class} {view}\ntermnav view{flags} -- {class} {view}{note}"
+            )
         } else {
-            format!("termnav tui {class} {view}{flags}\ntermnav view {class} {view}{flags}")
+            format!("termnav tui {class} {view}{flags}\ntermnav view {class} {view}{flags}{note}")
         }
     }
 }

@@ -48,6 +48,16 @@ struct Args {
     #[arg(long, global = true, env = "TERMNAV_ROWS_LIMIT", default_value_t = 300)]
     rows_limit: i64,
 
+    /// Подсказка оптимизатору для представлений без Hints
+    #[arg(
+        long,
+        global = true,
+        env = "TERMNAV_HINT",
+        value_name = "ПОДСКАЗКА",
+        default_value = ""
+    )]
+    hint: String,
+
     /// Интервал опроса канала в TUI и pipe --watch
     #[arg(
         long,
@@ -72,7 +82,7 @@ enum Mode {
     },
     /// Открыть интерактивный интерфейс
     #[command(group(clap::ArgGroup::new("startup_filter")
-        .args(["filter", "case_sensitive", "id", "collection_id"])
+        .args(["filter", "case_sensitive", "extra_filter", "id", "collection_id"])
         .multiple(true)
         .requires_all(["class_short_name", "view_short_name"])))]
     Tui {
@@ -256,7 +266,10 @@ async fn run(args: Args, pipe_interval: Duration) -> Result<(), Error> {
         args.mode,
         &client,
         &session,
-        args.rows_limit,
+        view_records::RowOptions {
+            limit: args.rows_limit,
+            default_hint: &args.hint,
+        },
         &username,
         &args.url,
         pipe_interval,
@@ -280,7 +293,7 @@ async fn run_mode(
     mode: Option<Mode>,
     client: &Client,
     session: &Session,
-    rows_limit: i64,
+    row_options: view_records::RowOptions<'_>,
     username: &str,
     url: &str,
     pipe_interval: Duration,
@@ -314,7 +327,7 @@ async fn run_mode(
             let result = terminal::show_classes(
                 client,
                 session_id,
-                rows_limit,
+                row_options,
                 class_short_name.as_deref(),
                 view_short_name
                     .as_deref()
@@ -377,10 +390,11 @@ async fn run_mode(
                     client,
                     id: session_id,
                     job: None,
+                    default_hint: row_options.default_hint,
                 },
                 &class_id,
                 view,
-                rows_limit,
+                row_options.limit,
                 reference.filter(),
                 &filters,
             )
