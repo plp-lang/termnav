@@ -996,7 +996,13 @@ where
                     {
                         Outcome::Completed(Ok(list)) => {
                             if matches!(
-                                list.show(terminal, session, read_event).await?,
+                                list.show(
+                                    terminal,
+                                    session,
+                                    [&view_short_name, &view_name],
+                                    read_event,
+                                )
+                                .await?,
                                 Navigation::Quit
                             ) {
                                 return Ok(Navigation::Quit);
@@ -1239,6 +1245,11 @@ fn data_block(area: Rect, body_rows: u16, border_type: BorderType) -> (Block<'st
 fn named_title(short_name: &str, full_name: &str, border_type: BorderType) -> String {
     let separator = border_type.to_border_set().vertical_left;
     format!(" {short_name} {separator} {full_name} ")
+}
+
+fn view_title(screen: &str, [short_name, full_name]: [&str; 2], border_type: BorderType) -> String {
+    let separator = border_type.to_border_set().vertical_left;
+    format!(" {screen} {separator} {short_name} {separator} {full_name} ")
 }
 
 fn data_title(
@@ -2157,7 +2168,10 @@ mod tests {
             assert!(requests[3].contains("<ObjectStatesHistoryGet"));
             assert!(requests[3].contains(r#"ObjectID="42""#));
             assert!(requests[3].contains(r#"ClassID="SUBCLASS""#));
-            assert!(output.contains("История состояний"), "{output}");
+            assert!(
+                output.starts_with("┏ История состояний ┃ DETAIL ┃ Детали "),
+                "{output}"
+            );
             assert!(output.contains("Previous state"), "{output}");
         }
     }
@@ -2194,7 +2208,11 @@ mod tests {
             assert!(requests[3].contains(r#"ClassID="SUBCLASS""#));
             assert!(requests[3].contains(r#"Qual="SECOND""#));
             assert_eq!(requests[4], requests[3]);
-            assert!(output.contains("История значения: Second"), "{output}");
+            assert!(
+                output.starts_with("┏ История значений ┃ DETAIL ┃ Детали "),
+                "{output}"
+            );
+            assert!(output.contains(" · Колонка: Second"), "{output}");
             assert!(output.contains("Previous value"), "{output}");
         }
     }
@@ -2255,7 +2273,10 @@ mod tests {
         .await;
 
         let heading: String = output.chars().take(240).collect();
-        assert!(heading.starts_with("┏ DETAIL ┃ Детали "), "{heading:?}");
+        assert!(
+            heading.starts_with("┏ Записи ┃ DETAIL ┃ Детали "),
+            "{heading:?}"
+        );
         assert!(output.contains("Нет колонок"), "{output:?}");
         assert!(heading.contains("Строк: 0 · "), "{heading:?}");
         assert!(!output.contains("Строк: 0 · —"), "{output:?}");
@@ -2454,6 +2475,10 @@ mod tests {
         let rows = r#"<Response><ViewData><Row><RowItem ColumnName="ID" Value="86753"/><RowItem ColumnName="CLASS_ID" Value="ACTUAL_CLASS"/><RowItem ColumnName="C_1" Value="Visible"/></Row></ViewData></Response>"#;
         let responses = [REFERENCE_SOURCE[0], REFERENCE_TARGET_COLUMNS, rows];
         let (_, output) = open_views_with_keys(responses, [KeyCode::Char('i')]).await;
+        assert!(
+            output.starts_with("┏ Инспектор колонок ┃ SOURCE ┃ Источник "),
+            "{output}"
+        );
         assert!(output.contains("ID       86753"), "{output}");
         assert!(output.contains("CLASS_ID ACTUAL_CLASS"), "{output}");
         let (_, output) = open_views_with_keys(responses, []).await;
@@ -2674,6 +2699,19 @@ mod tests {
         .await;
         assert_eq!(requests.len(), 4, "{output}");
         assert!(requests[2].contains(r#"Hint="""#));
+        assert!(
+            output.starts_with("┌ Записи │ LINK │ Связанный объект "),
+            "{output}"
+        );
+        assert!(output.contains(" · Фильтр активен"), "{output}");
+        assert!(
+            !output
+                .chars()
+                .take(240)
+                .collect::<String>()
+                .contains("Фильтр активен"),
+            "{output}"
+        );
         assert!(!requests[3].contains("Hint="));
         for request in &requests[2..] {
             assert!(
@@ -3007,7 +3045,10 @@ mod tests {
         assert_eq!(requests.len(), 2, "{requests:?}");
         assert!(requests[1].contains("ViewColumnsGet"));
         assert!(requests[1].contains(r#"ViewID="43""#), "{requests:?}");
-        assert!(output.starts_with("┏ LINK ┃ Связанный объект "), "{output}");
+        assert!(
+            output.starts_with("┏ Фильтр ┃ LINK ┃ Связанный объект "),
+            "{output}"
+        );
     }
 
     #[tokio::test]
@@ -3819,6 +3860,10 @@ mod tests {
             assert!(requests[3].contains("ObjectBackwardReferencesGet"));
             assert!(requests[3].contains(r#"ObjectID="77""#));
             assert!(requests[3].contains(r#"ClassID="CHILD""#));
+            assert!(
+                output.starts_with("┏ Обратные ссылки ┃ SOURCE ┃ Источник "),
+                "{output}"
+            );
             assert!(output.contains("Счета"), "{output}");
             assert!(output.contains("Владелец"), "{output}");
             for header in [
@@ -4802,7 +4847,7 @@ mod tests {
             keys([KeyCode::Esc]),
         )
         .unwrap();
-        assert!(terminal_text(&terminal).starts_with("┏ DETAIL"));
+        assert!(terminal_text(&terminal).starts_with("┏ Записи"));
     }
 
     #[test]

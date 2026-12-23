@@ -14,7 +14,7 @@ use ratatui::{
 use super::{
     Navigation, Session, ViewReference, back_key, data_block,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    filter, help, info, interrupted, render_footer, show_views,
+    filter, help, info, interrupted, render_footer, show_views, view_title,
 };
 use crate::view_records::{ReferenceFilter, Referencing, SYSTEM_COLUMNS, ViewRecord};
 
@@ -79,6 +79,7 @@ impl List {
         self,
         terminal: &mut Terminal<B>,
         session: &Session<'_>,
+        view_names: [&str; 2],
         read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
     ) -> io::Result<Navigation>
     where
@@ -121,7 +122,7 @@ impl List {
                         Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
                             .areas(frame.area());
                     let (block, _) = data_block(area, 2, BorderType::Thick);
-                    let block = block.title(format!(" {TITLE} "));
+                    let block = block.title(view_title(TITLE, view_names, BorderType::Thick));
                     let body = block.inner(area);
                     frame.render_widget(block, area);
                     if self.entries.is_empty() {

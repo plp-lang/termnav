@@ -59,13 +59,18 @@ pub(super) struct Request<'a> {
 }
 
 pub(super) struct Screen {
-    pub(super) title: String,
+    pub(super) heading: Heading,
     pub(super) table: info::Table,
+}
+
+pub(super) struct Heading {
+    pub(super) title: &'static str,
+    pub(super) column_status: Option<String>,
 }
 
 impl Request<'_> {
     pub(super) async fn load(self, client: &Client, session_id: &str) -> Result<Screen, Error> {
-        let (title, value_header, rows) = match self.column {
+        let (heading, value_header, rows) = match self.column {
             None => {
                 let rows = client
                     .object_states_history_get(session_id, self.object_id, self.class_id)
@@ -73,7 +78,14 @@ impl Request<'_> {
                     .into_iter()
                     .map(|item| vec![item.time, item.state_name, item.user_name, item.user_id])
                     .collect();
-                ("История состояний".into(), "Состояние", rows)
+                (
+                    Heading {
+                        title: "История состояний",
+                        column_status: None,
+                    },
+                    "Состояние",
+                    rows,
+                )
             }
             Some(column) => {
                 let rows = client
@@ -88,14 +100,17 @@ impl Request<'_> {
                     .map(|item| vec![item.time, item.value, item.user_name, item.user_id])
                     .collect();
                 (
-                    format!("История значения: {}", single_line(&column.name)),
+                    Heading {
+                        title: "История значений",
+                        column_status: Some(format!("Колонка: {}", single_line(&column.name))),
+                    },
                     "Значение",
                     rows,
                 )
             }
         };
         Ok(Screen {
-            title,
+            heading,
             table: info::Table::new(
                 vec!["Время", value_header, "Пользователь", "ID пользователя"],
                 rows,

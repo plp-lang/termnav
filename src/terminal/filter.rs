@@ -23,9 +23,9 @@ use ratatui::{
 use super::{
     NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTION_STYLE, back_key, data_block,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    filter_command, help, interrupted, menu_border_type, named_title, pipe, popup_block,
+    filter_command, help, interrupted, menu_border_type, pipe, popup_block,
     records::{Grid, Position, ScrollTarget},
-    render_footer,
+    render_footer, view_title,
 };
 use crate::{
     names::single_line,
@@ -784,8 +784,7 @@ impl<'a> Editor<'a> {
             border_type,
         );
         if borders.contains(Borders::TOP) {
-            let [short_name, full_name] = source.names;
-            block = block.title(named_title(short_name, full_name, border_type));
+            block = block.title(view_title("Фильтр", source.names, border_type));
         }
         let body = block.inner(table_area);
         frame.render_widget(block, table_area);
@@ -1055,6 +1054,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
+        assert!(screen.starts_with("┌ Фильтр │ V │ View "), "{screen}");
         let table = screen.find("A visible column").expect(&screen);
         let extra = screen.find("C_1 IS NULL").expect(&screen);
         let hint = screen.find("ALL_ROWS").expect(&screen);
@@ -1272,7 +1272,7 @@ mod tests {
                 .collect::<String>()
         };
         let title = row(terminal.backend(), 0);
-        assert!(title.starts_with("┏ V ┃ View "), "{title}");
+        assert!(title.starts_with("┏ Фильтр ┃ V ┃ View "), "{title}");
         let header = row(terminal.backend(), 1);
         let headers = [
             "№",

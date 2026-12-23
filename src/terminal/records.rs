@@ -20,8 +20,8 @@ use super::{
     backward_references, count_key, data_block, data_title,
     exit_confirmation::{ExitConfirmation, KeyAction},
     export_dialog, filter, help, history, info, interrupted, lob_dialog, menu_border_type,
-    move_selection, named_title, pipe, refresh_key, render_footer, render_list_search,
-    render_scrolling_cell, search_key,
+    move_selection, pipe, refresh_key, render_footer, render_list_search, render_scrolling_cell,
+    search_key, view_title,
 };
 use crate::{
     names::single_line,
@@ -194,12 +194,12 @@ pub(super) struct Messages<'a> {
 
 struct Details {
     table: info::Table,
-    history_title: Option<String>,
+    history: Option<history::Heading>,
 }
 
 pub(super) fn browse<'a, B: Backend>(
     terminal: &mut Terminal<B>,
-    [short_name, full_name]: [&str; 2],
+    view_names: [&str; 2],
     records: Result<&'a ViewRecords, &str>,
     messages: Messages<'_>,
     position: &mut Position,
@@ -221,7 +221,7 @@ where
     let mut guide: Option<help::Guide> = None;
     let mut details = messages.history.map(|screen| Details {
         table: screen.table,
-        history_title: Some(screen.title),
+        history: Some(screen.heading),
     });
     let mut export = position.pending_export.take();
     let mut lob = position.pending_lob.take();
@@ -274,25 +274,15 @@ where
                     MarkAction::Remove => "Снятие выделения",
                 });
                 if borders.contains(Borders::TOP) {
-                    let title = if let Some(details) = &details {
-                        match &details.history_title {
-                            Some(title) => format!(" {title} "),
-                            None => " Инспектор колонок ".into(),
-                        }
-                    } else {
-                        let mut title = named_title(short_name, full_name, border_type);
-                        if messages.filtered {
-                            title.push_str("· Фильтр активен ");
-                        }
-                        title
+                    let (screen, rows, elapsed) = match &details {
+                        Some(Details {
+                            table,
+                            history: Some(history),
+                        }) => (history.title, table.row_count(), None),
+                        Some(_) => ("Инспектор колонок", received_rows, messages.elapsed),
+                        None => ("Записи", received_rows, messages.elapsed),
                     };
-                    let history = details
-                        .as_ref()
-                        .filter(|details| details.history_title.is_some());
-                    let (rows, elapsed) = history
-                        .map_or((received_rows, messages.elapsed), |details| {
-                            (details.table.row_count(), None)
-                        });
+                    let title = view_title(screen, view_names, border_type);
                     block = data_title(block, title, table_area.width, rows, elapsed);
                 }
                 let body = block.inner(table_area);
@@ -309,7 +299,7 @@ where
                         next_target = details
                             .table
                             .render(frame, body, scroll_target, scroll_step);
-                        if details.history_title.is_some() && details.table.row_count() == 0 {
+                        if details.history.is_some() && details.table.row_count() == 0 {
                             frame.render_widget(
                                 Paragraph::new("История пуста"),
                                 Rect {
@@ -361,7 +351,14 @@ where
                 if let Some(status) = status {
                     frame.render_widget(Paragraph::new(single_line(status)), status_area);
                 }
-                render_footer(frame, footer, connection, marking_label);
+                let footer_status = match &details {
+                    Some(details) => details
+                        .history
+                        .as_ref()
+                        .and_then(|history| history.column_status.as_deref()),
+                    None => marking_label.or(messages.filtered.then_some("Фильтр активен")),
+                };
+                render_footer(frame, footer, connection, footer_status);
                 let mut popup_area = frame.area();
                 popup_area.height = popup_area.height.saturating_sub(footer.height);
                 if let Some(popup) = &mut popup {
@@ -433,7 +430,7 @@ where
         } else if let Some(dialog) = &lob {
             dialog.help_section()
         } else if let Some(details) = &details {
-            Some(if details.history_title.is_some() {
+            Some(if details.history.is_some() {
                 help::Section::History
             } else {
                 help::Section::RecordInfo
@@ -514,7 +511,7 @@ where
             continue;
         }
         if let Some(current) = &mut details {
-            if back_key(key) || (current.history_title.is_none() && info::opens(key)) {
+            if back_key(key) || (current.history.is_none() && info::opens(key)) {
                 details = None;
                 scroll_target = None;
             } else {
@@ -579,7 +576,7 @@ where
                 .unwrap_or_default();
             details = Some(Details {
                 table: info::record(&records.columns, items)?,
-                history_title: None,
+                history: None,
             });
             marking = None;
             scroll_target = None;
@@ -587,6 +584,7 @@ where
         }
         if records.is_ok() && export_dialog::Dialog::opens(key) {
             marking = None;
+            let [short_name, _] = view_names;
             export = Some(export_dialog::Dialog::new(
                 short_name,
                 received_rows,
