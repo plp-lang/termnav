@@ -20,8 +20,8 @@ use super::{
     backward_references, count_key, data_block, data_title,
     exit_confirmation::{ExitConfirmation, KeyAction},
     export_dialog, filter, help, history, info, interrupted, lob_dialog, menu_border_type,
-    move_selection, pipe, refresh_key, render_footer, render_list_search, render_scrolling_cell,
-    search_key, view_title,
+    move_selection, palette, pipe, refresh_key, render_footer, render_list_search,
+    render_scrolling_cell, search_key, view_title,
 };
 use crate::{
     names::single_line,
@@ -197,6 +197,80 @@ struct Details {
     history: Option<history::Heading>,
 }
 
+fn record_commands(
+    commands: &mut Vec<palette::Command>,
+    grid: Option<&(&ViewRecords, Grid)>,
+    position: &Position,
+) {
+    use palette::Command;
+
+    if let Some((records, grid)) = grid {
+        commands.extend([
+            Command::letter("Открыть фильтр по колонкам", "f", 'f'),
+            Command::letter("Экспортировать записи", "e", 'e'),
+            Command::letter("Подсчитать записи", "n", 'n'),
+            Command::letter("Начать поиск по записям", "/", '/'),
+        ]);
+        let row = grid
+            .selected_source_row()
+            .and_then(|index| records.rows.get(index));
+        let column = visible_columns(&records.columns).nth(grid.column);
+        if !records.columns.is_empty() || row.is_some() {
+            commands.push(Command::letter("Открыть инспектор колонок", "i", 'i'));
+        }
+        if backward_references::Request::new(row).is_ok() {
+            commands.push(Command::letter("Показать обратные ссылки", "b", 'b'));
+        }
+        if history::Kind::States.request(row, column).is_ok() {
+            commands.push(Command::letter(
+                "Показать историю состояний записи",
+                "s",
+                's',
+            ));
+        }
+        if history::Kind::Values.request(row, column).is_ok() {
+            commands.push(Command::letter(
+                "Показать историю значения ячейки",
+                "v",
+                'v',
+            ));
+        }
+        if row.is_some()
+            && position.selection.focus == Focus::Rows
+            && records.headers.get(grid.column).is_some()
+        {
+            commands.push(Command::key(
+                "Открыть значение, ссылку, коллекцию или файл",
+                "enter",
+                KeyCode::Enter,
+            ));
+        }
+        if !grid.widths.is_empty() {
+            commands.push(Command::key(
+                "Переключиться между строками и колонками",
+                "tab",
+                KeyCode::Tab,
+            ));
+            if position.selection.focused_index(grid).is_some() {
+                commands.push(Command::key(
+                    "Начать или закончить выделение диапазона",
+                    "space",
+                    KeyCode::Char(' '),
+                ));
+            }
+        }
+    }
+    commands.push(Command::letter("Обновить таблицу записей", "r", 'r'));
+    let back = if !position.query.is_empty() {
+        "Сбросить поиск"
+    } else if !position.selection.rows.is_empty() || !position.selection.columns.is_empty() {
+        "Снять отметки"
+    } else {
+        "Вернуться назад"
+    };
+    commands.push(Command::key(back, "esc", KeyCode::Esc));
+}
+
 pub(super) fn browse<'a, B: Backend>(
     terminal: &mut Terminal<B>,
     view_names: [&str; 2],
@@ -219,6 +293,7 @@ where
     });
     let mut popup = messages.count.map(help::Popup::count);
     let mut guide: Option<help::Guide> = None;
+    let mut palette = palette::Palette::default();
     let mut details = messages.history.map(|screen| Details {
         table: screen.table,
         history: Some(screen.heading),
@@ -236,7 +311,8 @@ where
         terminal
             .draw(|frame| {
                 let height = frame.area().height;
-                let modal = guide.is_some()
+                let modal = palette.is_open()
+                    || guide.is_some()
                     || popup.is_some()
                     || export.is_some()
                     || lob.is_some()
@@ -385,6 +461,7 @@ where
                 if let Some(guide) = &mut guide {
                     guide.render(frame, popup_area);
                 }
+                palette.render(frame, frame.area());
             })
             .map_err(io::Error::other)?;
 
@@ -395,7 +472,8 @@ where
         }
         let timeout = scroll_target
             .filter(|_| {
-                guide.is_none()
+                !palette.is_open()
+                    && guide.is_none()
                     && popup.is_none()
                     && export.is_none()
                     && lob.is_none()
@@ -410,6 +488,9 @@ where
         let Event::Key(key) = input else {
             match input {
                 Event::Resize(..) => scroll_target = None,
+                Event::Paste(text) => {
+                    palette.paste(&text);
+                }
                 Event::FocusLost => marking = None,
                 _ => {}
             }
@@ -421,7 +502,9 @@ where
         if key.kind == KeyEventKind::Repeat && key.code == KeyCode::Esc {
             continue;
         }
-        let section = if exit.is_open() {
+        let section = if guide.is_some() {
+            Some(help::Section::Help)
+        } else if exit.is_open() {
             Some(help::Section::Exit)
         } else if let Some(window) = &popup {
             Some(window.section())
@@ -438,20 +521,28 @@ where
         } else {
             (!position.editing_search).then_some(help::Section::Records)
         };
-        if help::route(&mut guide, key, section) {
-            marking = None;
+        let Some(palette::Action::Key(key)) = palette.route(
+            key,
+            section,
+            messages.pipe.is_some(),
+            |commands| match section {
+                Some(help::Section::Records) => {
+                    record_commands(commands, grid.as_ref().ok(), position);
+                }
+                Some(help::Section::Exit) => commands.extend(exit.palette_command()),
+                _ => {}
+            },
+        ) else {
+            continue;
+        };
+        if section.is_some()
+            && pipe::show_if_requested(messages.pipe, key, terminal, connection, &mut read_event)?
+        {
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
             continue;
         }
-        if !position.editing_search
-            && !export
-                .as_ref()
-                .is_some_and(export_dialog::Dialog::is_editing_input)
-            && !lob
-                .as_deref()
-                .is_some_and(lob_dialog::Dialog::is_editing_input)
-            && pipe::show_if_requested(messages.pipe, key, terminal, connection, &mut read_event)?
-        {
+        if help::route(&mut guide, key, section) {
+            marking = None;
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
             continue;
         }

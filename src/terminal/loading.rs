@@ -1,6 +1,12 @@
-use std::{future::Future, io, time::Duration};
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
 
-use crossterm::event::{Event, KeyCode, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{
     Terminal,
     backend::Backend,
@@ -14,7 +20,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use super::{
     Session, back_key,
     exit_confirmation::{ExitConfirmation, KeyAction, render_confirmation},
-    help, interrupted, render_footer,
+    help, interrupted, palette, pipe, render_footer,
 };
 
 pub(super) enum Outcome<T> {
@@ -56,6 +62,7 @@ where
 {
     let mut exit = ExitConfirmation::default();
     let mut guide = None;
+    let mut palette = palette::Palette::default();
     let mut cancel = false;
     let mut animation = LoadingAnimation::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(16));
@@ -73,11 +80,11 @@ where
             None,
         )?;
         loop {
-            if completed.is_none() || cancel || exit.is_open() || guide.is_some() {
+            if completed.is_none() || cancel || exit.is_open() || guide.is_some() || palette.is_open() {
                 tokio::select! {
                     result = &mut request, if completed.is_none() => completed = Some(result),
                     _ = ticker.tick() => {}
-                    _ = animation.advance(), if completed.is_none() && guide.is_none() => {
+                    _ = animation.advance(), if completed.is_none() && guide.is_none() && !palette.is_open() => {
                         draw(terminal, session.connection, message, animation.frame, cancel, &exit, None)?;
                     }
                 }
@@ -86,6 +93,7 @@ where
             let Some(event) = read_event(Some(Duration::ZERO))? else {
                 if !exit.is_open()
                     && guide.is_none()
+                    && !palette.is_open()
                     && !cancel
                     && let Some(result) = completed.take()
                 {
@@ -93,7 +101,9 @@ where
                 }
                 continue;
             };
-            let section = if exit.is_open() {
+            let section = if guide.is_some() {
+                help::Section::Help
+            } else if exit.is_open() {
                 help::Section::Exit
             } else if cancel {
                 help::Section::Cancel
@@ -101,25 +111,37 @@ where
                 help::Section::Loading
             };
             match event {
-                Event::Key(key) if help::route(&mut guide,key,Some(section)) => {}
-                Event::Key(key) => match exit.handle_key(key, false) {
-                    KeyAction::Interrupt => break Err(interrupted()),
-                    KeyAction::Handled => cancel = false,
-                    KeyAction::Pass if key.kind == KeyEventKind::Press => {
-                        if cancel {
-                            match key.code {
-                                KeyCode::Enter => break Ok(Outcome::Cancelled),
-                                KeyCode::Esc => cancel = false,
-                                _ => continue,
+                Event::Key(key) => {
+                    let action = palette.route(key, Some(section), session.pipe.is_some(), |commands| {
+                        if section == help::Section::Exit {
+                            commands.extend(exit.palette_command());
+                        }
+                    });
+                    if let Some(palette::Action::Key(key)) = action
+                        && !show_pipe(terminal, session, key, read_event, request.as_mut(), &mut completed)?
+                        && !help::route(&mut guide, key, Some(section))
+                    {
+                        match exit.handle_key(key, false) {
+                            KeyAction::Interrupt => break Err(interrupted()),
+                            KeyAction::Handled => cancel = false,
+                            KeyAction::Pass if key.kind == KeyEventKind::Press => {
+                                if cancel {
+                                    match key.code {
+                                        KeyCode::Enter => break Ok(Outcome::Cancelled),
+                                        KeyCode::Esc => cancel = false,
+                                        _ => continue,
+                                    }
+                                } else if back_key(key) {
+                                    cancel = true;
+                                } else {
+                                    continue;
+                                }
                             }
-                        } else if back_key(key) {
-                            cancel = true;
-                        } else {
-                            continue;
+                            _ => continue,
                         }
                     }
-                    _ => continue,
-                },
+                }
+                Event::Paste(text) if palette.paste(&text) => {}
                 Event::Resize(..) => {}
                 _ => continue,
             }
@@ -130,7 +152,7 @@ where
                 animation.frame,
                 cancel,
                 &exit,
-                guide.as_mut(),
+                Some((&mut guide, &mut palette)),
             )?;
         }
     }
@@ -141,27 +163,7 @@ where
         return outcome;
     }
     if let Some(job) = session.job.take() {
-        let exit = ExitConfirmation::default();
-        let mut animation = LoadingAnimation::new();
-        let mut redraw = |animation_frame| {
-            draw(
-                terminal,
-                session.connection,
-                "Отмена серверного задания…",
-                animation_frame,
-                false,
-                &exit,
-                None,
-            )
-        };
-        let mut display = redraw(animation.frame);
-        let mut delete = std::pin::pin!(session.client.view_data_job_delete(session.id, job));
-        let deletion = loop {
-            tokio::select! {
-                result = &mut delete => break result,
-                _ = animation.advance(), if display.is_ok() => display = redraw(animation.frame),
-            }
-        };
+        let (deletion, display) = delete_job(terminal, session, job, read_event).await;
         if let Err(error) = deletion {
             let message = format!("Не удалось удалить серверное задание {job}: {error}");
             if matches!(outcome, Ok(Outcome::Cancelled)) {
@@ -175,6 +177,129 @@ where
     outcome
 }
 
+fn show_pipe<B: Backend, T>(
+    terminal: &mut Terminal<B>,
+    session: &Session<'_>,
+    key: KeyEvent,
+    read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
+    mut request: Pin<&mut impl Future<Output = T>>,
+    completed: &mut Option<T>,
+) -> io::Result<bool>
+where
+    B::Error: Send + Sync + 'static,
+{
+    pipe::show_if_requested(
+        session.pipe,
+        key,
+        terminal,
+        session.connection,
+        &mut |timeout| {
+            // The viewer reads input on a timer; let the pending request make progress on each tick.
+            if completed.is_none()
+                && let Poll::Ready(result) = request
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+            {
+                *completed = Some(result);
+            }
+            read_event(timeout)
+        },
+    )
+}
+
+async fn delete_job<B: Backend>(
+    terminal: &mut Terminal<B>,
+    session: &Session<'_>,
+    job: i32,
+    read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
+) -> (Result<(), as2mca_api::error::Error>, io::Result<()>)
+where
+    B::Error: Send + Sync + 'static,
+{
+    const MESSAGE: &str = "Отмена серверного задания…";
+    let exit = ExitConfirmation::default();
+    let mut guide = None;
+    let mut palette = palette::Palette::default();
+    let mut animation = LoadingAnimation::new();
+    let mut display = draw(
+        terminal,
+        session.connection,
+        MESSAGE,
+        animation.frame,
+        false,
+        &exit,
+        None,
+    );
+    let mut ticker = tokio::time::interval(Duration::from_millis(16));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut delete = std::pin::pin!(session.client.view_data_job_delete(session.id, job));
+    let mut deleted = None;
+    loop {
+        if deleted.is_none() || (display.is_ok() && (palette.is_open() || guide.is_some())) {
+            tokio::select! {
+                result = &mut delete, if deleted.is_none() => deleted = Some(result),
+                _ = ticker.tick() => {}
+                _ = animation.advance(), if display.is_ok() && guide.is_none() && !palette.is_open() => {
+                    display = draw(terminal, session.connection, MESSAGE, animation.frame, false, &exit, None);
+                }
+            }
+        }
+        if display.is_err() {
+            if let Some(result) = deleted {
+                return (result, display);
+            }
+            continue;
+        }
+        let section = if guide.is_some() {
+            help::Section::Help
+        } else {
+            help::Section::Cancelling
+        };
+        let event = read_event(Some(Duration::ZERO)).and_then(|event| match event {
+            Some(Event::Key(key)) => {
+                if let Some(palette::Action::Key(key)) =
+                    palette.route(key, Some(section), session.pipe.is_some(), |_| {})
+                    && !show_pipe(
+                        terminal,
+                        session,
+                        key,
+                        read_event,
+                        delete.as_mut(),
+                        &mut deleted,
+                    )?
+                    && !help::route(&mut guide, key, Some(section))
+                {
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            Some(Event::Resize(..)) => Ok(true),
+            Some(Event::Paste(text)) => Ok(palette.paste(&text)),
+            _ => Ok(false),
+        });
+        match event {
+            Ok(true) => {
+                display = draw(
+                    terminal,
+                    session.connection,
+                    MESSAGE,
+                    animation.frame,
+                    false,
+                    &exit,
+                    Some((&mut guide, &mut palette)),
+                );
+            }
+            Ok(false) if guide.is_none() && !palette.is_open() => {
+                if let Some(result) = deleted {
+                    return (result, display);
+                }
+            }
+            Err(error) => display = Err(error),
+            _ => {}
+        }
+    }
+}
+
 fn draw<B: Backend>(
     terminal: &mut Terminal<B>,
     connection: &str,
@@ -182,7 +307,7 @@ fn draw<B: Backend>(
     animation_frame: usize,
     cancel: bool,
     exit: &ExitConfirmation,
-    guide: Option<&mut help::Guide>,
+    overlays: Option<(&mut Option<help::Guide>, &mut palette::Palette)>,
 ) -> io::Result<()>
 where
     B::Error: Send + Sync + 'static,
@@ -203,8 +328,11 @@ where
                 );
             }
             exit.render(frame, area);
-            if let Some(guide) = guide {
-                guide.render(frame, body);
+            if let Some((guide, palette)) = overlays {
+                if let Some(guide) = guide {
+                    guide.render(frame, body);
+                }
+                palette.render(frame, area);
             }
         })
         .map(|_| ())

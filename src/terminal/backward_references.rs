@@ -14,7 +14,7 @@ use ratatui::{
 use super::{
     Navigation, Session, ViewReference, back_key, data_block,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    filter, help, info, interrupted, render_footer, show_views, view_title,
+    filter, help, info, interrupted, palette, pipe, render_footer, show_views, view_title,
 };
 use crate::view_records::{ReferenceFilter, Referencing, SYSTEM_COLUMNS, ViewRecord};
 
@@ -115,6 +115,7 @@ impl List {
         let mut status = session.notice.take();
         let mut exit = ExitConfirmation::default();
         let mut guide: Option<help::Guide> = None;
+        let mut palette = palette::Palette::default();
         loop {
             terminal
                 .draw(|frame| {
@@ -135,18 +136,67 @@ impl List {
                     if let Some(guide) = &mut guide {
                         guide.render(frame, area);
                     }
+                    palette.render(frame, frame.area());
                 })
                 .map_err(io::Error::other)?;
 
-            let Some(Event::Key(key)) = read_event(None)? else {
+            let Some(event) = read_event(None)? else {
                 continue;
             };
-            let section = if exit.is_open() {
+            let Event::Key(key) = event else {
+                if let Event::Paste(text) = event {
+                    palette.paste(&text);
+                }
+                continue;
+            };
+            let section = if guide.is_some() {
+                help::Section::Help
+            } else if exit.is_open() {
                 help::Section::Exit
             } else {
                 help::Section::BackwardReferences
             };
-            if help::route(&mut guide, key, Some(section)) {
+            let Some(palette::Action::Key(key)) =
+                palette.route(key, Some(section), session.pipe.is_some(), |commands| {
+                    use palette::Command;
+                    match section {
+                        help::Section::BackwardReferences => {
+                            if let Some(entry) = table
+                                .state()
+                                .selected()
+                                .and_then(|row| self.entries.get(row))
+                                && field(entry.class_id.as_deref()).is_some()
+                                && field(entry.qual.as_deref()).is_some()
+                            {
+                                commands.extend([
+                                    Command::key(
+                                        "Выбрать представление ссылающегося класса",
+                                        "enter",
+                                        KeyCode::Enter,
+                                    ),
+                                    Command::letter(
+                                        "Открыть фильтр по колонкам представления",
+                                        "f",
+                                        'f',
+                                    ),
+                                ]);
+                            }
+                            commands.push(Command::key(
+                                "Вернуться к исходной записи",
+                                "esc",
+                                KeyCode::Esc,
+                            ));
+                        }
+                        help::Section::Exit => commands.extend(exit.palette_command()),
+                        _ => {}
+                    }
+                })
+            else {
+                continue;
+            };
+            if pipe::show_if_requested(session.pipe, key, terminal, session.connection, read_event)?
+                || help::route(&mut guide, key, Some(section))
+            {
                 continue;
             }
             match exit.handle_key(key, false) {

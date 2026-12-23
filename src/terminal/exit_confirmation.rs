@@ -7,7 +7,7 @@ use ratatui::{
     widgets::{Clear, Paragraph, Wrap},
 };
 
-use super::{popup_block, q_key};
+use super::{palette::Command, popup_block, q_key};
 
 #[derive(Debug, Default)]
 pub(super) struct ExitConfirmation {
@@ -25,6 +25,16 @@ pub(super) enum KeyAction {
 impl ExitConfirmation {
     pub(super) fn is_open(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(super) fn palette_command(&self) -> Option<Command> {
+        let key = self.pending?;
+        let shortcut = match key.code {
+            KeyCode::Char('c' | 'C' | 'с' | 'С') => "ctrl+c",
+            KeyCode::Char('d' | 'D' | 'в' | 'В') => "ctrl+d",
+            _ => "q",
+        };
+        Some(Command::event("Подтвердить выход", shortcut, key))
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent, quit_enabled: bool) -> KeyAction {

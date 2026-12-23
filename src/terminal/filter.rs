@@ -23,7 +23,7 @@ use ratatui::{
 use super::{
     NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTION_STYLE, back_key, data_block,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    filter_command, help, interrupted, menu_border_type, pipe, popup_block,
+    filter_command, help, interrupted, menu_border_type, palette, pipe, popup_block,
     records::{Grid, Position, ScrollTarget},
     render_footer, view_title,
 };
@@ -142,6 +142,7 @@ where
     let mut exit = ExitConfirmation::default();
     let mut popup: Option<help::Popup<'_>> = None;
     let mut guide: Option<help::Guide> = None;
+    let mut palette = palette::Palette::default();
     let mut scroll_target = None;
     let mut scroll_step = 0;
     let mut scroll_deadline = Instant::now();
@@ -149,7 +150,8 @@ where
         let mut next_target = None;
         terminal
             .draw(|frame| {
-                let focused = guide.is_none() && popup.is_none() && !exit.is_open();
+                let focused =
+                    !palette.is_open() && guide.is_none() && popup.is_none() && !exit.is_open();
                 next_target = editor.render(frame, &source, scroll_target, scroll_step, focused);
                 let popup_area = popup_area(frame.area());
                 if let Some(popup) = &mut popup {
@@ -159,10 +161,12 @@ where
                 if let Some(guide) = &mut guide {
                     guide.render(frame, popup_area);
                 }
+                palette.render(frame, frame.area());
             })
             .map_err(io::Error::other)?;
-        let next_target =
-            next_target.filter(|_| guide.is_none() && popup.is_none() && !exit.is_open());
+        let next_target = next_target.filter(|_| {
+            !palette.is_open() && guide.is_none() && popup.is_none() && !exit.is_open()
+        });
         if next_target != scroll_target {
             scroll_target = next_target;
             scroll_step = 0;
@@ -180,6 +184,7 @@ where
                 scroll_target = None;
             }
             if let Event::Paste(text) = event
+                && !palette.paste(&text)
                 && guide.is_none()
                 && popup.is_none()
                 && !exit.is_open()
@@ -191,7 +196,9 @@ where
         if key.kind == KeyEventKind::Release {
             continue;
         }
-        let section = if exit.is_open() {
+        let section = if guide.is_some() {
+            Some(help::Section::Help)
+        } else if exit.is_open() {
             Some(help::Section::Exit)
         } else if let Some(window) = &popup {
             Some(window.section())
@@ -202,13 +209,30 @@ where
                 _ => None,
             }
         };
-        if help::route(&mut guide, key, section) {
-            continue;
-        }
-        if !editor.is_text()
+        let key = match palette.route(
+            key,
+            section,
+            source.pipe.is_some(),
+            |commands| match section {
+                Some(help::Section::Filter) => editor.palette_commands(commands, source.target),
+                Some(help::Section::Exit) => commands.extend(exit.palette_command()),
+                _ => {}
+            },
+        ) {
+            Some(palette::Action::Key(key)) => key,
+            Some(palette::Action::ClearColumn) => {
+                editor.clear_column();
+                continue;
+            }
+            _ => continue,
+        };
+        if section.is_some()
             && pipe::show_if_requested(source.pipe, key, terminal, source.connection, read_event)?
         {
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
+            continue;
+        }
+        if help::route(&mut guide, key, section) {
             continue;
         }
         match exit.handle_key(key, false) {
@@ -587,6 +611,85 @@ impl<'a> Editor<'a> {
         };
     }
 
+    fn palette_commands(
+        &self,
+        commands: &mut Vec<palette::Command>,
+        target: filter_command::Target<'_>,
+    ) {
+        use palette::Command;
+
+        commands.extend([
+            Command::letter("Применить фильтр", "f", 'f'),
+            Command::letter("Сбросить все условия, ExtraFilter и Hint", "c", 'c'),
+            Command::key("Перейти к ExtraFilter", "tab", KeyCode::Tab),
+            Command::event(
+                "Перейти к Hint",
+                "shift+tab",
+                KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+            ),
+            Command::key("Выйти без применения фильтра", "esc", KeyCode::Esc),
+        ]);
+        if !target.ambiguous
+            && !target
+                .reference
+                .is_some_and(|reference| reference.referencing.is_some())
+        {
+            commands.push(Command::letter("Показать команды для TUI и CLI", "e", 'e'));
+        }
+        let cell_action = match self.cell {
+            NAME => Some("Раскрыть имя колонки"),
+            COMPARISON if !self.is_system_row(self.row) => Some("Выбрать сравнение"),
+            CASE_SENSITIVE
+                if !self.is_system_row(self.row)
+                    && supports_case_sensitivity(&self.columns[self.row].1) =>
+            {
+                Some("Переключить учёт регистра")
+            }
+            FIRST_VALUE.. if !self.is_id_row(self.row) && self.cell == self.last_cell(self.row) => {
+                Some("Добавить пустое условие ИЛИ")
+            }
+            FIRST_VALUE.. if !self.is_fixed_id(self.row) => Some("Изменить выбранное значение"),
+            _ => None,
+        };
+        if let Some(description) = cell_action {
+            commands.push(Command::key(description, "enter", KeyCode::Enter));
+        }
+        if self.operator(self.row).needs_value() && !self.is_id_row(self.row) {
+            commands.push(Command::letter("Добавить условие ИЛИ", "a", 'a'));
+        }
+        let conditions = &self.draft.0[self.row].conditions;
+        if conditions.len() > 1 {
+            commands.push(Command::letter("Удалить последнее условие ИЛИ", "r", 'r'));
+        }
+        if !self.is_fixed_id(self.row) {
+            commands.push(Command::without_shortcut(
+                "Очистить условия текущей колонки",
+                palette::Action::ClearColumn,
+            ));
+            if self.operator(self.row).needs_value()
+                && (FIRST_VALUE..FIRST_VALUE + conditions.len()).contains(&self.cell)
+            {
+                commands.push(Command::key(
+                    "Удалить выбранное значение",
+                    "delete",
+                    KeyCode::Delete,
+                ));
+            }
+        }
+    }
+
+    fn clear_column(&mut self) {
+        let mut operator = self.operator(self.row);
+        if !operator.needs_value() {
+            operator = Operator::default_for(&self.columns[self.row].1);
+        }
+        let values = &mut self.draft.0[self.row].conditions;
+        values.truncate(1);
+        values[0] = Condition::new(operator, "");
+        self.cell = FIRST_VALUE;
+        self.error = None;
+    }
+
     fn navigate(&mut self, key: KeyEvent) -> Mode {
         match key.code {
             KeyCode::Left => self.cell = self.cell.saturating_sub(1),
@@ -619,26 +722,13 @@ impl<'a> Editor<'a> {
                     return mode;
                 }
             }
-            KeyCode::Char('d' | 'D' | 'в' | 'В') if letter_shortcut(key) => {
+            KeyCode::Char('r' | 'R' | 'к' | 'К') if letter_shortcut(key) => {
                 let values = &mut self.draft.0[self.row].conditions;
                 if values.len() > 1 {
                     values.pop();
                     self.cell = self.cell.min(FIRST_VALUE + values.len() - 1);
                     self.error = None;
                 }
-            }
-            KeyCode::Char('c' | 'C' | 'с' | 'С')
-                if letter_shortcut(key) && !self.is_fixed_id(self.row) =>
-            {
-                let mut operator = self.operator(self.row);
-                if !operator.needs_value() {
-                    operator = Operator::default_for(&self.columns[self.row].1);
-                }
-                let values = &mut self.draft.0[self.row].conditions;
-                values.truncate(1);
-                values[0] = Condition::new(operator, "");
-                self.cell = FIRST_VALUE;
-                self.error = None;
             }
             KeyCode::Delete | KeyCode::F(3)
                 if key.kind == KeyEventKind::Press && !self.is_fixed_id(self.row) =>
@@ -657,7 +747,7 @@ impl<'a> Editor<'a> {
                     self.error = None;
                 }
             }
-            KeyCode::Char('r' | 'R' | 'к' | 'К') if letter_shortcut(key) => {
+            KeyCode::Char('c' | 'C' | 'с' | 'С') if letter_shortcut(key) => {
                 let mut reset = Self::new(
                     self.columns,
                     ColumnFilters::new(self.columns.len()),
@@ -1388,12 +1478,7 @@ mod tests {
             ("Current".into(), ColumnBase::String),
             ("Other".into(), ColumnBase::String),
         ];
-        for (add, delete, clear) in [
-            ('a', 'd', 'c'),
-            ('A', 'D', 'C'),
-            ('ф', 'в', 'с'),
-            ('Ф', 'В', 'С'),
-        ] {
+        for (add, delete) in [('a', 'r'), ('A', 'R'), ('ф', 'к'), ('Ф', 'К')] {
             let mut editor = Editor::new(
                 &columns,
                 draft_with_conditions([
@@ -1422,7 +1507,7 @@ mod tests {
             );
             editor.handle_key(key(add));
             editor.handle_key(enter);
-            editor.handle_key(key(clear));
+            editor.clear_column();
             assert_eq!(
                 editor.draft.0[0].conditions,
                 [Condition::new(Operator::Like, "")]
@@ -1481,10 +1566,10 @@ mod tests {
             ("Flag".into(), ColumnBase::Boolean),
         ];
         for (ch, modifiers) in [
-            ('r', KeyModifiers::NONE),
-            ('R', KeyModifiers::SHIFT),
-            ('к', KeyModifiers::NONE),
-            ('К', KeyModifiers::SHIFT),
+            ('c', KeyModifiers::NONE),
+            ('C', KeyModifiers::SHIFT),
+            ('с', KeyModifiers::NONE),
+            ('С', KeyModifiers::SHIFT),
         ] {
             let mut draft = draft_with_conditions([
                 vec![

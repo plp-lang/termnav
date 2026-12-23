@@ -100,10 +100,6 @@ impl Dialog {
             )
     }
 
-    pub(super) fn is_editing_input(&self) -> bool {
-        matches!(self.focus, Focus::Path | Focus::Count)
-    }
-
     pub(super) fn help_section(&self) -> Option<help::Section> {
         match self.focus {
             Focus::Format => Some(help::Section::Export),

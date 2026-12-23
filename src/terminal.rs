@@ -55,6 +55,7 @@ mod history;
 mod info;
 mod loading;
 mod lob_dialog;
+mod palette;
 pub(crate) mod pipe;
 mod records;
 mod save_path;
@@ -1691,6 +1692,7 @@ where
     B::Error: Send + Sync + 'static,
 {
     let mut popup: Option<help::Guide> = None;
+    let mut palette = palette::Palette::default();
     let mut exit = ExitConfirmation::default();
     let mut menu_layout: Option<MenuLayout> = None;
     let mut table = None;
@@ -1827,7 +1829,7 @@ where
                         }
                     }
                 }
-                if popup.is_some() || exit.is_open() {
+                if popup.is_some() || exit.is_open() || palette.is_open() {
                     *list.state.offset_mut() = offset;
                 }
             }
@@ -1857,6 +1859,7 @@ where
             if let Some(popup) = &mut popup {
                 popup.render(frame, popup_area);
             }
+            palette.render(frame, area);
         });
         draw.map_err(io::Error::other)?;
 
@@ -1866,7 +1869,7 @@ where
             scroll_deadline = Instant::now() + NAME_SCROLL_DELAY;
         }
         let timeout = scroll_target
-            .filter(|_| popup.is_none() && !exit.is_open())
+            .filter(|_| popup.is_none() && !exit.is_open() && !palette.is_open())
             .map(|_| scroll_deadline.saturating_duration_since(Instant::now()));
         let Some(input) = read_event(timeout)? else {
             scroll_step += 1;
@@ -1877,6 +1880,9 @@ where
             if matches!(input, Event::Resize(..)) {
                 scroll_target = None;
             }
+            if let Event::Paste(text) = input {
+                palette.paste(&text);
+            }
             continue;
         };
         if key.kind == KeyEventKind::Release
@@ -1884,7 +1890,10 @@ where
         {
             continue;
         }
-        let section = if exit.is_open() {
+        let at_root = matches!(page, ListPage::Classes);
+        let section = if popup.is_some() {
+            Some(help::Section::Help)
+        } else if exit.is_open() {
             Some(help::Section::Exit)
         } else if list.editing {
             None
@@ -1894,14 +1903,58 @@ where
                 ListPage::Views { .. } => help::Section::Views,
             })
         };
-        if help::route(&mut popup, key, section)
-            || (!list.editing
-                && pipe::show_if_requested(list.pipe, key, terminal, connection, &mut read_event)?)
+        let Some(palette::Action::Key(key)) =
+            palette.route(key, section, list.pipe.is_some(), |commands| {
+                use palette::Command;
+                match section {
+                    Some(help::Section::Classes | help::Section::Views) => {
+                        if list.state.selected().is_some() {
+                            let open = if at_root {
+                                "Открыть список представлений"
+                            } else {
+                                "Открыть записи"
+                            };
+                            commands.extend([
+                                Command::key(open, "enter", KeyCode::Enter),
+                                Command::letter("Задать фильтр", "f", 'f'),
+                            ]);
+                        }
+                        commands.extend([
+                            Command::letter("Обновить список", "r", 'r'),
+                            Command::letter("Показать или скрыть свойства", "i", 'i'),
+                            Command::letter("Начать поиск в списке", "/", '/'),
+                        ]);
+                        if at_root {
+                            commands.push(Command::letter(
+                                "Запросить выход из приложения",
+                                "q",
+                                'q',
+                            ));
+                        } else {
+                            commands.push(Command::key(
+                                "Вернуться к справочникам",
+                                "esc",
+                                KeyCode::Esc,
+                            ));
+                        }
+                        if !list.query.is_empty() && at_root {
+                            commands.push(Command::key("Сбросить поиск", "esc", KeyCode::Esc));
+                        }
+                    }
+                    Some(help::Section::Exit) => commands.extend(exit.palette_command()),
+                    _ => {}
+                }
+            })
+        else {
+            continue;
+        };
+        if (section.is_some()
+            && pipe::show_if_requested(list.pipe, key, terminal, connection, &mut read_event)?)
+            || help::route(&mut popup, key, section)
         {
             scroll_deadline = Instant::now() + NAME_SCROLL_INTERVAL;
             continue;
         }
-        let at_root = matches!(page, ListPage::Classes);
         match exit.handle_key(key, at_root && !list.editing && popup.is_none()) {
             KeyAction::Quit => return Ok(ListAction::Quit),
             KeyAction::Interrupt => return Err(interrupted()),
@@ -2783,7 +2836,7 @@ mod tests {
                         KeyCode::BackTab,
                         KeyCode::Char('f'),
                         KeyCode::Char('f'),
-                        KeyCode::Char('r'),
+                        KeyCode::Char('c'),
                         KeyCode::Char('f'),
                     ]
                     .map(key_event),
@@ -3104,7 +3157,7 @@ mod tests {
                 key_event(KeyCode::Char('f')),
                 key_event(KeyCode::Char('f')),
                 key_event(KeyCode::Char('f')),
-                key_event(KeyCode::Char('r')),
+                key_event(KeyCode::Char('c')),
                 key_event(KeyCode::Enter),
                 key_event(KeyCode::Char('X')),
                 key_event(KeyCode::Enter),
@@ -3355,6 +3408,145 @@ mod tests {
         .unwrap();
 
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+    }
+
+    #[tokio::test]
+    async fn loading_polls_the_request_while_the_debug_channel_is_open() {
+        let client = Client::new("http://127.0.0.1:1/").unwrap();
+        let pipes = pipe::Pipes::start(&client, "sess", "test", Duration::from_secs(1));
+        let session = Session {
+            client: &client,
+            id: "sess",
+            rows_limit: 10,
+            default_hint: "",
+            connection: "",
+            pipe: Some(&pipes),
+            interactive: false,
+            job: Cell::new(None),
+            notice: RefCell::new(None),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(70, 8)).unwrap();
+        let opened_debug = Cell::new(false);
+        let completed = Cell::new(false);
+        let request = std::future::poll_fn(|_| {
+            if opened_debug.get() {
+                completed.set(true);
+                std::task::Poll::Ready(42)
+            } else {
+                std::task::Poll::Pending
+            }
+        });
+        let mut read_event = |timeout| {
+            if !opened_debug.replace(true) {
+                Ok(Some(key_event(KeyCode::Char('d'))))
+            } else if timeout == Some(Duration::ZERO) {
+                Ok(None)
+            } else {
+                assert!(completed.get(), "the debug viewer stalled the request");
+                Ok(Some(key_event(KeyCode::Esc)))
+            }
+        };
+        let result = loading::run(
+            &mut terminal,
+            &session,
+            "Загрузка",
+            &mut read_event,
+            request,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, loading::Outcome::Completed(42)));
+        pipes.stop().await;
+    }
+
+    #[tokio::test]
+    async fn deleting_a_cancelled_job_handles_palette_keys_on_its_own_screen() {
+        let client = Client::new("http://127.0.0.1:1/").unwrap();
+        let session = Session {
+            client: &client,
+            id: "sess",
+            rows_limit: 10,
+            default_hint: "",
+            connection: "",
+            pipe: None,
+            interactive: false,
+            job: Cell::new(Some(23)),
+            notice: RefCell::new(None),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(70, 8)).unwrap();
+        let mut keys = [
+            Some(key_event(KeyCode::Esc)),
+            Some(key_event(KeyCode::Enter)),
+            Some(key_event(KeyCode::Char('p'))),
+            None,
+            Some(key_event(KeyCode::Esc)),
+        ]
+        .into_iter();
+
+        let result = loading::run(
+            &mut terminal,
+            &session,
+            "Загрузка",
+            &mut |_| Ok(keys.next().flatten()),
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(result, loading::Outcome::Cancelled));
+        assert_eq!(
+            keys.len(),
+            0,
+            "palette keys should not reach the next screen"
+        );
+    }
+
+    #[tokio::test]
+    async fn loading_waits_for_an_open_palette_after_the_request_finishes() {
+        let client = Client::new("http://127.0.0.1/").unwrap();
+        let session = Session {
+            client: &client,
+            id: "sess",
+            rows_limit: 10,
+            default_hint: "",
+            connection: "",
+            pipe: None,
+            interactive: false,
+            job: Cell::new(None),
+            notice: RefCell::new(None),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(70, 8)).unwrap();
+        let request_completed = Cell::new(false);
+        let request = async {
+            request_completed.set(true);
+            42
+        };
+        let mut keys = [
+            Some(key_event(KeyCode::Char('p'))),
+            None,
+            Some(key_event(KeyCode::Esc)),
+        ]
+        .into_iter();
+        let mut read_event = |_| {
+            Ok(request_completed
+                .get()
+                .then(|| keys.next())
+                .flatten()
+                .flatten())
+        };
+
+        let result = loading::run(
+            &mut terminal,
+            &session,
+            "Загрузка",
+            &mut read_event,
+            request,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(result, loading::Outcome::Completed(42)));
+        assert_eq!(keys.len(), 0, "the palette should consume Escape");
     }
 
     #[tokio::test]
@@ -5182,6 +5374,28 @@ mod tests {
         assert!(matches!(action, records::Action::Back));
     }
 
+    #[test]
+    fn palette_runs_filter_on_the_selected_record() {
+        use KeyCode::{Char, Down, Enter, Right};
+
+        let records = selection_records(3);
+        let (action, _, _) = browse_selection(
+            &records,
+            [Down, Right, Char('З')]
+                .into_iter()
+                .chain("фильтр по колонкам".chars().map(Char))
+                .chain([Enter, Char('q')])
+                .map(key_event),
+        );
+        assert!(matches!(
+            action,
+            records::Action::Filter {
+                row: Some(1),
+                column: 1
+            }
+        ));
+    }
+
     fn selection_records(row_count: usize) -> ViewRecords {
         ViewRecords {
             columns: Vec::new(),
@@ -5992,11 +6206,14 @@ mod tests {
 
     #[test]
     fn records_export_dialog_shows_marked_count() {
-        use KeyCode::{Char, Down};
+        use KeyCode::{Char, Down, Enter, Esc};
 
         let data = selection_records(3);
         let mut terminal = Terminal::new(TestBackend::new(76, 10)).unwrap();
-        let mut events = [Down, Char(' '), Char(' '), Char('e')].into_iter();
+        let mut events = [Down, Char(' '), Char(' '), Char('p'), Esc, Char('p')]
+            .into_iter()
+            .chain("ЭКСПОРТИРОВАТЬ".chars().map(Char))
+            .chain([Enter]);
         let result = records::browse(
             &mut terminal,
             ["DETAIL", "Детали"],
@@ -6712,7 +6929,7 @@ mod tests {
     #[test]
     fn search_shortcut_accepts_both_layouts_and_preserves_typed_characters() {
         let mut terminal = Terminal::new(TestBackend::new(100, 4)).unwrap();
-        let classes = [class("TEST", "Йq.rКhHрР")];
+        let classes = [class("TEST", "Йq.rКhHрРpPзЗdDвВ")];
         for trigger in ['/', '.'] {
             let mut list = List::new(classes.iter().collect());
             let action = browse(
@@ -6731,13 +6948,24 @@ mod tests {
                     KeyCode::Char('H'),
                     KeyCode::Char('р'),
                     KeyCode::Char('Р'),
+                    KeyCode::Char('p'),
+                    KeyCode::Char('P'),
+                    KeyCode::Char('з'),
+                    KeyCode::Char('З'),
+                    KeyCode::Char('d'),
+                    KeyCode::Char('D'),
+                    KeyCode::Char('в'),
+                    KeyCode::Char('В'),
                     KeyCode::Enter,
                     KeyCode::Char('q'),
                 ]),
             )
             .unwrap();
             assert!(matches!(action, ListAction::Open(_)));
-            assert_eq!(list.query, "Йq.rКhHрР", "search trigger {trigger:?}");
+            assert_eq!(
+                list.query, "Йq.rКhHрРpPзЗdDвВ",
+                "search trigger {trigger:?}"
+            );
         }
     }
 

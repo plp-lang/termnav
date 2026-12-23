@@ -27,7 +27,7 @@ pub(super) struct KeyRepeats {
     refresh_down: bool,
     overwrite_down: bool,
     quit_down: bool,
-    pipe_down: bool,
+    palette_down: bool,
     interrupt_c_down: bool,
     interrupt_d_down: bool,
 }
@@ -59,7 +59,7 @@ impl KeyRepeats {
             }
             KeyCode::Char('y' | 'Y' | 'н' | 'Н' | 'д' | 'Д') => &mut self.overwrite_down,
             KeyCode::Char('q' | 'Q' | 'й' | 'Й') => &mut self.quit_down,
-            KeyCode::Char('p' | 'P' | 'з' | 'З') => &mut self.pipe_down,
+            KeyCode::Char('p' | 'P' | 'з' | 'З') => &mut self.palette_down,
             KeyCode::Char('c' | 'C' | 'с' | 'С') => &mut self.interrupt_c_down,
             KeyCode::Char('d' | 'D' | 'в' | 'В') => &mut self.interrupt_d_down,
             _ => return input,

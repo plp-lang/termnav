@@ -19,8 +19,8 @@ use tokio::{task::JoinHandle, time};
 use super::{
     SELECTION_STYLE, back_key, clip_menu_label,
     exit_confirmation::{ExitConfirmation, KeyAction},
-    help, interrupted, menu_block, menu_border_type, menu_borders, popup_block, render_footer,
-    tab_line, tab_separator,
+    help, interrupted, menu_block, menu_border_type, menu_borders, palette, popup_block,
+    render_footer, tab_line, tab_separator,
 };
 use crate::names::single_line;
 
@@ -73,6 +73,7 @@ impl Pipes {
     {
         let mut exit = ExitConfirmation::default();
         let mut guide: Option<help::Guide> = None;
+        let mut palette = palette::Palette::default();
         let mut tabs = self.tabs.borrow_mut();
         let mut input: Option<NameInput> = None;
         let mut page = 1usize;
@@ -146,17 +147,73 @@ impl Pipes {
                             },
                         );
                     }
+                    palette.render(frame, area);
                 })
                 .map_err(io::Error::other)?;
 
-            let Some(Event::Key(key)) = read_event(Some(Duration::from_millis(100)))? else {
+            let Some(event) = read_event(Some(Duration::from_millis(100)))? else {
                 continue;
             };
-            let section = if exit.is_open() {
+            let Event::Key(key) = event else {
+                if let Event::Paste(text) = event {
+                    palette.paste(&text);
+                }
+                continue;
+            };
+            let section = if guide.is_some() {
+                Some(help::Section::Help)
+            } else if exit.is_open() {
                 Some(help::Section::Exit)
             } else {
                 input.is_none().then_some(help::Section::Pipe)
             };
+            let key = match palette.route(key, section, false, |commands| {
+                use palette::Command;
+                if section == Some(help::Section::Pipe) {
+                    commands.extend([
+                        Command::letter("Добавить канал", "a", 'a'),
+                        Command::without_shortcut(
+                            "Очистить журнал текущей вкладки",
+                            palette::Action::ClearLog,
+                        ),
+                        Command::key("Перейти к последнему сообщению", "end", KeyCode::End),
+                        Command::key("Прокрутить журнал вниз", "↓", KeyCode::Down),
+                        Command::key("Прокрутить журнал вверх", "↑", KeyCode::Up),
+                        Command::key("Прокрутить журнал вправо", "→", KeyCode::Right),
+                        Command::key("Прокрутить журнал влево", "←", KeyCode::Left),
+                        Command::key(
+                            "Прокрутить журнал на страницу вниз",
+                            "pagedown",
+                            KeyCode::PageDown,
+                        ),
+                        Command::key(
+                            "Прокрутить журнал на страницу вверх",
+                            "pageup",
+                            KeyCode::PageUp,
+                        ),
+                    ]);
+                    if tabs.selected != 0 {
+                        commands.push(Command::letter("Закрыть текущую вкладку", "r", 'r'));
+                    }
+                } else if section == Some(help::Section::Exit) {
+                    commands.extend(exit.palette_command());
+                }
+                commands.push(Command::letter("Закрыть отладочный канал", "d", 'd'));
+            }) {
+                Some(palette::Action::Key(key)) => key,
+                Some(palette::Action::ClearLog) => {
+                    let selected = tabs.selected;
+                    let tab = &mut tabs.entries[selected];
+                    tab.log.contents().text.clear();
+                    tab.rows_from_end = 0;
+                    tab.column = 0;
+                    continue;
+                }
+                _ => continue,
+            };
+            if section.is_some() && opens(key) {
+                return Ok(());
+            }
             if help::route(&mut guide, key, section) {
                 continue;
             }
@@ -173,14 +230,14 @@ impl Pipes {
                 }
                 continue;
             }
-            if opens(key) || back_key(key) {
+            if back_key(key) {
                 return Ok(());
             }
             if letter(key, 'a', 'A', 'ф', 'Ф') {
                 input = Some(NameInput::default());
                 continue;
             }
-            if letter(key, 'd', 'D', 'в', 'В') {
+            if letter(key, 'r', 'R', 'к', 'К') {
                 tabs.remove_selected();
                 continue;
             }
@@ -196,11 +253,6 @@ impl Pipes {
             }
             let selected = tabs.selected;
             let tab = &mut tabs.entries[selected];
-            if letter(key, 'r', 'R', 'к', 'К') {
-                tab.log.contents().text.clear();
-                tab.rows_from_end = 0;
-                tab.column = 0;
-            }
             if key.kind == KeyEventKind::Release {
                 continue;
             }
@@ -239,7 +291,7 @@ impl Tabs {
             return Ok(OpenTab::Selected);
         }
         if self.entries.len() == TAB_KEYS.len() {
-            return Err("Открыто 10 вкладок. Закройте одну через d.");
+            return Err("Открыто 10 вкладок. Закройте одну через r.");
         }
         self.retiring.retain(|(_, poller)| !poller.is_finished());
         // PipeTextGet drains the pipe. Wait until the old reader has stopped
@@ -493,7 +545,7 @@ where
 }
 
 fn opens(key: KeyEvent) -> bool {
-    letter(key, 'p', 'P', 'з', 'З')
+    letter(key, 'd', 'D', 'в', 'В')
 }
 
 fn letter(key: KeyEvent, lower: char, upper: char, ru_lower: char, ru_upper: char) -> bool {
@@ -524,7 +576,7 @@ mod tests {
 
     #[test]
     fn pipe_shortcut_opens_without_ctrl_or_repeat() {
-        for letter in ['p', 'P', 'з', 'З'] {
+        for letter in ['d', 'D', 'в', 'В'] {
             let code = KeyCode::Char(letter);
             assert!(opens(KeyEvent::new(code, KeyModifiers::NONE)));
             assert!(opens(KeyEvent::new(code, KeyModifiers::SHIFT)));
@@ -549,6 +601,7 @@ mod tests {
                 KeyCode::Char('h'),
                 KeyCode::Char('Р'),
                 KeyCode::Char('p'),
+                KeyCode::Char('d'),
                 KeyCode::Char('2'),
                 KeyCode::Enter,
                 KeyCode::Char('q'),
@@ -558,7 +611,7 @@ mod tests {
         let header: String = (0..80)
             .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
             .collect();
-        assert!(header.starts_with("│ 1 session │ 2 hРp2 │"), "{header}");
+        assert!(header.starts_with("│ 1 session │ 2 hРpd2 │"), "{header}");
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(0, 1)].symbol(), "┏");
         assert_eq!(buffer[(14, 0)].bg, ratatui::style::Color::Indexed(238));
@@ -571,7 +624,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, 8)).unwrap();
         let opened = show_if_requested(
             Some(&pipes),
-            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
             &mut terminal,
             "tester · https://example.test",
             &mut |_| {
@@ -610,9 +663,9 @@ mod tests {
             &pipes,
             &mut terminal,
             &[
-                KeyCode::Char('d'), // The session tab is protected.
+                KeyCode::Char('r'), // The session tab is protected.
                 KeyCode::Char('2'),
-                KeyCode::Char('В'),
+                KeyCode::Char('К'),
                 KeyCode::Char('q'),
             ],
         );
@@ -693,23 +746,27 @@ mod tests {
 
     #[tokio::test]
     async fn pipe_clear_preserves_text_received_afterward() {
-        for (clear, close) in [('r', 'p'), ('R', 'Q'), ('к', 'з'), ('К', 'Й')] {
+        for (open, close) in [('p', 'd'), ('P', 'Q'), ('з', 'в'), ('З', 'Й')] {
             let pipes = pipes();
             let log = pipes.tabs.borrow().entries[0].log.clone();
             log.append("old");
             let mut terminal = Terminal::new(TestBackend::new(55, 5)).unwrap();
-            let mut step = 0;
+            let mut keys = [KeyCode::Char(open)]
+                .into_iter()
+                .chain("очистить журнал".chars().map(KeyCode::Char))
+                .chain([KeyCode::Enter]);
+            let mut appended = false;
+            let mut close = Some(close);
             pipes
                 .show(&mut terminal, "", &mut |_| {
-                    step += 1;
-                    let code = match step {
-                        1 => KeyCode::Char(clear),
-                        2 => {
-                            log.append("new");
-                            return Ok(None);
-                        }
-                        3 => KeyCode::Char(close),
-                        _ => panic!("the viewer did not close"),
+                    let code = if let Some(code) = keys.next() {
+                        code
+                    } else if !appended {
+                        log.append("new");
+                        appended = true;
+                        return Ok(None);
+                    } else {
+                        KeyCode::Char(close.take().expect("the viewer did not close"))
                     };
                     Ok(Some(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))))
                 })
