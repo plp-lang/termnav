@@ -32,14 +32,9 @@ impl Kind {
         column: Option<&'a Column>,
     ) -> Result<Request<'a>, &'static str> {
         let row = row.ok_or("Не выбрана запись")?;
-        let [id, class] = SYSTEM_COLUMNS;
-        let object_id = row
-            .system_field(id)
-            .ok_or("В записи отсутствует ID объекта")?
-            .parse()
-            .map_err(|_| "Некорректный ID объекта")?;
+        let object_id = row.object_id()?;
         let class_id = row
-            .system_field(class)
+            .system_field(SYSTEM_COLUMNS[1])
             .ok_or("В записи отсутствует CLASS_ID объекта")?;
         let column = match self {
             Self::States => None,

@@ -138,6 +138,7 @@ impl ReferenceArgs {
         (self.id.is_some() || self.collection_id.is_some()).then_some(ReferenceFilter {
             object_id: self.id,
             collection_id: self.collection_id.as_deref(),
+            ..Default::default()
         })
     }
 }

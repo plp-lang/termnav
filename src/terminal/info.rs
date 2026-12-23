@@ -158,17 +158,21 @@ impl Table {
 
 pub(super) fn record(columns: &[Column], items: &[RowItem]) -> io::Result<Table> {
     const VALUES: [&str; 4] = ["Column", "C Value", "Ref Value", "U Value"];
-    let mut values = BTreeMap::<usize, [&str; VALUES.len()]>::new();
+    // The same ordinal can identify a visible column and a hidden column.
+    let mut values = BTreeMap::<(usize, bool), [&str; VALUES.len()]>::new();
     for item in items {
         let name = item.column_name.as_str();
-        let Some((index, ordinal)) = ["C_", "REF", "U_"]
+        let Some((index, ordinal, is_hidden)) = ["C_", "REF", "U_"]
             .into_iter()
             .enumerate()
-            .find_map(|(index, prefix)| Some((index, name.strip_prefix(prefix)?.parse().ok()?)))
+            .find_map(|(index, prefix)| {
+                let ordinal = name.strip_prefix(prefix)?.parse().ok()?;
+                Some((index, ordinal, prefix == "U_"))
+            })
         else {
             continue;
         };
-        let cells = values.entry(ordinal).or_default();
+        let cells = values.entry((ordinal, is_hidden)).or_default();
         if index == 0 || cells[0].is_empty() {
             cells[0] = name;
         }
@@ -176,15 +180,21 @@ pub(super) fn record(columns: &[Column], items: &[RowItem]) -> io::Result<Table>
     }
 
     let mut rows = Vec::with_capacity(columns.len());
-    let mut ordinal = 0;
+    let mut visible_ordinal = 0;
+    let mut hidden_ordinal = 0;
     for column in columns {
-        // C_n numbers only visible columns, independently of Column.position.
-        let cells = if column.is_invisible == Invisible::Visible {
-            ordinal += 1;
-            values.remove(&ordinal).unwrap_or_default()
-        } else {
-            [""; VALUES.len()]
+        let key = match column.is_invisible {
+            Invisible::Visible => {
+                visible_ordinal += 1;
+                Some((visible_ordinal, false))
+            }
+            Invisible::Invisible => {
+                hidden_ordinal += 1;
+                Some((hidden_ordinal, true))
+            }
+            Invisible::Connection | Invisible::Unknown(_) => None,
         };
+        let cells = key.and_then(|key| values.remove(&key)).unwrap_or_default();
         rows.push(
             cells
                 .into_iter()
@@ -211,4 +221,45 @@ pub(super) fn record(columns: &[Column], items: &[RowItem]) -> io::Result<Table>
         }
     }
     Ok(Table::new(headers, rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_keeps_unmatched_visible_hidden_and_system_fields_on_separate_rows() {
+        let items = [
+            ("C_3", "UnmatchedC"),
+            ("U_3", "UnmatchedU"),
+            ("ID", "42"),
+            ("CLASS_ID", "ACCOUNT"),
+        ]
+        .map(|(name, value)| RowItem {
+            column_name: name.into(),
+            value: value.into(),
+        });
+
+        let table = record(&[], &items).unwrap();
+        let fields: Vec<Vec<_>> = table
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(String::as_str)
+                    .filter(|value| !value.is_empty())
+                    .collect()
+            })
+            .collect();
+
+        assert_eq!(
+            fields,
+            [
+                vec!["C_3", "UnmatchedC"],
+                vec!["U_3", "UnmatchedU"],
+                vec!["ID", "42"],
+                vec!["CLASS_ID", "ACCOUNT"],
+            ]
+        );
+    }
 }

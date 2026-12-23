@@ -16,8 +16,8 @@ use ratatui::{
 };
 
 use super::{
-    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTION_STYLE, back_key, count_key,
-    data_block, data_title,
+    COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTION_STYLE, back_key,
+    backward_references, count_key, data_block, data_title,
     exit_confirmation::{ExitConfirmation, KeyAction},
     export_dialog, filter, help, history, info, interrupted, lob_dialog, menu_border_type,
     move_selection, named_title, pipe, refresh_key, render_footer, render_list_search,
@@ -41,6 +41,7 @@ pub(super) enum Action<'a> {
     Refresh,
     Count,
     LoadHistory(history::Request<'a>),
+    LoadBackwardReferences(backward_references::Request<'a>),
     LoadExport(i64),
     LoadLob(Box<lob_dialog::Dialog>),
     Filter {
@@ -593,6 +594,24 @@ where
                 position.selection.columns.clone(),
             ));
             save_status = None;
+            continue;
+        }
+        if backward_references::opens(key)
+            && let Ok((records, grid)) = &grid
+        {
+            let row = grid
+                .selected_source_row()
+                .and_then(|row| records.rows.get(row));
+            match backward_references::Request::new(row) {
+                Ok(request) => {
+                    grid.save_position(position);
+                    return Ok(Action::LoadBackwardReferences(request));
+                }
+                Err(message) => {
+                    marking = None;
+                    popup = Some(help::Popup::value(backward_references::TITLE, message));
+                }
+            }
             continue;
         }
         if let Some(kind) = history::Kind::from_key(key)

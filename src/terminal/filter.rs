@@ -207,6 +207,13 @@ where
                         return Ok(Action::Apply(draft, request));
                     }
                     let mut target = source.target;
+                    if target
+                        .reference
+                        .is_some_and(|reference| reference.referencing.is_some())
+                    {
+                        editor.error = Some("Команды недоступны для фильтра обратных ссылок");
+                        continue;
+                    }
                     if let Some(request) = request {
                         if !request.class_ids.is_empty() {
                             editor.error = Some("Команды недоступны для фильтра CLASS_ID");
@@ -218,6 +225,7 @@ where
                                 collection_id: target
                                     .reference
                                     .and_then(|reference| reference.collection_id),
+                                ..Default::default()
                             });
                         }
                     }

@@ -5,7 +5,8 @@ use as2mca_api::{
     error::Error as ApiError,
     requests::{
         ClassFilter, ClassInfo, CollectionFilter, ObjectFilter, ViewDataCountGetCancelable,
-        ViewDataGetCancelable, owned::UserFilter,
+        ViewDataGetCancelable,
+        owned::{ReferencingColumn, ReferencingFilter, UserFilter},
     },
     responses::{Column, ColumnBase, Invisible, Row, RowItem, View},
 };
@@ -34,6 +35,13 @@ pub(crate) struct ViewRecord {
 }
 
 impl ViewRecord {
+    pub(crate) fn object_id(&self) -> Result<i64, &'static str> {
+        self.system_field(SYSTEM_COLUMNS[0])
+            .ok_or("В записи отсутствует ID объекта")?
+            .parse()
+            .map_err(|_| "Некорректный ID объекта")
+    }
+
     pub(crate) fn system_field(&self, name: &str) -> Option<&str> {
         self.items
             .iter()
@@ -49,10 +57,45 @@ impl AsRef<[String]> for ViewRecord {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ReferenceFilter<'a> {
     pub(crate) object_id: Option<i64>,
     pub(crate) collection_id: Option<&'a str>,
+    pub(crate) referencing: Option<Referencing<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Referencing<'a> {
+    pub(crate) object_id: i64,
+    pub(crate) requisite_qual: &'a str,
+}
+
+fn referencing_filter(
+    filter: Option<ReferenceFilter<'_>>,
+    columns: &[Column],
+) -> Result<Option<ReferencingFilter>, Error> {
+    let Some(referencing) = filter.and_then(|filter| filter.referencing) else {
+        return Ok(None);
+    };
+
+    let name = if let Some(index) = visible_columns(columns)
+        .position(|column| column.qual.trim().starts_with(referencing.requisite_qual)) 
+    {
+        format!("REF{}", index + 1)
+    } else if let Some(index) = invisible_columns(columns)
+        .position(|column| column.qual.trim().starts_with(referencing.requisite_qual)) 
+    {
+        format!("U_{}", index + 1)
+    } else {
+        return Err(Error::MissingReferencingColumn(referencing.requisite_qual.to_owned()));
+    };
+    
+    Ok(Some(ReferencingFilter {
+        referencing_object_id: Some(referencing.object_id),
+        columns: vec![ReferencingColumn {
+            name: Some(name)
+        }],
+    }))
 }
 
 fn request_filters<'a>(
@@ -94,6 +137,10 @@ pub(crate) enum Error {
     Count(#[source] ApiError),
     #[error("Некорректный фильтр: {0}")]
     Filter(#[from] crate::filter_args::Error),
+    #[error("В представлении нет видимой колонки ссылки с Qual {0}")]
+    MissingReferencingColumn(String),
+    #[error("Не удалось удалить серверное задание {0}: {1}")]
+    JobDelete(i32, #[source] ApiError),
 }
 
 pub(crate) struct InitialRecords {
@@ -139,6 +186,7 @@ pub(crate) async fn load(
         rows_limit,
         reference,
         request.as_ref(),
+        &columns,
     )
     .await?;
     Ok(InitialRecords {
@@ -153,6 +201,12 @@ pub(crate) fn visible_columns(columns: &[Column]) -> impl Iterator<Item = &Colum
     columns
         .iter()
         .filter(|column| column.is_invisible == Invisible::Visible)
+}
+
+pub(crate) fn invisible_columns(columns: &[Column]) -> impl Iterator<Item = &Column> {
+    columns
+        .iter()
+        .filter(|column| column.is_invisible == Invisible::Invisible)
 }
 
 pub(crate) async fn load_columns(
@@ -173,8 +227,10 @@ pub(crate) async fn load_rows(
     rows_limit: i64,
     filter: Option<ReferenceFilter<'_>>,
     filters: Option<&RequestFilters>,
+    columns: &[Column],
 ) -> Result<(Vec<Row>, Duration), Error> {
     let (object_filter, collection_filter, class_filter) = request_filters(filter, filters);
+    let referencing = referencing_filter(filter, columns)?;
     let request = ViewDataGetCancelable {
         session_id: session.id,
         class_id,
@@ -183,6 +239,7 @@ pub(crate) async fn load_rows(
         object_filter,
         collection_filter,
         class_filter,
+        referencing_filter: referencing.as_ref().map(ReferencingFilter::as_borrowed),
         user_filter: filters
             .and_then(|filters| filters.user_filter.as_ref())
             .map(UserFilter::as_borrowed),
@@ -202,6 +259,18 @@ pub(crate) async fn load_rows(
         }
     })
     .await;
+    if rows.is_err()
+        && referencing.is_some()
+        && let Some(job_cell) = session.job
+        && let Some(job) = job_cell.get()
+    {
+        session
+            .client
+            .view_data_job_delete(session.id, job)
+            .await
+            .map_err(|error| Error::JobDelete(job, error))?;
+        job_cell.set(None);
+    }
     Ok((rows.map_err(Error::Rows)?, elapsed))
 }
 
@@ -211,8 +280,10 @@ pub(crate) async fn count(
     view: &View,
     filter: Option<ReferenceFilter<'_>>,
     filters: Option<&RequestFilters>,
+    columns: &[Column],
 ) -> Result<i64, Error> {
     let (object_filter, collection_filter, class_filter) = request_filters(filter, filters);
+    let referencing = referencing_filter(filter, columns)?;
     let mut count = session
         .client
         .view_data_count_get_cancelable(&ViewDataCountGetCancelable {
@@ -222,6 +293,7 @@ pub(crate) async fn count(
             object_filter,
             collection_filter,
             class_filter,
+            referencing_filter: referencing.as_ref().map(ReferencingFilter::as_borrowed),
             user_filter: filters
                 .and_then(|filters| filters.user_filter.as_ref())
                 .map(UserFilter::as_borrowed),
@@ -340,14 +412,14 @@ impl ViewRecords {
                 return None;
             }
             ReferenceFilter {
-                object_id: None,
                 collection_id: Some(&reference.value),
+                ..Default::default()
             }
         } else {
             let object_id = value.parse().ok()?;
             ReferenceFilter {
                 object_id: Some(object_id),
-                collection_id: None,
+                ..Default::default()
             }
         };
         Some((class_id, filter))

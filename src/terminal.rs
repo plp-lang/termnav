@@ -45,6 +45,7 @@ use crate::{
 use self::exit_confirmation::{ExitConfirmation, KeyAction};
 use self::loading::Outcome;
 
+mod backward_references;
 mod exit_confirmation;
 mod export_dialog;
 mod filter;
@@ -300,13 +301,18 @@ impl Session<'_> {
     }
 }
 
+struct ViewReference<'a> {
+    filter: ReferenceFilter<'a>,
+    edit_filter: bool,
+}
+
 async fn show_views<B: Backend>(
     terminal: &mut Terminal<B>,
     session: &Session<'_>,
     class_id: &str,
     class_name: Option<&str>,
     mut startup: Option<InitialView<'_>>,
-    filter: Option<ReferenceFilter<'_>>,
+    reference: Option<ViewReference<'_>>,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Navigation>
 where
@@ -326,6 +332,11 @@ where
     let mut data = Vec::new();
     let mut elapsed = None;
     let mut position = None;
+    let edit_filter = reference
+        .as_ref()
+        .is_some_and(|reference| reference.edit_filter);
+    let filter = reference.map(|reference| reference.filter);
+    let backward_reference = filter.is_some_and(|filter| filter.referencing.is_some());
     loop {
         let opening = position.is_none() || (filter.is_some() && data.is_empty());
         let status = match loading::run(
@@ -380,19 +391,30 @@ where
         }
         let direct_view = match data.as_slice() {
             [view] if initial_query.is_none() || initial_view.is_some() => Some(view),
-            _ if filter.is_some() && initial_query.is_none() => default_view.map(|(_, view)| view),
+            _ if filter.is_some() && !backward_reference && initial_query.is_none() => {
+                default_view.map(|(_, view)| view)
+            }
             _ => None,
         };
         if opening && let Some(view) = direct_view {
-            return show_records(
-                terminal,
-                session,
-                view,
-                filter_command::Target::new(class_id, view, &data, initial_reference.or(filter)),
-                initial_filter,
-                read_event,
-            )
-            .await;
+            let target =
+                filter_command::Target::new(class_id, view, &data, initial_reference.or(filter));
+            if edit_filter {
+                let navigation = filter_before_open(
+                    terminal,
+                    session,
+                    view,
+                    target,
+                    &mut views.status,
+                    read_event,
+                )
+                .await?;
+                if let Some(status) = views.status.take() {
+                    session.notice.replace(Some(status));
+                }
+                return Ok(navigation);
+            }
+            return show_records(terminal, session, view, target, initial_filter, read_event).await;
         }
         loop {
             if let Some(notice) = session.notice.take() {
@@ -409,7 +431,7 @@ where
                 )?,
             };
             match action {
-                ListAction::Open(view) => {
+                ListAction::Open(view) if !edit_filter => {
                     if matches!(
                         show_records(
                             terminal,
@@ -430,7 +452,7 @@ where
                         return Ok(Navigation::Quit);
                     }
                 }
-                ListAction::Filter(view) => {
+                ListAction::Open(view) | ListAction::Filter(view) => {
                     if matches!(
                         filter_before_open(
                             terminal,
@@ -592,6 +614,7 @@ where
                 session.rows_limit,
                 target.reference,
                 request.as_ref(),
+                &columns,
             ),
         )
         .await?
@@ -634,6 +657,9 @@ where
 {
     let class_id = target.class_id;
     let reference = target.reference;
+    let referencing = reference.is_some_and(|reference| reference.referencing.is_some());
+    let row_limit_status =
+        referencing.then(|| format!("Достигнут лимит строк: {}", session.rows_limit));
     let [view_short_name, view_name] = names::cells(view);
     let loading = format!("Загрузка записей: {view_name}");
     let (mut first_records, mut startup_filters) = match initial {
@@ -720,6 +746,7 @@ where
                             session.rows_limit,
                             reference,
                             request.as_ref(),
+                            &columns,
                         ),
                     )
                     .await?
@@ -758,22 +785,29 @@ where
         }
         let mut count_message: Option<String> = None;
         let mut history_screen = None;
-        let mut history_error: Option<String> = None;
+        let mut action_error: Option<String> = None;
         loop {
             if let Some(notice) = session.notice.take() {
                 error = Some(notice);
             }
             let result = data.as_ref().ok_or(error.as_deref().unwrap_or_default());
-            let history_status = history_error.take();
+            let action_status = action_error.take();
+            let at_row_limit = session.rows_limit > 0
+                && data.as_ref().is_some_and(|records| {
+                    i64::try_from(records.rows.len()).is_ok_and(|count| count >= session.rows_limit)
+                });
             let action = records::browse(
                 terminal,
                 [&view_short_name, &view_name],
                 result,
                 records::Messages {
-                    status: history_status.as_deref().or(error.as_deref()),
+                    status: action_status
+                        .as_deref()
+                        .or(error.as_deref())
+                        .or(row_limit_status.as_deref().filter(|_| at_row_limit)),
                     count: count_message.take().as_deref(),
                     elapsed,
-                    filtered: request.is_some(),
+                    filtered: referencing || request.is_some(),
                     pipe: session.pipe,
                     history: history_screen.take(),
                 },
@@ -837,6 +871,7 @@ where
                             session.rows_limit,
                             reference,
                             next_request.as_ref(),
+                            changed_columns.as_deref().unwrap_or(&records.columns),
                         ),
                     )
                     .await?
@@ -866,6 +901,9 @@ where
                             Some("Колонки изменились · сначала задайте фильтр заново".into());
                         continue;
                     }
+                    let Some(records) = data.as_ref() else {
+                        continue;
+                    };
                     let message = match loading::run(
                         terminal,
                         session,
@@ -877,6 +915,7 @@ where
                             view,
                             reference,
                             request.as_ref(),
+                            &records.columns,
                         ),
                     )
                     .await?
@@ -901,9 +940,38 @@ where
                     {
                         Outcome::Completed(Ok(screen)) => history_screen = Some(screen),
                         Outcome::Completed(Err(load_error)) => {
-                            history_error = Some(
+                            action_error = Some(
                                 names::single_line(&format!(
                                     "Не удалось загрузить историю: {load_error}"
+                                ))
+                                .into_owned(),
+                            );
+                        }
+                        Outcome::Cancelled => {}
+                    }
+                }
+                records::Action::LoadBackwardReferences(request) => {
+                    match loading::run(
+                        terminal,
+                        session,
+                        "Загрузка обратных ссылок",
+                        read_event,
+                        request.load(session),
+                    )
+                    .await?
+                    {
+                        Outcome::Completed(Ok(list)) => {
+                            if matches!(
+                                list.show(terminal, session, read_event).await?,
+                                Navigation::Quit
+                            ) {
+                                return Ok(Navigation::Quit);
+                            }
+                        }
+                        Outcome::Completed(Err(error)) => {
+                            action_error = Some(
+                                names::single_line(&format!(
+                                    "Не удалось загрузить обратные ссылки: {error}"
                                 ))
                                 .into_owned(),
                             );
@@ -938,6 +1006,7 @@ where
                                     limit,
                                     reference,
                                     request.as_ref(),
+                                    &columns,
                                 )
                                 .await
                                 .map_err(export_load_error)?;
@@ -975,7 +1044,10 @@ where
                             class_id,
                             None,
                             None,
-                            Some(filter),
+                            Some(ViewReference {
+                                filter,
+                                edit_filter: false,
+                            }),
                             read_event,
                         ))
                         .await?,
@@ -2225,18 +2297,30 @@ mod tests {
                 r#"<Response><Views><View ID="42" ShortName="DETAIL" Name="Детали" IsDefault="0" Properties="" Distance="0" ObjectRights="0" ToPrinter="0" ToFile="0"/></Views></Response>"#,
                 concat!(
                     "<Response><Columns>",
-                    r#"<Column Name="Visible" Width="12" Align="2" Position="3" Qual="NAME" Alias="C_NAME" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>"#,
-                    r#"<Column Name="Hidden" Width="7" Align="1" Position="1" Qual="SECRET" Alias="C_SECRET" Base="STRING" IsSizeable="1" IsInvisible="2" AbilityPerformOperation="false"/>"#,
+                    r#"<Column Name="VisibleSecond" Width="12" Align="2" Position="9" Qual="NAME" Alias="C_NAME" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>"#,
+                    r#"<Column Name="HiddenSecond" Width="7" Align="1" Position="6" Qual="SECRET2" Alias="C_SECRET2" Base="STRING" IsSizeable="1" IsInvisible="2" AbilityPerformOperation="false"/>"#,
+                    r#"<Column Name="Connection" Width="7" Align="1" Position="4" Qual="LINK" Alias="C_LINK" Base="STRING" IsSizeable="1" IsInvisible="1" AbilityPerformOperation="false"/>"#,
+                    r#"<Column Name="HiddenFirst" Width="7" Align="1" Position="1" Qual="SECRET1" Alias="C_SECRET1" Base="STRING" IsSizeable="1" IsInvisible="2" AbilityPerformOperation="false"/>"#,
+                    r#"<Column Name="VisibleFirst" Width="12" Align="2" Position="3" Qual="TITLE" Alias="C_TITLE" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>"#,
                     "</Columns></Response>",
                 ),
                 concat!(
                     "<Response><ViewData>",
                     r#"<Row><RowItem ColumnName="C_1" Value="Other record"/></Row>"#,
-                    r#"<Row><RowItem ColumnName="REF1" Value="Ref-001"/><RowItem ColumnName="U_1" Value="U-001"/><RowItem ColumnName="C_1" Value="Displayed"/></Row>"#,
+                    "<Row>",
+                    r#"<RowItem ColumnName="U_2" Value="U-002"/><RowItem ColumnName="REF2" Value="Ref-002"/><RowItem ColumnName="C_2" Value="Displayed"/>"#,
+                    "</Row>",
                     "</ViewData></Response>",
                 ),
             ],
-            [KeyCode::Down, KeyCode::Char('I')],
+            [
+                KeyCode::Down,
+                KeyCode::Char('I'),
+                KeyCode::Down,
+                KeyCode::Down,
+                KeyCode::Down,
+                KeyCode::Down,
+            ],
         )
         .await;
 
@@ -2252,19 +2336,19 @@ mod tests {
                 .eq(["Column", "C", "Value", "Ref", "Value", "U", "Value",])),
             "{output}"
         );
-        assert!(output.contains("Hidden"), "{output}");
-        assert!(
-            lines.iter().any(|line| line.split_whitespace().take(7).eq([
-                "C_1",
-                "Displayed",
-                "Ref-001",
-                "U-001",
-                "Visible",
-                "12",
-                "2",
-            ])),
-            "{output}"
-        );
+        for prefix in [
+            &["C_2", "Displayed", "Ref-002", "VisibleSecond"][..],
+            &["U_2", "U-002", "HiddenSecond"][..],
+            &["Connection", "7", "1", "4"][..],
+        ] {
+            assert!(
+                lines.iter().any(|line| line
+                    .split_whitespace()
+                    .take(prefix.len())
+                    .eq(prefix.iter().copied())),
+                "Missing row starting with {prefix:?}: {output}"
+            );
+        }
         assert!(!output.contains("Other record"), "{output}");
     }
 
@@ -3537,6 +3621,224 @@ mod tests {
         }
         assert_eq!(requests[8], requests[3]);
         assert!(output.contains("Связанный объект"), "{output}");
+    }
+
+    const BACKWARD_SOURCE_ROWS: &str = r#"<Response><ViewData><Row><RowItem ColumnName="ID" Value="77"/><RowItem ColumnName="CLASS_ID" Value="CHILD"/><RowItem ColumnName="C_1" Value="Selected"/></Row></ViewData></Response>"#;
+    const BACKWARD_REFERENCES: &str = r#"<Response><BackwardReferences><BackwardReference ClassID="TARGET" ClassName="Счета" Qual="OWNER" QualName="Владелец"/></BackwardReferences></Response>"#;
+
+    #[tokio::test]
+    async fn backward_references_show_the_api_response_without_loading_views() {
+        let source_rows = REFERENCE_SOURCE[2].replace(
+            r#"<Row><RowItem ColumnName="REF1""#,
+            r#"<Row><RowItem ColumnName="ID" Value="77"/><RowItem ColumnName="CLASS_ID" Value="CHILD"/><RowItem ColumnName="REF1""#,
+        );
+        for (letter, modifiers) in [
+            ('b', KeyModifiers::NONE),
+            ('B', KeyModifiers::SHIFT),
+            ('и', KeyModifiers::NONE),
+            ('И', KeyModifiers::SHIFT),
+        ] {
+            let (_, output, requests) =
+                open_views_recording_requests(
+                    [
+                        REFERENCE_SOURCE[0],
+                        REFERENCE_SOURCE[1],
+                        &source_rows,
+                        BACKWARD_REFERENCES,
+                        "<Response><Views/></Response>",
+                    ],
+                    [key_event(KeyCode::Down)].into_iter().chain([Event::Key(
+                        event::KeyEvent::new(KeyCode::Char(letter), modifiers),
+                    )]),
+                )
+                .await;
+
+            assert_eq!(requests.len(), 4, "{letter}: {requests:?}");
+            assert!(requests[3].contains("ObjectBackwardReferencesGet"));
+            assert!(requests[3].contains(r#"ObjectID="77""#));
+            assert!(requests[3].contains(r#"ClassID="CHILD""#));
+            assert!(output.contains("Счета"), "{output}");
+            assert!(output.contains("Владелец"), "{output}");
+            for header in [
+                "Короткое имя типа",
+                "Полное имя типа",
+                "Короткое имя реквизита",
+                "Полное имя реквизита",
+            ] {
+                assert!(output.contains(header), "{header}: {output}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn backward_references_open_the_only_view_on_enter() {
+        let views = format!("<Response><Views>{REFERENCE_TARGET_VIEW}</Views></Response>");
+        let columns = REFERENCE_TARGET_COLUMNS.replace(r#"Qual="""#, r#"Qual="OWNER""#);
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                BACKWARD_SOURCE_ROWS,
+                BACKWARD_REFERENCES,
+                &views,
+                &columns,
+                REFERENCE_TARGET_ROWS,
+            ],
+            [KeyCode::Char('b'), KeyCode::Enter].map(key_event),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 7, "{requests:?}");
+        assert!(requests[4].contains(r#"ClassViewsGet SessionID="sess" ClassID="TARGET""#));
+        assert!(requests[6].contains(r#"ReferencingObjectID="77""#));
+        assert!(output.contains("Object found"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn backward_references_filter_shortcuts_open_the_editor_for_the_only_view() {
+        let views = format!("<Response><Views>{REFERENCE_TARGET_VIEW}</Views></Response>");
+        let columns = REFERENCE_TARGET_COLUMNS.replace(r#"Qual="""#, r#"Qual="OWNER""#);
+        for (letter, modifiers) in [
+            ('f', KeyModifiers::NONE),
+            ('F', KeyModifiers::SHIFT),
+            ('а', KeyModifiers::NONE),
+            ('А', KeyModifiers::SHIFT),
+        ] {
+            let (_, output, requests) = open_views_recording_requests(
+                [
+                    REFERENCE_SOURCE[0],
+                    REFERENCE_SOURCE[1],
+                    BACKWARD_SOURCE_ROWS,
+                    BACKWARD_REFERENCES,
+                    &views,
+                    &columns,
+                    REFERENCE_TARGET_ROWS,
+                ],
+                [
+                    key_event(KeyCode::Char('b')),
+                    Event::Key(event::KeyEvent::new(KeyCode::Char(letter), modifiers)),
+                ],
+            )
+            .await;
+
+            assert_eq!(requests.len(), 6, "{letter}: {requests:?}");
+            assert!(requests[5].contains("ViewColumnsGet"));
+            assert!(output.contains("Тип сравнения"), "{letter}: {output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn backward_references_keep_the_reference_when_applying_a_filter_to_the_chosen_view() {
+        let views = reference_views_with_default();
+        let columns = REFERENCE_TARGET_COLUMNS.replace(r#"Qual="""#, r#"Qual="OWNER""#);
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                BACKWARD_SOURCE_ROWS,
+                BACKWARD_REFERENCES,
+                &views,
+                &columns,
+                REFERENCE_TARGET_ROWS,
+            ],
+            [
+                KeyCode::Char('b'),
+                KeyCode::Char('f'),
+                KeyCode::Up,
+                KeyCode::Enter,
+                KeyCode::Char('f'),
+            ]
+            .map(key_event),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 7, "{requests:?}");
+        assert!(requests[6].contains(r#"ViewShortName="OTHER""#));
+        assert!(requests[6].contains(r#"ReferencingObjectID="77""#));
+        assert!(output.contains("Object found"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn backward_references_use_the_chosen_view_for_rows_refresh_and_count() {
+        let views = reference_views_with_default();
+        let columns = REFERENCE_SOURCE[1].replacen(r#"Qual="""#, r#"Qual="OWNER""#, 1);
+        let (_, _, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                BACKWARD_SOURCE_ROWS,
+                BACKWARD_REFERENCES,
+                &views,
+                &columns,
+                REFERENCE_TARGET_ROWS,
+                r#"<Response><CountCancelable Value="1"/></Response>"#,
+                &columns,
+                REFERENCE_TARGET_ROWS,
+            ],
+            [
+                KeyCode::Char('b'),
+                KeyCode::Enter,
+                KeyCode::Up,
+                KeyCode::Enter,
+                KeyCode::Char('n'),
+                KeyCode::Esc,
+            ]
+            .map(key_event)
+            .into_iter()
+            .chain([refresh_event()]),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 10, "{requests:?}");
+        for request in [&requests[6], &requests[7], &requests[9]] {
+            assert!(request.contains(r#"ViewShortName="OTHER""#), "{request}");
+            assert!(
+                request.contains(
+                    r#"<ReferencingFilter ReferencingObjectID="77"><ReferencingColumn Name="REF2"/>"#
+                ),
+                "{request}"
+            );
+        }
+        assert!(requests[7].contains("ViewDataCountGetCancelable"));
+    }
+
+    #[tokio::test]
+    async fn backward_references_do_not_open_unfiltered_rows_when_the_column_is_missing() {
+        let views = format!("<Response><Views>{REFERENCE_TARGET_VIEW}</Views></Response>");
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                BACKWARD_SOURCE_ROWS,
+                BACKWARD_REFERENCES,
+                &views,
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+            ],
+            [KeyCode::Char('b'), KeyCode::Enter, KeyCode::Enter].map(key_event),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 6, "{requests:?}");
+        assert!(output.contains("OWNER"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn backward_references_show_an_empty_table_for_an_unreferenced_object() {
+        let source_rows = r#"<Response><ViewData><Row><RowItem ColumnName="ID" Value="77"/><RowItem ColumnName="CLASS_ID" Value="CHILD"/><RowItem ColumnName="C_1" Value="Selected"/></Row></ViewData></Response>"#;
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                source_rows,
+                "<Response><BackwardReferences/></Response>",
+            ],
+            [KeyCode::Char('b'), KeyCode::Enter].map(key_event),
+        )
+        .await;
+
+        assert!(output.contains("Нет ссылающихся объектов"), "{output}");
+        assert_eq!(requests.len(), 4);
     }
 
     #[tokio::test]
@@ -5522,7 +5824,7 @@ mod tests {
                 filters: &crate::filter_args::FilterArgs::default(),
                 reference: Some(view_records::ReferenceFilter {
                     object_id: Some(42),
-                    collection_id: None,
+                    ..Default::default()
                 }),
             }),
         )
