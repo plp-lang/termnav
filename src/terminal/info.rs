@@ -157,26 +157,25 @@ impl Table {
 }
 
 pub(super) fn record(columns: &[Column], items: &[RowItem]) -> io::Result<Table> {
-    const VALUES: [&str; 4] = ["Column", "C Value", "Ref Value", "U Value"];
+    const VALUES: [&str; 3] = ["Column", "Value", "Reference"];
     // The same ordinal can identify a visible column and a hidden column.
     let mut values = BTreeMap::<(usize, bool), [&str; VALUES.len()]>::new();
     for item in items {
         let name = item.column_name.as_str();
-        let Some((index, ordinal, is_hidden)) = ["C_", "REF", "U_"]
+        let Some((value_index, ordinal, is_hidden)) = [("C_", 1), ("REF", 2), ("U_", 1)]
             .into_iter()
-            .enumerate()
-            .find_map(|(index, prefix)| {
+            .find_map(|(prefix, value_index)| {
                 let ordinal = name.strip_prefix(prefix)?.parse().ok()?;
-                Some((index, ordinal, prefix == "U_"))
+                Some((value_index, ordinal, prefix == "U_"))
             })
         else {
             continue;
         };
         let cells = values.entry((ordinal, is_hidden)).or_default();
-        if index == 0 || cells[0].is_empty() {
+        if value_index == 1 || cells[0].is_empty() {
             cells[0] = name;
         }
-        cells[index + 1] = &item.value;
+        cells[value_index] = &item.value;
     }
 
     let mut rows = Vec::with_capacity(columns.len());
@@ -241,24 +240,19 @@ mod tests {
         });
 
         let table = record(&[], &items).unwrap();
-        let fields: Vec<Vec<_>> = table
+        let fields: Vec<_> = table
             .rows
             .iter()
-            .map(|row| {
-                row.iter()
-                    .map(String::as_str)
-                    .filter(|value| !value.is_empty())
-                    .collect()
-            })
+            .map(|row| [row[0].as_str(), row[1].as_str(), row[2].as_str()])
             .collect();
 
         assert_eq!(
             fields,
             [
-                vec!["C_3", "UnmatchedC"],
-                vec!["U_3", "UnmatchedU"],
-                vec!["ID", "42"],
-                vec!["CLASS_ID", "ACCOUNT"],
+                ["C_3", "UnmatchedC", ""],
+                ["U_3", "UnmatchedU", ""],
+                ["ID", "42", ""],
+                ["CLASS_ID", "ACCOUNT", ""],
             ]
         );
     }

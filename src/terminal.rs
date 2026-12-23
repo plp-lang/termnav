@@ -2329,11 +2329,11 @@ mod tests {
             .chunks(240)
             .map(|line| line[1..239].iter().collect())
             .collect();
+        let headers = ["Column", "Value", "Reference", "Name"];
         assert!(
-            lines.iter().any(|line| line
-                .split_whitespace()
-                .take(7)
-                .eq(["Column", "C", "Value", "Ref", "Value", "U", "Value",])),
+            lines
+                .iter()
+                .any(|line| line.split_whitespace().take(headers.len()).eq(headers)),
             "{output}"
         );
         for prefix in [
@@ -2374,7 +2374,7 @@ mod tests {
         assert!(
             header
                 .trim_start()
-                .starts_with("Column C Value Ref Value U Value"),
+                .starts_with("Column Value Reference Name"),
             "{header}"
         );
         let name_start = header.find("Name").unwrap();
