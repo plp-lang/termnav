@@ -40,7 +40,10 @@ pub(super) enum Action<'a> {
     Quit,
     Refresh,
     Count,
-    SumColumns(Vec<usize>),
+    SumColumns {
+        row: Option<usize>,
+        columns: Vec<usize>,
+    },
     LoadHistory(history::Request<'a>),
     LoadBackwardReferences(backward_references::Request<'a>),
     LoadExport(i64),
@@ -187,6 +190,7 @@ impl Selection {
 pub(super) struct Messages<'a> {
     pub(super) status: Option<&'a str>,
     pub(super) count: Option<&'a str>,
+    pub(super) sum_error: Option<&'a str>,
     pub(super) elapsed: Option<Duration>,
     pub(super) filtered: bool,
     pub(super) pipe: Option<&'a pipe::Pipes>,
@@ -298,7 +302,10 @@ where
         }
         (records, grid)
     });
-    let mut popup = messages.count.map(help::Popup::count);
+    let mut popup = messages
+        .sum_error
+        .map(|error| help::Popup::value(sums::TITLE, error))
+        .or_else(|| messages.count.map(help::Popup::count));
     let mut guide: Option<help::Guide> = None;
     let mut palette = palette::Palette::default();
     let mut details = messages.history.map(|screen| Details {
@@ -751,11 +758,14 @@ where
             {
                 grid.save_position(position);
                 let columns = &position.selection.columns;
-                return Ok(Action::SumColumns(if columns.is_empty() {
-                    vec![grid.column]
-                } else {
-                    columns.clone()
-                }));
+                return Ok(Action::SumColumns {
+                    row: grid.selected_source_row(),
+                    columns: if columns.is_empty() {
+                        vec![grid.column]
+                    } else {
+                        columns.clone()
+                    },
+                });
             }
             KeyCode::Enter
                 if key.kind == KeyEventKind::Press

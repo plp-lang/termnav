@@ -685,6 +685,7 @@ where
     let mut elapsed = None;
     let mut position = records::Position::default();
     let mut changed_columns = None;
+    let mut displayed_columns_stale = false;
     loop {
         let mut error = None;
         if let Some(loaded) = first_records.take() {
@@ -748,6 +749,10 @@ where
                     error = Some("Колонки изменились · задайте фильтр заново".into());
                 }
                 Outcome::Completed(Ok((columns, columns_elapsed))) => {
+                    let same_columns = data
+                        .as_ref()
+                        .is_some_and(|previous| same_filter_columns(&previous.columns, &columns));
+                    displayed_columns_stale = data.is_some() && !same_columns;
                     match loading::run(
                         terminal,
                         session,
@@ -767,9 +772,7 @@ where
                     {
                         Outcome::Completed(Ok((rows, rows_elapsed))) => {
                             changed_columns = None;
-                            let same_columns = data.as_ref().is_some_and(|previous| {
-                                same_filter_columns(&previous.columns, &columns)
-                            });
+                            displayed_columns_stale = false;
                             let records = ViewRecords::new(columns, rows);
                             if let Some(previous) = data.as_ref().filter(|_| !same_columns) {
                                 rejected_draft = None;
@@ -799,6 +802,7 @@ where
             }
         }
         let mut count_message: Option<String> = None;
+        let mut sum_error: Option<String> = None;
         let mut history_screen = None;
         let mut action_error: Option<String> = None;
         loop {
@@ -821,6 +825,7 @@ where
                         .or(error.as_deref())
                         .or(row_limit_status.as_deref().filter(|_| at_row_limit)),
                     count: count_message.take().as_deref(),
+                    sum_error: sum_error.take().as_deref(),
                     elapsed,
                     filtered: referencing
                         || request.as_ref().is_some_and(|request| {
@@ -914,6 +919,7 @@ where
                             position.records_replaced(changed_columns.is_none());
                             if let Some(columns) = changed_columns.take() {
                                 *records = ViewRecords::new(columns, rows);
+                                displayed_columns_stale = false;
                             } else {
                                 records.set_rows(rows);
                             }
@@ -964,13 +970,26 @@ where
                     };
                     count_message = Some(message);
                 }
-                records::Action::SumColumns(selected) => {
+                records::Action::SumColumns { row, columns } => {
                     if changed_columns.is_some() {
                         action_error =
                             Some("Колонки изменились · сначала задайте фильтр заново".into());
                         continue;
                     }
+                    if displayed_columns_stale {
+                        action_error = Some("Колонки изменились · обновите таблицу записей".into());
+                        continue;
+                    }
                     let Some(records) = data.as_ref() else {
+                        continue;
+                    };
+                    let Some(row) = row.and_then(|index| records.rows.get(index)) else {
+                        action_error = Some("Выберите запись для подсчёта суммы".into());
+                        continue;
+                    };
+                    let Some(row_class_id) = row.system_field(view_records::SYSTEM_COLUMNS[1])
+                    else {
+                        action_error = Some("В записи отсутствует CLASS_ID объекта".into());
                         continue;
                     };
                     match loading::run(
@@ -985,7 +1004,10 @@ where
                             reference,
                             request.as_ref(),
                             &records.columns,
-                            &selected,
+                            view_records::SumSelection {
+                                class_id: row_class_id,
+                                columns: &columns,
+                            },
                         ),
                     )
                     .await?
@@ -1005,8 +1027,7 @@ where
                             }
                         }
                         Outcome::Completed(Err(error)) => {
-                            action_error =
-                                Some(names::single_line(&error.to_string()).into_owned());
+                            sum_error = Some(error.to_string());
                         }
                         Outcome::Cancelled => {}
                     }
@@ -3690,6 +3711,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn column_sums_display_totals_with_two_decimal_places_and_the_record_count() {
+        let columns = REFERENCE_SOURCE[1]
+            .replace(r#"Base="STRING""#, r#"Base="NUMBER""#)
+            .replace(r#"Name="Text""#, r#"Name="Остаток""#)
+            .replace(r#"Name="Link""#, r#"Name="Сумма договора""#);
+        let rows = r#"<Response><ViewData><Row><RowItem ColumnName="CLASS_ID" Value="ACCOUNT"/></Row></ViewData></Response>"#;
+        let totals = r#"<Response><ViewData><Row><RowItem ColumnName="CNT" Value="128143"/><RowItem ColumnName="SU1" Value="27982037796.41"/><RowItem ColumnName="SU0" Value="6363659842.73"/></Row></ViewData></Response>"#;
+        let (_, output, requests) = open_views_recording_requests(
+            [REFERENCE_SOURCE[0], columns.as_str(), rows, totals],
+            [
+                KeyCode::Tab,
+                KeyCode::Char(' '),
+                KeyCode::Right,
+                KeyCode::Char('g'),
+            ]
+            .map(key_event),
+        )
+        .await;
+
+        assert!(
+            requests[3].contains(
+                r#"<SumColumns><SumColumn NameInView="C_1" NameInSelect="SU0" Precision="2"/><SumColumn NameInView="C_2" NameInSelect="SU1" Precision="2"/></SumColumns>"#
+            ),
+            "{requests:?}"
+        );
+        assert!(output.contains("Сумма договора Число записей"), "{output}");
+        assert!(
+            output.contains("6363659842.73 27982037796.41 128143"),
+            "{output}"
+        );
+    }
+
+    #[tokio::test]
     async fn column_sums_send_visible_columns_in_mark_order_and_poll_the_job() {
         let columns = concat!(
             "<Response><Columns>",
@@ -3697,21 +3751,35 @@ mod tests {
             r#"<Column Name="Hidden" Position="1" IsInvisible="2" Width="12" Align="1" Qual="" Alias="" Base="STRING" IsSizeable="1" AbilityPerformOperation="false"/>"#,
             r#"<Column Name="Amount" Position="3" IsInvisible="0" Width="12" Align="1" Qual="" Alias="" Base="NUMBER" IsSizeable="1" AbilityPerformOperation="false"/>"#,
             r#"<Column Name="Group" Position="15" IsInvisible="0" Width="12" Align="1" Qual="" Alias="" Base="STRING" IsSizeable="1" AbilityPerformOperation="false"/>"#,
+            r#"<Column Name="Tax" Position="20" IsInvisible="0" Width="12" Align="1" Qual="" Alias="" Base="NUMBER" IsSizeable="1" AbilityPerformOperation="false"/>"#,
             "</Columns></Response>",
         );
         let (_, output, requests) = open_views_recording_requests(
             [
                 REFERENCE_SOURCE[0],
                 columns,
-                "<Response><ViewData/></Response>",
+                concat!(
+                    "<Response><ViewData>",
+                    r#"<Row><RowItem ColumnName="CLASS_ID" Value="ACCOUNT"/></Row>"#,
+                    r#"<Row><RowItem ColumnName="CLASS_ID" Value="CHILD"/></Row>"#,
+                    "</ViewData></Response>",
+                ),
                 r#"<Response><ViewData Job="17" NextPingTimeout="1"/></Response>"#,
-                r#"<Response><ViewData><Row><RowItem ColumnName="C_1" Value="123.45"/><RowItem ColumnName="C_2" Value="Region"/><RowItem ColumnName="C_3" Value="City"/></Row></ViewData></Response>"#,
+                concat!(
+                    "<Response><ViewData>",
+                    r#"<Row><RowItem ColumnName="SU1" Value="123.45"/><RowItem ColumnName="G1" Value="Region"/><RowItem ColumnName="G0" Value="City"/><RowItem ColumnName="SU0" Value="9.99"/></Row>"#,
+                    r#"<Row><RowItem ColumnName="Число записей" Value="42"/><RowItem ColumnName="G0" Value="Village"/></Row>"#,
+                    "</ViewData></Response>",
+                ),
             ],
             [
+                KeyCode::Down,
                 KeyCode::Tab,
                 KeyCode::Right,
                 KeyCode::Right,
+                KeyCode::Right,
                 KeyCode::Char(' '),
+                KeyCode::Left,
                 KeyCode::Left,
                 KeyCode::Left,
                 KeyCode::Char(' '),
@@ -3729,17 +3797,24 @@ mod tests {
         );
         assert!(
             request.contains(
-                r#"<SumColumns><SumColumn NameInView="C_1" NameInSelect="C_1"/></SumColumns>"#
+                r#"<SumColumns><SumColumn NameInView="C_4" NameInSelect="SU0" Precision="2"/><SumColumn NameInView="C_1" NameInSelect="SU1" Precision="2"/></SumColumns>"#
             ),
             "{request}"
         );
-        assert!(request.contains(r#"<GroupColumns><GroupColumn NameInView="C_3" NameInSelect="C_3"/><GroupColumn NameInView="C_2" NameInSelect="C_2"/></GroupColumns>"#), "{request}");
+        assert!(request.contains(r#"<GroupColumns><GroupColumn NameInView="C_3" NameInSelect="G0"/><GroupColumn NameInView="C_2" NameInSelect="G1"/></GroupColumns>"#), "{request}");
+        assert!(request.contains(r#" GroupBy="C_3, C_2""#), "{request}");
+        assert!(
+            request.contains(r#"<ClassFilter><ClassInfo ClassID="CHILD"/></ClassFilter>"#),
+            "{request}"
+        );
         assert!(requests[4].contains(r#"<ViewDataJobPing SessionID="sess" Job="17""#));
         assert!(
             output.starts_with("┏ Подсчёт суммы по колонкам ┃ SOURCE ┃ Источник "),
             "{output}"
         );
-        assert!(output.contains("City  Region 123.45"), "{output}");
+        assert!(output.contains("9.99 City    Region 123.45"), "{output}");
+        assert!(output.contains("Число записей"), "{output}");
+        assert!(output.contains("Village               42"), "{output}");
     }
 
     #[tokio::test]
@@ -3773,11 +3848,11 @@ mod tests {
             [
                 views.as_str(),
                 REFERENCE_TARGET_COLUMNS,
-                REFERENCE_TARGET_ROWS,
+                r#"<Response><ViewData><Row><RowItem ColumnName="CLASS_ID" Value="LINKED_ACCOUNT"/><RowItem ColumnName="C_1" Value="Object found"/></Row></ViewData></Response>"#,
                 concat!(
                     "<Response><ViewData>",
-                    r#"<Row><RowItem ColumnName="C_1" Value="First result"/></Row>"#,
-                    r#"<Row><RowItem ColumnName="C_1" Value="A long description with Other result"/></Row>"#,
+                    r#"<Row><RowItem ColumnName="G0" Value="First result"/></Row>"#,
+                    r#"<Row><RowItem ColumnName="G0" Value="A long description with Other result"/></Row>"#,
                     "</ViewData></Response>",
                 ),
             ],
@@ -3804,8 +3879,13 @@ mod tests {
         );
         assert!(
             request.contains(
-                r#"<GroupColumns><GroupColumn NameInView="C_1" NameInSelect="C_1"/></GroupColumns>"#
+                r#"<GroupColumns><GroupColumn NameInView="C_1" NameInSelect="G0"/></GroupColumns>"#
             ),
+            "{request}"
+        );
+        assert!(request.contains(r#" GroupBy="C_1""#), "{request}");
+        assert!(
+            request.contains(r#"<ClassFilter><ClassInfo ClassID="LINKED_ACCOUNT"/></ClassFilter>"#),
             "{request}"
         );
         assert!(!request.contains("<SumColumns"), "{request}");
@@ -3829,6 +3909,49 @@ mod tests {
         );
         assert!(!output.contains("First result"), "{output}");
         assert!(output.contains("┏ Value "), "{output}");
+    }
+
+    #[tokio::test]
+    async fn column_sums_are_blocked_when_a_failed_refresh_leaves_stale_columns() {
+        let changed_columns = REFERENCE_TARGET_COLUMNS.replace(r#"Name="Value""#, r#"Name="New""#);
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+                changed_columns.as_str(),
+                "not XML",
+                "<Response><ViewData/></Response>",
+            ],
+            [KeyCode::Char('r'), KeyCode::Char('g')].map(key_event),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        assert!(
+            output.contains("Колонки изменились · обновите таблицу записей"),
+            "{output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn column_sums_report_the_job_error_when_cleanup_also_fails() {
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_TARGET_COLUMNS,
+                r#"<Response><ViewData><Row><RowItem ColumnName="CLASS_ID" Value="ACCOUNT"/><RowItem ColumnName="C_1" Value="Object found"/></Row></ViewData></Response>"#,
+                r#"<Response><ViewData Job="17" NextPingTimeout="1"/></Response>"#,
+                r#"<Response><Error Text="SUM_READ_ERROR"><ServerErrorInfo Text=""/></Error></Response>"#,
+                r#"<Response><Error Text="JOB_DELETE_ERROR"><ServerErrorInfo Text=""/></Error></Response>"#,
+            ],
+            [KeyCode::Char('g')].map(key_event),
+        )
+        .await;
+
+        assert!(requests[5].contains(r#"<ViewDataJobDelete SessionID="sess" Job="17""#));
+        assert!(output.contains("SUM_READ_ERROR"), "{output}");
+        assert!(output.contains("JOB_DELETE_ERROR"), "{output}");
     }
 
     #[tokio::test]

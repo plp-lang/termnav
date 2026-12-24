@@ -1,4 +1,8 @@
-use std::{cell::Cell, collections::HashMap, time::Duration};
+use std::{
+    cell::Cell,
+    collections::{HashMap, hash_map::Entry},
+    time::Duration,
+};
 
 use as2mca_api::{
     client::Client,
@@ -156,6 +160,12 @@ pub(crate) enum Error {
     Count(#[source] ApiError),
     #[error("Не удалось подсчитать сумму по колонкам: {0}")]
     SumColumns(#[source] ApiError),
+    #[error("Не удалось подсчитать сумму по колонкам: {error} · {cleanup}")]
+    SumJobCleanup {
+        #[source]
+        error: ApiError,
+        cleanup: Box<Error>,
+    },
     #[error("Некорректный фильтр: {0}")]
     Filter(#[from] crate::filter_args::Error),
     #[error("В представлении нет видимой колонки ссылки с Qual {0}")]
@@ -370,64 +380,83 @@ pub(crate) async fn count(
     })
 }
 
-pub(crate) struct ColumnSums<'a> {
-    pub(crate) headers: Vec<&'a str>,
+pub(crate) struct ColumnSums {
+    pub(crate) headers: Vec<String>,
     pub(crate) rows: Vec<Vec<String>>,
 }
 
-pub(crate) async fn sum_columns<'a>(
+pub(crate) struct SumSelection<'a> {
+    pub(crate) class_id: &'a str,
+    pub(crate) columns: &'a [usize],
+}
+
+pub(crate) async fn sum_columns(
     session: RequestSession<'_>,
     class_id: &str,
     view: &View,
     reference: Option<ReferenceFilter<'_>>,
     filters: Option<&RequestFilters>,
-    columns: &'a [Column],
-    selected: &[usize],
-) -> Result<ColumnSums<'a>, Error> {
+    columns: &[Column],
+    selection: SumSelection<'_>,
+) -> Result<ColumnSums, Error> {
     let visible: Vec<_> = visible_columns(columns).collect();
-    let selected: Vec<_> = selected
+    let mut sum_numbers = 0..;
+    let mut group_numbers = 0..;
+    let selected: Vec<_> = selection
+        .columns
         .iter()
         .filter_map(|&index| {
             let column = visible.get(index)?;
+            let alias = if column.base == ColumnBase::Number {
+                format!("SU{}", sum_numbers.next()?)
+            } else {
+                format!("G{}", group_numbers.next()?)
+            };
             // The view data identifiers follow visible column order, independent of Position.
-            Some((format!("C_{}", index + 1), *column))
+            Some((format!("C_{}", index + 1), alias, *column))
         })
         .collect();
     let mut sums = Vec::new();
     let mut groups = Vec::new();
-    for (name, column) in &selected {
+    for (name, alias, column) in &selected {
         if column.base == ColumnBase::Number {
             sums.push(SumColumn {
                 name_in_view: Some(name),
-                name_in_select: Some(name),
-                precision: None,
+                name_in_select: Some(alias),
+                precision: Some("2"),
             });
         } else {
             groups.push(GroupColumn {
                 name_in_view: Some(name),
-                name_in_select: Some(name),
+                name_in_select: Some(alias),
             });
         }
     }
-    let (object_filter, collection_filter, class_filter) = request_filters(reference, filters);
+    let (object_filter, collection_filter, _) = request_filters(reference, filters);
+    let class_filter = ClassFilter {
+        class_info: vec![ClassInfo {
+            class_id: selection.class_id,
+        }],
+    };
     let referencing = referencing_filter(reference, columns)?;
     let referencing_filter = referencing.as_ref().map(ReferencingFilter::as_borrowed);
     let user_filter = filters
         .and_then(|filters| filters.user_filter.as_ref())
         .map(UserFilter::as_borrowed);
-    let has_filter = object_filter.is_some()
-        || collection_filter.is_some()
-        || class_filter.is_some()
-        || referencing_filter.is_some()
-        || user_filter.is_some();
+    let group_by = groups
+        .iter()
+        .filter_map(|column| column.name_in_view)
+        .collect::<Vec<_>>()
+        .join(", ");
     let request = ViewDataSumColumnsGetCancelable {
         session_id: Some(session.id),
         class_id: Some(class_id),
         view_short_name: Some(&view.short_name),
-        filter: has_filter.then_some(ViewDataFilter {
+        group_by: (!group_by.is_empty()).then_some(group_by.as_str()),
+        filter: Some(ViewDataFilter {
             object_filter,
             collection_filter,
-            class_filter,
+            class_filter: Some(class_filter),
             referencing_filter,
             user_filter,
             ..Default::default()
@@ -441,34 +470,56 @@ pub(crate) async fn sum_columns<'a>(
         .view_data_sum_columns_get_cancelable(&request)
         .await
         .map_err(Error::SumColumns)?;
-    let rows = session.wait_for_rows(data).await;
-    if rows.is_err() {
-        session.delete_active_job().await?;
-    }
-    let rows = rows.map_err(Error::SumColumns)?;
+    let rows = match session.wait_for_rows(data).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            let error = match session.delete_active_job().await {
+                Ok(()) => Error::SumColumns(error),
+                Err(cleanup) => Error::SumJobCleanup {
+                    error,
+                    cleanup: Box::new(cleanup),
+                },
+            };
+            return Err(error);
+        }
+    };
 
-    let indices: HashMap<_, _> = selected
+    let mut headers: Vec<_> = selected
         .iter()
-        .enumerate()
-        .map(|(index, (name, _))| (name.as_str(), index))
+        .map(|(_, _, column)| column.name.clone())
         .collect();
-    Ok(ColumnSums {
-        headers: selected
-            .iter()
-            .map(|(_, column)| column.name.as_str())
-            .collect(),
-        rows: rows
-            .into_iter()
-            .map(|row| {
-                let mut cells = vec![String::new(); selected.len()];
-                for item in row.row_item {
-                    if let Some(&index) = indices.get(item.column_name.as_str()) {
-                        cells[index] = item.value;
-                    }
+    let mut indices: HashMap<_, _> = selected
+        .into_iter()
+        .enumerate()
+        .map(|(index, (_, alias, _))| (alias, index))
+        .collect();
+    let mut result_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut cells = vec![String::new(); headers.len()];
+        for item in row.row_item {
+            let index = match indices.entry(item.column_name) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let index = headers.len();
+                    let header = match entry.key().as_str() {
+                        "CNT" => "Число записей".to_owned(),
+                        _ => entry.key().clone(),
+                    };
+                    headers.push(header);
+                    cells.push(String::new());
+                    *entry.insert(index)
                 }
-                cells
-            })
-            .collect(),
+            };
+            cells[index] = item.value;
+        }
+        result_rows.push(cells);
+    }
+    for row in &mut result_rows {
+        row.resize_with(headers.len(), String::new);
+    }
+    Ok(ColumnSums {
+        headers,
+        rows: result_rows,
     })
 }
 

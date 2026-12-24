@@ -26,7 +26,7 @@ pub(super) fn show<B: Backend>(
     terminal: &mut Terminal<B>,
     session: &Session<'_>,
     view_names: [&str; 2],
-    result: ColumnSums<'_>,
+    result: ColumnSums,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Navigation>
 where
@@ -210,7 +210,7 @@ where
             (KeyCode::Enter, KeyModifiers::NONE) if key.kind == KeyEventKind::Press => {
                 if let Some(row) = grid.selected_source_row() {
                     popup = Some(help::Popup::value(
-                        headers[grid.column],
+                        headers[grid.column].as_str(),
                         rows[row][grid.column].as_str(),
                     ));
                 }
