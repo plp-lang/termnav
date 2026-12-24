@@ -1,4 +1,5 @@
 mod classes;
+mod config;
 mod export;
 mod filter_args;
 mod names;
@@ -9,6 +10,7 @@ mod view_records;
 use std::{
     future::Future,
     io::{self, Write},
+    path::PathBuf,
     process::ExitCode,
     time::{Duration, Instant},
 };
@@ -18,7 +20,10 @@ use as2mca_api::{
     error::Error as ApiError,
     responses::{Class, Session},
 };
-use clap::{CommandFactory, Parser, Subcommand, builder::TypedValueParser, error::ErrorKind};
+use clap::{
+    ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, builder::TypedValueParser,
+    error::ErrorKind, parser::ValueSource,
+};
 use thiserror::Error;
 
 use crate::filter_args::FilterArgs;
@@ -29,6 +34,14 @@ use crate::view_records::ReferenceFilter;
 struct Args {
     #[command(subcommand)]
     mode: Option<Mode>,
+
+    /// Путь к файлу конфигурации TOML
+    #[arg(long, global = true, value_name = "ПУТЬ")]
+    config_path: Option<PathBuf>,
+
+    /// Имя профиля подключения из файла конфигурации
+    #[arg(long, global = true, value_name = "ИМЯ")]
+    profile: Option<String>,
 
     #[arg(
         long,
@@ -45,8 +58,8 @@ struct Args {
     password: Option<String>,
 
     /// Максимальное число записей представления
-    #[arg(long, global = true, env = "TERMNAV_ROWS_LIMIT", default_value_t = 300)]
-    rows_limit: i64,
+    #[arg(long, global = true, env = "TERMNAV_ROWS_LIMIT", default_value = "300")]
+    rows_limit: String,
 
     /// Подсказка оптимизатору для представлений без Hints
     #[arg(
@@ -196,8 +209,42 @@ enum Error {
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
-    // Validate after clap resolves the global option across subcommands.
+    let matches = Args::command().get_matches();
+    let mut args = Args::from_arg_matches(&matches).unwrap_or_else(|error| {
+        error.format(&mut Args::command()).exit();
+    });
+    let config = match config::Config::load(args.config_path.as_deref(), args.profile.as_deref()) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    args.url = configured_default(&matches, "url", args.url, config.url);
+    args.username = args.username.or(config.username);
+    args.hint = configured_default(&matches, "hint", args.hint, config.hint);
+    // Validate after resolving global options across subcommands and the config.
+    let rows_limit = configured_default(
+        &matches,
+        "rows_limit",
+        args.rows_limit.parse::<i64>(),
+        config.rows_limit.map(Ok),
+    )
+    .unwrap_or_else(|error| {
+        Args::command()
+            .error(
+                ErrorKind::ValueValidation,
+                format!("недопустимое значение для --rows-limit <ROWS_LIMIT>: {error}"),
+            )
+            .exit()
+    });
+    args.pipe_interval = configured_default(
+        &matches,
+        "pipe_interval",
+        args.pipe_interval,
+        config.pipe_interval.map(|seconds| seconds.to_string()),
+    );
+    drop(matches);
     let interval = match args.pipe_interval.parse::<std::num::NonZeroU32>() {
         Ok(seconds) => Duration::from_secs(u64::from(seconds.get())),
         Err(_) => Args::command()
@@ -218,7 +265,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = runtime.block_on(run(args, interval));
+    let result = runtime.block_on(run(args, rows_limit, interval));
     // After Ctrl+C and logout, a blocked stdout write must not keep watch alive.
     runtime.shutdown_background();
     match result {
@@ -230,7 +277,15 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(args: Args, pipe_interval: Duration) -> Result<(), Error> {
+fn configured_default<T>(matches: &ArgMatches, id: &str, current: T, configured: Option<T>) -> T {
+    if matches.value_source(id) == Some(ValueSource::DefaultValue) {
+        configured.unwrap_or(current)
+    } else {
+        current
+    }
+}
+
+async fn run(args: Args, rows_limit: i64, pipe_interval: Duration) -> Result<(), Error> {
     if matches!(args.mode, Some(Mode::Tui { .. })) {
         if !terminal::is_interactive() {
             return Err(Error::NoTerminal);
@@ -240,7 +295,7 @@ async fn run(args: Args, pipe_interval: Duration) -> Result<(), Error> {
 
     let username = credential(
         args.username,
-        "--username или TERMNAV_USERNAME",
+        "--username, TERMNAV_USERNAME или username в конфигурации",
         "Логин: ",
         false,
     )?;
@@ -267,7 +322,7 @@ async fn run(args: Args, pipe_interval: Duration) -> Result<(), Error> {
         &client,
         &session,
         view_records::RowOptions {
-            limit: args.rows_limit,
+            limit: rows_limit,
             default_hint: &args.hint,
         },
         &username,

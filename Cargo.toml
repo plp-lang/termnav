@@ -22,6 +22,7 @@ shadow-rs = { version = "2", default-features = false }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+toml = "1"
 
 [build-dependencies]
 shadow-rs = { version = "2", default-features = false, features = ["build"] }

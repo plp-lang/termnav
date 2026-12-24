@@ -16,6 +16,9 @@ fn termnav() -> Command {
         .env_remove("TERMNAV_ROWS_LIMIT")
         .env_remove("TERMNAV_HINT")
         .env_remove("TERMNAV_PIPE_INTERVAL")
+        .env_remove("APPDATA")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("HOME")
         .stdin(Stdio::null());
     command
 }
@@ -46,6 +49,174 @@ fn credentials_from_env_reach_client_creation() {
         "{stderr}"
     );
     assert!(!stderr.contains("TERMNAV_PASSWORD"), "{stderr}");
+}
+
+#[test]
+fn first_launch_creates_a_default_config_for_cli_and_tui() {
+    for mode in ["classes", "tui"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("termnav").join("config.toml");
+        let launch = || {
+            termnav()
+                .env("APPDATA", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .env("TERMNAV_USERNAME", "test")
+                .arg(mode)
+                .output()
+                .unwrap()
+        };
+
+        let output = launch();
+        let contents = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)));
+        let config: toml::Table = toml::from_str(&contents).unwrap();
+        assert_eq!(config["rows_limit"].as_integer(), Some(300));
+        assert!(!config.contains_key("password"));
+
+        let edited = format!("{contents}\n# User edit\n");
+        std::fs::write(&path, &edited).unwrap();
+        launch();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+    }
+}
+
+#[test]
+fn config_supplies_connection_settings_without_a_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("termnav").join("config.toml");
+    std::fs::create_dir(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "username = 'config-user'\nurl = 'invalid-url'\n").unwrap();
+
+    let output = termnav()
+        .env("APPDATA", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("TERMNAV_PASSWORD", "test")
+        .arg("classes")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Не удалось создать клиент 2MCA"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn profile_overrides_global_config_and_respects_env_and_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("settings.toml");
+    std::fs::write(
+        &config,
+        "pipe_interval = 0\n[profiles.test]\nusername = 'profile-user'\n\
+         url = 'invalid-url'\npipe_interval = 2\n",
+    )
+    .unwrap();
+
+    for (env_interval, flag_interval, expected) in [
+        (None, None, "Не удалось создать клиент 2MCA"),
+        (Some("0"), None, "--pipe-interval"),
+        (Some("0"), Some("3"), "Не удалось создать клиент 2MCA"),
+    ] {
+        let mut command = termnav();
+        command
+            .arg("--config-path")
+            .arg(&config)
+            .args(["classes", "--profile", "test"])
+            .env("TERMNAV_PASSWORD", "test");
+        if let Some(interval) = env_interval {
+            command.env("TERMNAV_PIPE_INTERVAL", interval);
+        }
+        if let Some(interval) = flag_interval {
+            command.args(["--pipe-interval", interval]);
+        }
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+}
+
+#[test]
+fn rows_limit_flag_overrides_invalid_env_on_either_side_of_a_subcommand() {
+    for args in [
+        ["--rows-limit", "2", "classes"],
+        ["classes", "--rows-limit", "2"],
+    ] {
+        let output = termnav()
+            .args(args)
+            .env("TERMNAV_ROWS_LIMIT", "invalid")
+            .env("TERMNAV_USERNAME", "test")
+            .env("TERMNAV_PASSWORD", "test")
+            .env("TERMNAV_URL", "invalid-url")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Не удалось создать клиент 2MCA"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn tui_reports_an_unknown_profile_before_checking_the_terminal() {
+    let config = tempfile::NamedTempFile::new().unwrap();
+    let output = termnav()
+        .args(["tui", "--config-path"])
+        .arg(config.path())
+        .args(["--profile", "unknown-profile"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Профиль") && stderr.contains("unknown-profile"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn invalid_config_is_reported_without_echoing_its_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("settings.toml");
+    for contents in [
+        "password = 'sensitive-value'",
+        "[profiles.test]\nusername = 'user'\nurl = 'invalid-url'\npassword = 'sensitive-value'",
+        "password = 'sensitive-value",
+        "[profiles.test]\nusername = 'user'",
+    ] {
+        std::fs::write(&config, contents).unwrap();
+        let output = termnav()
+            .arg("--config-path")
+            .arg(&config)
+            .args(["--username", "user"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("конфигураци") && stderr.contains("settings.toml"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("sensitive-value"), "{stderr}");
+    }
+}
+
+#[test]
+fn an_explicitly_selected_config_must_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.toml");
+    let output = termnav()
+        .env("APPDATA", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .arg("--config-path")
+        .arg(&missing)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("конфигураци") && stderr.contains("missing.toml"),
+        "{stderr}"
+    );
+    assert!(!missing.exists());
+    assert!(!dir.path().join("termnav").exists());
 }
 
 #[test]
