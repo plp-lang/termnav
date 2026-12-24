@@ -160,10 +160,10 @@ impl Pipes {
                 }
                 continue;
             };
-            let section = if guide.is_some() {
+            let section = if exit.is_open() {
+                None
+            } else if guide.is_some() {
                 Some(help::Section::Help)
-            } else if exit.is_open() {
-                Some(help::Section::Exit)
             } else {
                 input.is_none().then_some(help::Section::Pipe)
             };
@@ -195,8 +195,6 @@ impl Pipes {
                     if tabs.selected != 0 {
                         commands.push(Command::letter("Закрыть текущую вкладку", "r", 'r'));
                     }
-                } else if section == Some(help::Section::Exit) {
-                    commands.extend(exit.palette_command());
                 }
                 commands.push(Command::letter("Закрыть отладочный канал", "d", 'd'));
             }) {

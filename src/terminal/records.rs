@@ -505,10 +505,10 @@ where
         if key.kind == KeyEventKind::Repeat && key.code == KeyCode::Esc {
             continue;
         }
-        let section = if guide.is_some() {
+        let section = if exit.is_open() {
+            None
+        } else if guide.is_some() {
             Some(help::Section::Help)
-        } else if exit.is_open() {
-            Some(help::Section::Exit)
         } else if let Some(window) = &popup {
             Some(window.section())
         } else if let Some(dialog) = &export {
@@ -520,18 +520,13 @@ where
         } else {
             (!position.editing_search).then_some(help::Section::Records)
         };
-        let Some(palette::Action::Key(key)) = palette.route(
-            key,
-            section,
-            messages.pipe.is_some(),
-            |commands| match section {
-                Some(help::Section::Records) => {
+        let Some(palette::Action::Key(key)) =
+            palette.route(key, section, messages.pipe.is_some(), |commands| {
+                if section == Some(help::Section::Records) {
                     record_commands(commands, grid.as_ref().ok(), position);
                 }
-                Some(help::Section::Exit) => commands.extend(exit.palette_command()),
-                _ => {}
-            },
-        ) else {
+            })
+        else {
             continue;
         };
         if section.is_some()

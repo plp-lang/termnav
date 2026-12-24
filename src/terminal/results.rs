@@ -175,29 +175,24 @@ impl Screen<'_> {
             {
                 continue;
             }
-            let section = if guide.is_some() {
+            let section = if exit.is_open() {
+                None
+            } else if guide.is_some() {
                 Some(help::Section::Help)
-            } else if exit.is_open() {
-                Some(help::Section::Exit)
             } else if let Some(window) = &popup {
                 Some(window.section())
             } else {
                 (!editing).then_some(section)
             };
-            let Some(palette::Action::Key(key)) = palette.route(
-                key,
-                section,
-                session.pipe.is_some(),
-                |commands| match section {
-                    Some(help::Section::Exit) => commands.extend(exit.palette_command()),
-                    Some(help::Section::BackwardReferences) => {
-                        if let Some(list) = references {
-                            list.commands(commands, grid.selected_source_row());
-                        }
+            let Some(palette::Action::Key(key)) =
+                palette.route(key, section, session.pipe.is_some(), |commands| {
+                    if section == Some(help::Section::BackwardReferences)
+                        && let Some(list) = references
+                    {
+                        list.commands(commands, grid.selected_source_row());
                     }
-                    _ => {}
-                },
-            ) else {
+                })
+            else {
                 continue;
             };
             if (section.is_some()

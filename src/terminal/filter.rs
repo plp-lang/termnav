@@ -196,10 +196,10 @@ where
         if key.kind == KeyEventKind::Release {
             continue;
         }
-        let section = if guide.is_some() {
+        let section = if exit.is_open() {
+            None
+        } else if guide.is_some() {
             Some(help::Section::Help)
-        } else if exit.is_open() {
-            Some(help::Section::Exit)
         } else if let Some(window) = &popup {
             Some(window.section())
         } else {
@@ -209,16 +209,11 @@ where
                 _ => None,
             }
         };
-        let key = match palette.route(
-            key,
-            section,
-            source.pipe.is_some(),
-            |commands| match section {
-                Some(help::Section::Filter) => editor.palette_commands(commands, source.target),
-                Some(help::Section::Exit) => commands.extend(exit.palette_command()),
-                _ => {}
-            },
-        ) {
+        let key = match palette.route(key, section, source.pipe.is_some(), |commands| {
+            if section == Some(help::Section::Filter) {
+                editor.palette_commands(commands, source.target);
+            }
+        }) {
             Some(palette::Action::Key(key)) => key,
             Some(palette::Action::ClearColumn) => {
                 editor.clear_column();
@@ -1329,6 +1324,8 @@ mod tests {
             "{row}"
         );
         assert!(row.contains("Выйти?"), "{row}");
+        assert!(row.contains("Выйти (q)"), "{row}");
+        assert!(row.contains("Отмена (Esc)"), "{row}");
         assert!(!row.contains("Ctrl+C"), "{row}");
     }
 

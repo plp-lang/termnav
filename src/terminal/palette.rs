@@ -312,13 +312,12 @@ fn add_section_commands(section: Section, commands: &mut Vec<Command>) {
             key("Отменить запрос", "enter", Enter),
             key("Продолжить загрузку", "esc", Esc),
         ]),
-        Exit => commands.push(key("Остаться в приложении", "esc", Esc)),
         _ => {}
     }
     if !matches!(section, Help) {
         commands.push(letter("Открыть справку", "h", 'h'));
     }
-    if !matches!(section, Classes | Exit | Help | Cancelling) {
+    if !matches!(section, Classes | Help | Cancelling) {
         commands.push(Command::event(
             "Запросить выход из приложения",
             "ctrl+c",

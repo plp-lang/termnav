@@ -2070,10 +2070,10 @@ where
             continue;
         }
         let at_root = matches!(page, ListPage::Classes);
-        let section = if popup.is_some() {
+        let section = if exit.is_open() {
+            None
+        } else if popup.is_some() {
             Some(help::Section::Help)
-        } else if exit.is_open() {
-            Some(help::Section::Exit)
         } else if list.editing {
             None
         } else {
@@ -2085,43 +2085,35 @@ where
         let Some(palette::Action::Key(key)) =
             palette.route(key, section, list.pipe.is_some(), |commands| {
                 use palette::Command;
-                match section {
-                    Some(help::Section::Classes | help::Section::Views) => {
-                        if list.state.selected().is_some() {
-                            let open = if at_root {
-                                "Открыть список представлений"
-                            } else {
-                                "Открыть записи"
-                            };
-                            commands.extend([
-                                Command::key(open, "enter", KeyCode::Enter),
-                                Command::letter("Задать фильтр", "f", 'f'),
-                            ]);
-                        }
-                        commands.extend([
-                            Command::letter("Обновить список", "r", 'r'),
-                            Command::letter("Показать или скрыть свойства", "i", 'i'),
-                            Command::letter("Начать поиск в списке", "/", '/'),
-                        ]);
-                        if at_root {
-                            commands.push(Command::letter(
-                                "Запросить выход из приложения",
-                                "q",
-                                'q',
-                            ));
+                if matches!(section, Some(help::Section::Classes | help::Section::Views)) {
+                    if list.state.selected().is_some() {
+                        let open = if at_root {
+                            "Открыть список представлений"
                         } else {
-                            commands.push(Command::key(
-                                "Вернуться к справочникам",
-                                "esc",
-                                KeyCode::Esc,
-                            ));
-                        }
-                        if !list.query.is_empty() && at_root {
-                            commands.push(Command::key("Сбросить поиск", "esc", KeyCode::Esc));
-                        }
+                            "Открыть записи"
+                        };
+                        commands.extend([
+                            Command::key(open, "enter", KeyCode::Enter),
+                            Command::letter("Задать фильтр", "f", 'f'),
+                        ]);
                     }
-                    Some(help::Section::Exit) => commands.extend(exit.palette_command()),
-                    _ => {}
+                    commands.extend([
+                        Command::letter("Обновить список", "r", 'r'),
+                        Command::letter("Показать или скрыть свойства", "i", 'i'),
+                        Command::letter("Начать поиск в списке", "/", '/'),
+                    ]);
+                    if at_root {
+                        commands.push(Command::letter("Запросить выход из приложения", "q", 'q'));
+                    } else {
+                        commands.push(Command::key(
+                            "Вернуться к справочникам",
+                            "esc",
+                            KeyCode::Esc,
+                        ));
+                    }
+                    if !list.query.is_empty() && at_root {
+                        commands.push(Command::key("Сбросить поиск", "esc", KeyCode::Esc));
+                    }
                 }
             })
         else {
@@ -3575,7 +3567,10 @@ mod tests {
                 [key_event(KeyCode::Char('n'))],
                 false,
                 None,
-                Some(("ViewDataCountJobPing", vec![quit.clone(), quit])),
+                Some((
+                    "ViewDataCountJobPing",
+                    vec![quit, key_event(KeyCode::Char('q'))],
+                )),
             )
             .await;
 
@@ -3632,8 +3627,10 @@ mod tests {
         let requested_exit = Cell::new(false);
         let request_completed = Cell::new(false);
         let mut read_event = |_| {
-            if !requested_exit.replace(true) || request_completed.get() {
+            if !requested_exit.replace(true) {
                 Ok(Some(quit.clone()))
+            } else if request_completed.get() {
+                Ok(Some(key_event(KeyCode::Char('q'))))
             } else {
                 Ok(None)
             }
@@ -7389,9 +7386,16 @@ mod tests {
             assert!(matches!(action, Ok(ListAction::Quit)), "{key:?}");
             assert_eq!(input.len(), 0, "{key:?}");
             let text = terminal_text(&terminal);
-            assert!(text.contains("Выйти?"), "{text}");
-            assert!(!text.contains("Esc — отмена"), "{text}");
             let buffer = terminal.backend().buffer();
+            assert!(
+                (0..8).any(|y| (47..53)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    == "Выйти?"),
+                "{text}"
+            );
+            assert!(text.contains("Выйти (q)"), "{text}");
+            assert!(text.contains("Отмена (Esc)"), "{text}");
             assert!((0..8).any(|y| {
                 let corner = &buffer[(26, y)];
                 corner.symbol() == "┏" && corner.fg == Color::DarkGray
@@ -7714,7 +7718,7 @@ mod tests {
             let mut input = [
                 KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
                 KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL),
-                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
             ]
             .into_iter();
             let result = browse(&mut terminal, &mut list, ListPage::Classes, "", |_| {
@@ -7733,33 +7737,89 @@ mod tests {
     }
 
     #[test]
-    fn help_preserves_confirmation() {
-        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
-        for close in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('h')] {
+    fn exit_confirmation_ignores_other_shortcuts() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        for shortcut in ['h', 'p', 'r'] {
             let mut list = List::<Class>::new(Vec::new());
             let result = browse(
                 &mut terminal,
                 &mut list,
                 ListPage::Classes,
                 "",
-                finite_keys([KeyCode::Char('q'), KeyCode::Char('h'), close]),
+                finite_keys([
+                    KeyCode::Char('q'),
+                    KeyCode::Char(shortcut),
+                    KeyCode::Char('q'),
+                ]),
             );
-            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
-            assert!(terminal_text(&terminal).contains("Выйти?"), "{close:?}");
+            assert!(matches!(result, Ok(ListAction::Quit)), "{shortcut}");
         }
     }
 
     #[test]
-    fn exit_requires_the_same_shortcut_and_escape_cancels() {
+    fn exit_confirmation_keeps_both_choices_visible_in_a_narrow_terminal() {
+        let mut terminal = Terminal::new(TestBackend::new(16, 5)).unwrap();
+        let mut list = List::<Class>::new(Vec::new());
+        let result = browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            "",
+            finite_keys([KeyCode::Char('q')]),
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
+        let text = terminal_text(&terminal);
+        assert!(text.contains("[q]") && text.contains("[Esc]"), "{text}");
+        let buffer = terminal.backend().buffer();
+        let escape = buffer
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "E")
+            .unwrap();
+        assert!(escape.modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn exit_confirmation_activates_the_selected_button_with_enter() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let mut list = List::<Class>::new(Vec::new());
+        let result = browse(
+            &mut terminal,
+            &mut list,
+            ListPage::Classes,
+            "",
+            finite_keys([KeyCode::Char('q'), KeyCode::Left, KeyCode::Enter]),
+        );
+        assert!(matches!(result, Ok(ListAction::Quit)));
+
+        for navigation in [vec![], vec![KeyCode::Left, KeyCode::Right]] {
+            let result = browse(
+                &mut terminal,
+                &mut list,
+                ListPage::Classes,
+                "",
+                finite_keys(
+                    [KeyCode::Char('q')]
+                        .into_iter()
+                        .chain(navigation)
+                        .chain([KeyCode::Enter, KeyCode::Char('r')]),
+                ),
+            );
+            assert!(matches!(result, Ok(ListAction::Refresh)));
+        }
+    }
+
+    #[test]
+    fn exit_confirmation_ignores_control_shortcuts_and_escape_cancels() {
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         let mut position = records::Position::default();
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         let mut input = [
-            key_event(KeyCode::Char('h')),
+            Event::Key(ctrl_c),
             Event::Key(ctrl_c),
             Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+            key_event(KeyCode::Left),
             key_event(KeyCode::Esc),
-            Event::Key(ctrl_c),
         ]
         .into_iter();
         let result = records::browse(
@@ -7778,8 +7838,7 @@ mod tests {
         );
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::UnexpectedEof));
         let text = terminal_text(&terminal);
-        assert!(text.contains("Выйти?"), "{text}");
-        assert!(!text.contains("Ctrl+C"), "{text}");
+        assert!(!text.contains("Выйти?"), "{text}");
     }
 
     fn keys<const N: usize>(

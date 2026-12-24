@@ -128,25 +128,22 @@ where
                 }
                 continue;
             };
-            let section = if guide.is_some() {
-                help::Section::Help
-            } else if exit.is_open() {
-                help::Section::Exit
+            let section = if exit.is_open() {
+                None
+            } else if guide.is_some() {
+                Some(help::Section::Help)
             } else if cancel {
-                help::Section::Cancel
+                Some(help::Section::Cancel)
             } else {
-                help::Section::Loading
+                Some(help::Section::Loading)
             };
             match event {
                 Event::Key(key) => {
-                    let action = palette.route(key, Some(section), session.pipe.is_some(), |commands| {
-                        if section == help::Section::Exit {
-                            commands.extend(exit.palette_command());
-                        }
-                    });
+                    let action = palette.route(key, section, session.pipe.is_some(), |_| {});
                     if let Some(palette::Action::Key(key)) = action
-                        && !show_pipe(terminal, session, key, read_event, request.as_mut(), &mut completed)?
-                        && !help::route(&mut guide, key, Some(section))
+                        && (exit.is_open()
+                            || (!show_pipe(terminal, session, key, read_event, request.as_mut(), &mut completed)?
+                                && !help::route(&mut guide, key, section)))
                     {
                         match exit.handle_key(key, false) {
                             KeyAction::Interrupt => break Err(interrupted()),
