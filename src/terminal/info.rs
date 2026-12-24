@@ -130,10 +130,6 @@ impl Table {
         self.grid.move_selection(key, self.rows.len());
     }
 
-    pub(super) fn row_count(&self) -> usize {
-        self.rows.len()
-    }
-
     pub(super) fn state(&self) -> &TableState {
         &self.grid.state
     }

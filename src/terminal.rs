@@ -58,6 +58,7 @@ mod lob_dialog;
 mod palette;
 pub(crate) mod pipe;
 mod records;
+mod results;
 mod save_path;
 mod sums;
 
@@ -803,7 +804,6 @@ where
         }
         let mut count_message: Option<String> = None;
         let mut aggregate_error: Option<(&str, String)> = None;
-        let mut history_screen = None;
         let mut action_error: Option<String> = None;
         loop {
             if let Some(notice) = session.notice.take() {
@@ -837,7 +837,6 @@ where
                                 || !request.class_ids.is_empty()
                         }),
                     pipe: session.pipe,
-                    history: history_screen.take(),
                 },
                 &mut position,
                 session.connection,
@@ -995,6 +994,7 @@ where
                         action_error = Some("В записи отсутствует CLASS_ID объекта".into());
                         continue;
                     };
+                    let started = Instant::now();
                     match loading::run(
                         terminal,
                         session,
@@ -1017,13 +1017,15 @@ where
                     {
                         Outcome::Completed(Ok(result)) => {
                             if matches!(
-                                sums::show(
-                                    terminal,
-                                    session,
-                                    [&view_short_name, &view_name],
-                                    sums::ResultTable::Sums(result),
-                                    read_event,
-                                )?,
+                                sums::sums(result)
+                                    .show(
+                                        terminal,
+                                        session,
+                                        [&view_short_name, &view_name],
+                                        started,
+                                        read_event,
+                                    )
+                                    .await?,
                                 Navigation::Quit
                             ) {
                                 return Ok(Navigation::Quit);
@@ -1050,6 +1052,7 @@ where
                         continue;
                     }
                     let marked = position.marked_rows();
+                    let started = Instant::now();
                     let statistics = if marked.is_empty() {
                         if changed_columns.is_some() {
                             action_error =
@@ -1106,19 +1109,22 @@ where
                         }))
                     };
                     if matches!(
-                        sums::show(
-                            terminal,
-                            session,
-                            [&view_short_name, &view_name],
-                            sums::ResultTable::Statistics(statistics),
-                            read_event,
-                        )?,
+                        sums::statistics(statistics)
+                            .show(
+                                terminal,
+                                session,
+                                [&view_short_name, &view_name],
+                                started,
+                                read_event,
+                            )
+                            .await?,
                         Navigation::Quit
                     ) {
                         return Ok(Navigation::Quit);
                     }
                 }
                 records::Action::LoadHistory(request) => {
+                    let started = Instant::now();
                     match loading::run(
                         terminal,
                         session,
@@ -1128,7 +1134,22 @@ where
                     )
                     .await?
                     {
-                        Outcome::Completed(Ok(screen)) => history_screen = Some(screen),
+                        Outcome::Completed(Ok(screen)) => {
+                            if matches!(
+                                screen
+                                    .show(
+                                        terminal,
+                                        session,
+                                        [&view_short_name, &view_name],
+                                        started,
+                                        read_event,
+                                    )
+                                    .await?,
+                                Navigation::Quit
+                            ) {
+                                return Ok(Navigation::Quit);
+                            }
+                        }
                         Outcome::Completed(Err(load_error)) => {
                             action_error = Some(
                                 names::single_line(&format!(
@@ -1141,6 +1162,7 @@ where
                     }
                 }
                 records::Action::LoadBackwardReferences(request) => {
+                    let started = Instant::now();
                     match loading::run(
                         terminal,
                         session,
@@ -1152,13 +1174,15 @@ where
                     {
                         Outcome::Completed(Ok(list)) => {
                             if matches!(
-                                list.show(
-                                    terminal,
-                                    session,
-                                    [&view_short_name, &view_name],
-                                    read_event,
-                                )
-                                .await?,
+                                list.screen()
+                                    .show(
+                                        terminal,
+                                        session,
+                                        [&view_short_name, &view_name],
+                                        started,
+                                        read_event,
+                                    )
+                                    .await?,
                                 Navigation::Quit
                             ) {
                                 return Ok(Navigation::Quit);
@@ -2423,6 +2447,77 @@ mod tests {
             assert!(output.contains(" · Колонка: Second"), "{output}");
             assert!(output.contains("Previous value"), "{output}");
         }
+    }
+
+    #[tokio::test]
+    async fn history_search_counts_matching_rows_and_shows_opening_time() {
+        let (_, output, requests) = open_views_recording_requests(
+            HISTORY_SOURCE.into_iter().chain([
+                concat!(
+                    "<Response><StatesHistory>",
+                    r#"<StatesHistoryItem Time="01/01/2026 00:00:00" StateName="Archived" UserName="Operator" UserID="123"/>"#,
+                    r#"<StatesHistoryItem Time="02/01/2026 00:00:00" StateName="Approved" UserName="Reviewer" UserID="456"/>"#,
+                    "</StatesHistory></Response>",
+                ),
+            ]),
+            [
+                KeyCode::Char('s'),
+                KeyCode::Char('/'),
+                KeyCode::Char('p'),
+                KeyCode::Char('p'),
+                KeyCode::Enter,
+            ]
+            .map(key_event),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 4);
+        assert!(output.contains("Approved"), "{output}");
+        assert!(!output.contains("Archived"), "{output}");
+        let (title, _) = output.split_once('┓').unwrap();
+        assert!(title.starts_with("┏ История состояний"), "{title}");
+        let (_, time) = title.split_once("Строк: 1 · ").unwrap();
+        let (millis, _) = time.split_once(" мс").unwrap();
+        assert!(millis.parse::<u128>().is_ok(), "{title}");
+    }
+
+    #[tokio::test]
+    async fn result_table_keeps_a_data_row_visible_in_a_three_line_terminal() {
+        let client = Client::new("http://127.0.0.1/").unwrap();
+        let session = Session {
+            client: &client,
+            id: "sess",
+            rows_limit: 10,
+            default_hint: "",
+            connection: "",
+            pipe: None,
+            interactive: false,
+            job: Cell::new(None),
+            notice: RefCell::new(None),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 3)).unwrap();
+        let screen = results::Screen {
+            title: "История состояний",
+            section: help::Section::History,
+            headers: vec!["Состояние".into()],
+            rows: vec![vec!["Approved".into()]],
+            empty_message: "История пуста",
+            footer_status: None,
+            references: None,
+        };
+        screen
+            .show(
+                &mut terminal,
+                &session,
+                ["DETAIL", "Детали"],
+                Instant::now(),
+                &mut |_| Ok(Some(key_event(KeyCode::Char('q')))),
+            )
+            .await
+            .unwrap();
+
+        let output = terminal_text(&terminal);
+        assert!(output.contains("Approved"), "{output}");
     }
 
     #[tokio::test]
@@ -4665,6 +4760,43 @@ mod tests {
 
         assert_eq!(requests.len(), 7, "{requests:?}");
         assert!(requests[4].contains(r#"ClassViewsGet SessionID="sess" ClassID="TARGET""#));
+        assert!(requests[6].contains(r#"ReferencingObjectID="77""#));
+        assert!(output.contains("Object found"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn backward_references_open_the_matching_reference_after_search() {
+        let references = concat!(
+            "<Response><BackwardReferences>",
+            r#"<BackwardReference ClassID="OTHER" ClassName="Other" Qual="UNRELATED" QualName="Unrelated"/>"#,
+            r#"<BackwardReference ClassID="TARGET" ClassName="Счета" Qual="OWNER" QualName="Владелец"/>"#,
+            "</BackwardReferences></Response>",
+        );
+        let views = format!("<Response><Views>{REFERENCE_TARGET_VIEW}</Views></Response>");
+        let columns = REFERENCE_TARGET_COLUMNS.replace(r#"Qual="""#, r#"Qual="OWNER""#);
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                REFERENCE_SOURCE[1],
+                BACKWARD_SOURCE_ROWS,
+                references,
+                &views,
+                &columns,
+                REFERENCE_TARGET_ROWS,
+            ],
+            [
+                KeyCode::Char('b'),
+                KeyCode::Char('/'),
+                KeyCode::Char('w'),
+                KeyCode::Enter,
+                KeyCode::Enter,
+            ]
+            .map(key_event),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 7, "{requests:?}");
+        assert!(requests[4].contains(r#"ClassID="TARGET""#), "{requests:?}");
         assert!(requests[6].contains(r#"ReferencingObjectID="77""#));
         assert!(output.contains("Object found"), "{output}");
     }

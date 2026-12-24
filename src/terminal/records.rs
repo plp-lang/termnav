@@ -202,12 +202,6 @@ pub(super) struct Messages<'a> {
     pub(super) elapsed: Option<Duration>,
     pub(super) filtered: bool,
     pub(super) pipe: Option<&'a pipe::Pipes>,
-    pub(super) history: Option<history::Screen>,
-}
-
-struct Details {
-    table: info::Table,
-    history: Option<history::Heading>,
 }
 
 fn record_commands(
@@ -317,10 +311,7 @@ where
         .or_else(|| messages.count.map(help::Popup::count));
     let mut guide: Option<help::Guide> = None;
     let mut palette = palette::Palette::default();
-    let mut details = messages.history.map(|screen| Details {
-        table: screen.table,
-        history: Some(screen.heading),
-    });
+    let mut details: Option<info::Table> = None;
     let mut export = position.pending_export.take();
     let mut lob = position.pending_lob.take();
     let mut exit = ExitConfirmation::default();
@@ -373,16 +364,19 @@ where
                     MarkAction::Remove => "Снятие выделения",
                 });
                 if borders.contains(Borders::TOP) {
-                    let (screen, rows, elapsed) = match &details {
-                        Some(Details {
-                            table,
-                            history: Some(history),
-                        }) => (history.title, table.row_count(), None),
-                        Some(_) => ("Инспектор колонок", received_rows, messages.elapsed),
-                        None => ("Записи", received_rows, messages.elapsed),
+                    let screen = if details.is_some() {
+                        "Инспектор колонок"
+                    } else {
+                        "Записи"
                     };
                     let title = view_title(screen, view_names, border_type);
-                    block = data_title(block, title, table_area.width, rows, elapsed);
+                    block = data_title(
+                        block,
+                        title,
+                        table_area.width,
+                        received_rows,
+                        messages.elapsed,
+                    );
                 }
                 let body = block.inner(table_area);
                 frame.render_widget(block, table_area);
@@ -394,20 +388,8 @@ where
                     }
                 };
                 match (&mut details, &mut grid) {
-                    (Some(details), _) => {
-                        next_target = details
-                            .table
-                            .render(frame, body, scroll_target, scroll_step);
-                        if details.history.is_some() && details.table.row_count() == 0 {
-                            frame.render_widget(
-                                Paragraph::new("История пуста"),
-                                Rect {
-                                    y: body.y.saturating_add(1),
-                                    height: body.height.saturating_sub(1),
-                                    ..body
-                                },
-                            );
-                        }
+                    (Some(table), _) => {
+                        next_target = table.render(frame, body, scroll_target, scroll_step);
                     }
                     (_, Ok((_, grid))) if grid.widths.is_empty() => {
                         frame.render_widget(Paragraph::new(empty_message("Нет колонок")), body);
@@ -450,12 +432,10 @@ where
                 if let Some(status) = status {
                     frame.render_widget(Paragraph::new(single_line(status)), status_area);
                 }
-                let footer_status = match &details {
-                    Some(details) => details
-                        .history
-                        .as_ref()
-                        .and_then(|history| history.column_status.as_deref()),
-                    None => marking_label.or(messages.filtered.then_some("Фильтр активен")),
+                let footer_status = if details.is_none() {
+                    marking_label.or(messages.filtered.then_some("Фильтр активен"))
+                } else {
+                    None
                 };
                 render_footer(frame, footer, connection, footer_status);
                 let mut popup_area = frame.area();
@@ -535,12 +515,8 @@ where
             dialog.help_section()
         } else if let Some(dialog) = &lob {
             dialog.help_section()
-        } else if let Some(details) = &details {
-            Some(if details.history.is_some() {
-                help::Section::History
-            } else {
-                help::Section::RecordInfo
-            })
+        } else if details.is_some() {
+            Some(help::Section::RecordInfo)
         } else {
             (!position.editing_search).then_some(help::Section::Records)
         };
@@ -625,11 +601,11 @@ where
             continue;
         }
         if let Some(current) = &mut details {
-            if back_key(key) || (current.history.is_none() && info::opens(key)) {
+            if back_key(key) || info::opens(key) {
                 details = None;
                 scroll_target = None;
             } else {
-                current.table.move_selection(key.code);
+                current.move_selection(key.code);
             }
             continue;
         }
@@ -688,10 +664,7 @@ where
                 .selected_source_row()
                 .map(|row| records.rows[row].items.as_slice())
                 .unwrap_or_default();
-            details = Some(Details {
-                table: info::record(&records.columns, items)?,
-                history: None,
-            });
+            details = Some(info::record(&records.columns, items)?);
             marking = None;
             scroll_target = None;
             continue;

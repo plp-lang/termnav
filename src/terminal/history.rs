@@ -1,7 +1,7 @@
 use as2mca_api::{client::Client, error::Error, responses::Column};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use super::info;
+use super::{help, results};
 use crate::{
     names::single_line,
     view_records::{SYSTEM_COLUMNS, ViewRecord},
@@ -58,19 +58,13 @@ pub(super) struct Request<'a> {
     column: Option<&'a Column>,
 }
 
-pub(super) struct Screen {
-    pub(super) heading: Heading,
-    pub(super) table: info::Table,
-}
-
-pub(super) struct Heading {
-    pub(super) title: &'static str,
-    pub(super) column_status: Option<String>,
-}
-
 impl Request<'_> {
-    pub(super) async fn load(self, client: &Client, session_id: &str) -> Result<Screen, Error> {
-        let (heading, value_header, rows) = match self.column {
+    pub(super) async fn load(
+        self,
+        client: &Client,
+        session_id: &str,
+    ) -> Result<results::Screen<'static>, Error> {
+        let (title, column_status, value_header, rows) = match self.column {
             None => {
                 let rows = client
                     .object_states_history_get(session_id, self.object_id, self.class_id)
@@ -78,14 +72,7 @@ impl Request<'_> {
                     .into_iter()
                     .map(|item| vec![item.time, item.state_name, item.user_name, item.user_id])
                     .collect();
-                (
-                    Heading {
-                        title: "История состояний",
-                        column_status: None,
-                    },
-                    "Состояние",
-                    rows,
-                )
+                ("История состояний", None, "Состояние", rows)
             }
             Some(column) => {
                 let rows = client
@@ -100,21 +87,23 @@ impl Request<'_> {
                     .map(|item| vec![item.time, item.value, item.user_name, item.user_id])
                     .collect();
                 (
-                    Heading {
-                        title: "История значений",
-                        column_status: Some(format!("Колонка: {}", single_line(&column.name))),
-                    },
+                    "История значений",
+                    Some(format!("Колонка: {}", single_line(&column.name))),
                     "Значение",
                     rows,
                 )
             }
         };
-        Ok(Screen {
-            heading,
-            table: info::Table::new(
-                vec!["Время", value_header, "Пользователь", "ID пользователя"],
-                rows,
-            ),
+        Ok(results::Screen {
+            title,
+            section: help::Section::History,
+            headers: ["Время", value_header, "Пользователь", "ID пользователя"]
+                .map(String::from)
+                .to_vec(),
+            rows,
+            empty_message: "История пуста",
+            footer_status: column_status,
+            references: None,
         })
     }
 }
