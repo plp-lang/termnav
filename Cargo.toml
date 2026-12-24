@@ -7,6 +7,7 @@ license = "MIT"
 [dependencies]
 as2mca-api = "0.6.0"
 base64 = "0.23"
+bigdecimal = "0.4"
 caseless = "0.2.2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive", "env"] }

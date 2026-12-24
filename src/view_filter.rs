@@ -259,7 +259,7 @@ fn normalize(condition: &Condition, base: &ColumnBase) -> Result<Option<String>,
     Ok(Some(normalized))
 }
 
-fn decimal(value: &str) -> Option<String> {
+pub(crate) fn decimal(value: &str) -> Option<String> {
     let normalized = value.replace(',', ".");
     let (mantissa, exponent) = normalized
         .split_once(['e', 'E'])

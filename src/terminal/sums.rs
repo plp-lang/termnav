@@ -3,6 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use as2mca_api::responses::StatisticsOnColumn;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Terminal,
@@ -21,18 +22,47 @@ use super::{
 use crate::view_records::ColumnSums;
 
 pub(super) const TITLE: &str = "Подсчёт суммы по колонкам";
+pub(super) const STATISTICS_TITLE: &str = "Статистика по колонке";
+
+pub(super) enum ResultTable {
+    Sums(ColumnSums),
+    Statistics(StatisticsOnColumn),
+}
 
 pub(super) fn show<B: Backend>(
     terminal: &mut Terminal<B>,
     session: &Session<'_>,
     view_names: [&str; 2],
-    result: ColumnSums,
+    result: ResultTable,
     read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
 ) -> io::Result<Navigation>
 where
     B::Error: Send + Sync + 'static,
 {
-    let ColumnSums { headers, rows } = result;
+    let (title, section, headers, rows) = match result {
+        ResultTable::Sums(ColumnSums { headers, rows }) => {
+            (TITLE, help::Section::ColumnSums, headers, rows)
+        }
+        ResultTable::Statistics(statistics) => (
+            STATISTICS_TITLE,
+            help::Section::ColumnStatistics,
+            ["Среднее", "Минимум", "Максимум", "Сумма", "Количество"]
+                .map(String::from)
+                .to_vec(),
+            vec![
+                [
+                    statistics.average,
+                    statistics.minimum,
+                    statistics.maximum,
+                    statistics.sum,
+                    statistics.count,
+                ]
+                .into_iter()
+                .map(Option::unwrap_or_default)
+                .collect(),
+            ],
+        ),
+    };
     let mut grid = Grid::new(&headers, &rows, &Position::default());
     let mut query = String::new();
     let mut editing = false;
@@ -65,7 +95,7 @@ where
                 if borders.contains(Borders::TOP) {
                     block = data_title(
                         block,
-                        view_title(TITLE, view_names, border),
+                        view_title(title, view_names, border),
                         area.width,
                         rows.len(),
                         None,
@@ -141,7 +171,7 @@ where
         } else if let Some(window) = &popup {
             Some(window.section())
         } else {
-            (!editing).then_some(help::Section::ColumnSums)
+            (!editing).then_some(section)
         };
         let Some(palette::Action::Key(key)) =
             palette.route(key, section, session.pipe.is_some(), |commands| {

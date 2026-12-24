@@ -44,6 +44,10 @@ pub(super) enum Action<'a> {
         row: Option<usize>,
         columns: Vec<usize>,
     },
+    ColumnStatistics {
+        row: Option<usize>,
+        column: usize,
+    },
     LoadHistory(history::Request<'a>),
     LoadBackwardReferences(backward_references::Request<'a>),
     LoadExport(i64),
@@ -73,6 +77,10 @@ pub(super) struct Position {
 }
 
 impl Position {
+    pub(super) fn marked_rows(&self) -> &HashSet<usize> {
+        &self.selection.rows
+    }
+
     pub(super) fn reset_row(&mut self) {
         self.row = 0;
         self.offset = 0;
@@ -190,7 +198,7 @@ impl Selection {
 pub(super) struct Messages<'a> {
     pub(super) status: Option<&'a str>,
     pub(super) count: Option<&'a str>,
-    pub(super) sum_error: Option<&'a str>,
+    pub(super) aggregate_error: Option<(&'a str, &'a str)>,
     pub(super) elapsed: Option<Duration>,
     pub(super) filtered: bool,
     pub(super) pipe: Option<&'a pipe::Pipes>,
@@ -252,6 +260,7 @@ fn record_commands(
         }
         if !grid.widths.is_empty() {
             commands.push(Command::letter(sums::TITLE, "g", 'g'));
+            commands.push(Command::letter(sums::STATISTICS_TITLE, "t", 't'));
             commands.push(Command::key(
                 "Переключиться между строками и колонками",
                 "tab",
@@ -303,8 +312,8 @@ where
         (records, grid)
     });
     let mut popup = messages
-        .sum_error
-        .map(|error| help::Popup::value(sums::TITLE, error))
+        .aggregate_error
+        .map(|(title, error)| help::Popup::value(title, error))
         .or_else(|| messages.count.map(help::Popup::count));
     let mut guide: Option<help::Guide> = None;
     let mut palette = palette::Palette::default();
@@ -765,6 +774,18 @@ where
                     } else {
                         columns.clone()
                     },
+                });
+            }
+            _ if key.kind == KeyEventKind::Press
+                && matches!(key.code, KeyCode::Char('t' | 'T' | 'е' | 'Е'))
+                && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT)
+                && let Ok((_, grid)) = &grid
+                && !grid.widths.is_empty() =>
+            {
+                grid.save_position(position);
+                return Ok(Action::ColumnStatistics {
+                    row: grid.selected_source_row(),
+                    column: grid.column,
                 });
             }
             KeyCode::Enter

@@ -60,6 +60,33 @@ pub(super) async fn run<B: Backend, T>(
 where
     B::Error: Send + Sync + 'static,
 {
+    run_request(terminal, session, message, read_event, request, false).await
+}
+
+pub(super) async fn run_with_job<B: Backend, T>(
+    terminal: &mut Terminal<B>,
+    session: &Session<'_>,
+    message: &str,
+    read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
+    request: impl Future<Output = T>,
+) -> io::Result<Outcome<T>>
+where
+    B::Error: Send + Sync + 'static,
+{
+    run_request(terminal, session, message, read_event, request, true).await
+}
+
+async fn run_request<B: Backend, T>(
+    terminal: &mut Terminal<B>,
+    session: &Session<'_>,
+    message: &str,
+    read_event: &mut impl FnMut(Option<Duration>) -> io::Result<Option<Event>>,
+    request: impl Future<Output = T>,
+    wait_for_job_on_cancel: bool,
+) -> io::Result<Outcome<T>>
+where
+    B::Error: Send + Sync + 'static,
+{
     let mut exit = ExitConfirmation::default();
     let mut guide = None;
     let mut palette = palette::Palette::default();
@@ -127,7 +154,33 @@ where
                             KeyAction::Pass if key.kind == KeyEventKind::Press => {
                                 if cancel {
                                     match key.code {
-                                        KeyCode::Enter => break Ok(Outcome::Cancelled),
+                                        KeyCode::Enter => {
+                                            if wait_for_job_on_cancel
+                                                && completed.is_none()
+                                                && session.job.get().is_none()
+                                            {
+                                                // Keep the first request alive until its job can be deleted.
+                                                let registration = std::future::poll_fn(|cx| {
+                                                    if request.as_mut().poll(cx).is_ready()
+                                                        || session.job.get().is_some()
+                                                    {
+                                                        Poll::Ready(())
+                                                    } else {
+                                                        Poll::Pending
+                                                    }
+                                                });
+                                                let mut registration = std::pin::pin!(registration);
+                                                loop {
+                                                    tokio::select! {
+                                                        _ = &mut registration => break,
+                                                        _ = animation.advance() => {
+                                                            draw(terminal, session.connection, "Отмена запроса…", animation.frame, false, &exit, None)?;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            break Ok(Outcome::Cancelled);
+                                        }
                                         KeyCode::Esc => cancel = false,
                                         _ => continue,
                                     }

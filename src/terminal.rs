@@ -802,7 +802,7 @@ where
             }
         }
         let mut count_message: Option<String> = None;
-        let mut sum_error: Option<String> = None;
+        let mut aggregate_error: Option<(&str, String)> = None;
         let mut history_screen = None;
         let mut action_error: Option<String> = None;
         loop {
@@ -825,7 +825,10 @@ where
                         .or(error.as_deref())
                         .or(row_limit_status.as_deref().filter(|_| at_row_limit)),
                     count: count_message.take().as_deref(),
-                    sum_error: sum_error.take().as_deref(),
+                    aggregate_error: aggregate_error
+                        .take()
+                        .as_ref()
+                        .map(|(title, error)| (*title, error.as_str())),
                     elapsed,
                     filtered: referencing
                         || request.as_ref().is_some_and(|request| {
@@ -1018,7 +1021,7 @@ where
                                     terminal,
                                     session,
                                     [&view_short_name, &view_name],
-                                    result,
+                                    sums::ResultTable::Sums(result),
                                     read_event,
                                 )?,
                                 Navigation::Quit
@@ -1027,9 +1030,92 @@ where
                             }
                         }
                         Outcome::Completed(Err(error)) => {
-                            sum_error = Some(error.to_string());
+                            aggregate_error = Some((sums::TITLE, error.to_string()));
                         }
                         Outcome::Cancelled => {}
+                    }
+                }
+                records::Action::ColumnStatistics { row, column } => {
+                    let Some(records) = data.as_ref() else {
+                        continue;
+                    };
+                    if !visible_columns(&records.columns)
+                        .nth(column)
+                        .is_some_and(|column| column.base == ColumnBase::Number)
+                    {
+                        aggregate_error = Some((
+                            sums::STATISTICS_TITLE,
+                            "Статистика доступна только для числовых колонок".into(),
+                        ));
+                        continue;
+                    }
+                    let marked = position.marked_rows();
+                    let statistics = if marked.is_empty() {
+                        if changed_columns.is_some() {
+                            action_error =
+                                Some("Колонки изменились · сначала задайте фильтр заново".into());
+                            continue;
+                        }
+                        if displayed_columns_stale {
+                            action_error =
+                                Some("Колонки изменились · обновите таблицу записей".into());
+                            continue;
+                        }
+                        let Some(row) = row.and_then(|index| records.rows.get(index)) else {
+                            aggregate_error = Some((
+                                sums::STATISTICS_TITLE,
+                                "Выберите запись для расчёта статистики".into(),
+                            ));
+                            continue;
+                        };
+                        let Some(row_class_id) = row.system_field(view_records::SYSTEM_COLUMNS[1])
+                        else {
+                            aggregate_error = Some((
+                                sums::STATISTICS_TITLE,
+                                "В записи отсутствует CLASS_ID объекта".into(),
+                            ));
+                            continue;
+                        };
+                        match loading::run_with_job(
+                            terminal,
+                            session,
+                            sums::STATISTICS_TITLE,
+                            read_event,
+                            view_records::column_statistics(
+                                session.records_request(),
+                                class_id,
+                                view,
+                                reference,
+                                request.as_ref(),
+                                &records.columns,
+                                (row_class_id, column),
+                            ),
+                        )
+                        .await?
+                        {
+                            Outcome::Completed(Ok(statistics)) => statistics,
+                            Outcome::Completed(Err(error)) => {
+                                aggregate_error = Some((sums::STATISTICS_TITLE, error.to_string()));
+                                continue;
+                            }
+                            Outcome::Cancelled => continue,
+                        }
+                    } else {
+                        view_records::local_column_statistics(marked.iter().filter_map(|&row| {
+                            records.rows.get(row)?.cells.get(column).map(String::as_str)
+                        }))
+                    };
+                    if matches!(
+                        sums::show(
+                            terminal,
+                            session,
+                            [&view_short_name, &view_name],
+                            sums::ResultTable::Statistics(statistics),
+                            read_event,
+                        )?,
+                        Navigation::Quit
+                    ) {
+                        return Ok(Navigation::Quit);
                     }
                 }
                 records::Action::LoadHistory(request) => {
@@ -3711,6 +3797,183 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn column_statistics_use_only_marked_rows_without_a_server_request() {
+        let columns = REFERENCE_TARGET_COLUMNS.replace(r#"Base="STRING""#, r#"Base="NUMBER""#);
+        let rows = concat!(
+            "<Response><ViewData>",
+            r#"<Row><RowItem ColumnName="C_1" Value="1,25"/></Row>"#,
+            r#"<Row><RowItem ColumnName="C_1" Value="-2.50"/></Row>"#,
+            r#"<Row><RowItem ColumnName="C_1" Value=""/></Row>"#,
+            r#"<Row><RowItem ColumnName="C_1" Value="1__2"/></Row>"#,
+            r#"<Row><RowItem ColumnName="C_1" Value="900"/></Row>"#,
+            "</ViewData></Response>",
+        );
+        let (_, output, requests) = open_views_recording_requests(
+            [REFERENCE_SOURCE[0], columns.as_str(), rows],
+            [
+                KeyCode::Char(' '),
+                KeyCode::Down,
+                KeyCode::Down,
+                KeyCode::Down,
+                KeyCode::Char(' '),
+                KeyCode::Down,
+                KeyCode::Char('Е'),
+            ]
+            .map(key_event),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 3);
+        assert!(
+            output.starts_with("┏ Статистика по колонке ┃ SOURCE ┃ Источник "),
+            "{output}"
+        );
+        assert!(
+            output.contains("Среднее Минимум Максимум Сумма Количество"),
+            "{output}"
+        );
+        assert!(
+            output.lines().any(|line| {
+                line.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(5)
+                    .any(|cells| cells == ["-0.63", "-2.50", "1.25", "-1.25", "2"])
+            }),
+            "{output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn column_statistics_reject_nonnumeric_columns_without_a_server_request() {
+        let (_, output, requests) =
+            open_views_recording_requests(REFERENCE_SOURCE, [key_event(KeyCode::Char('t'))]).await;
+
+        assert_eq!(requests.len(), 3);
+        assert!(
+            output.contains("Статистика доступна только для числовых колонок"),
+            "{output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn column_statistics_palette_uses_the_focused_column_with_applied_filters() {
+        let args = <crate::Args as clap::Parser>::try_parse_from([
+            "termnav",
+            "tui",
+            "ACCOUNT",
+            "SOURCE",
+            "--id",
+            "42",
+            "--collection-id",
+            "items-01",
+            "-f",
+            "C_2 >= 2",
+        ])
+        .unwrap();
+        let Some(crate::Mode::Tui {
+            filters, reference, ..
+        }) = args.mode
+        else {
+            panic!("expected TUI mode");
+        };
+        let startup = InitialView {
+            name: "SOURCE",
+            filters: &filters,
+            reference: reference.filter(),
+        };
+        let columns = REFERENCE_SOURCE[1].replace(
+            r#"Qual="" Alias="" Base="STRING""#,
+            r#"Qual="" Alias="" Base="NUMBER""#,
+        );
+        let rows = concat!(
+            "<Response><ViewData>",
+            r#"<Row><RowItem ColumnName="CLASS_ID" Value="OTHER"/></Row>"#,
+            r#"<Row><RowItem ColumnName="CLASS_ID" Value="CHILD"/></Row>"#,
+            "</ViewData></Response>",
+        );
+        let (_, output, requests) = record_navigation_requests(
+            [
+                REFERENCE_SOURCE[0],
+                columns.as_str(),
+                rows,
+                r#"<Response><StatisticsOnColumnCancelable Job="17" NextPingTimeout="1"/></Response>"#,
+                r#"<Response><StatisticsOnColumnCancelable Average="4.125" Minimum="2" Maximum="8" Sum="16.5" Count="4"/></Response>"#,
+            ],
+            [
+                key_event(KeyCode::Down),
+                key_event(KeyCode::Right),
+                key_event(KeyCode::Char('p')),
+                Event::Paste("статистика по колонке".into()),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Enter),
+            ],
+            false,
+            Some(startup),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 5, "{output}");
+        let request = &requests[3];
+        assert!(
+            request.contains("<ViewDataStatisticsOnColumnGetCancelable "),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#"ColumnName="C_2" Precision="2" ClassID="ACCOUNT""#),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#"<ClassFilter><ClassInfo ClassID="CHILD"/></ClassFilter>"#),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#"<ObjectFilter ObjectID="42"/>"#),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#"<CollectionFilter CollectionID="items-01"/>"#),
+            "{request}"
+        );
+        assert!(request.contains("<UserFilter>"), "{request}");
+        assert!(
+            requests[4].contains(r#"<ViewDataStatisticsOnColumnJobPing SessionID="sess" Job="17""#)
+        );
+        assert!(output.contains("4.125"), "{output}");
+        assert!(output.matches("Среднее").count() >= 2, "{output}");
+    }
+
+    #[tokio::test]
+    async fn column_statistics_cancel_deletes_a_job_registered_after_confirmation() {
+        let columns = REFERENCE_TARGET_COLUMNS.replace(r#"Base="STRING""#, r#"Base="NUMBER""#);
+        let rows = r#"<Response><ViewData><Row><RowItem ColumnName="CLASS_ID" Value="ACCOUNT"/></Row></ViewData></Response>"#;
+        let (_, _, requests) = record_navigation_with_delayed_loading_response(
+            [
+                REFERENCE_SOURCE[0],
+                columns.as_str(),
+                rows,
+                r#"<Response><StatisticsOnColumnCancelable Job="17" NextPingTimeout="10000"/></Response>"#,
+                "<Response><Done/></Response>",
+            ],
+            [key_event(KeyCode::Char('t'))],
+            false,
+            None,
+            Some((
+                "ViewDataStatisticsOnColumnGetCancelable",
+                vec![key_event(KeyCode::Esc), key_event(KeyCode::Enter)],
+            )),
+            true,
+        )
+        .await;
+
+        assert_eq!(requests.len(), 5);
+        assert!(
+            requests[4]
+                .0
+                .contains(r#"<ViewDataJobDelete SessionID="sess" Job="17""#)
+        );
+    }
+
+    #[tokio::test]
     async fn column_sums_display_totals_with_two_decimal_places_and_the_record_count() {
         let columns = REFERENCE_SOURCE[1]
             .replace(r#"Base="STRING""#, r#"Base="NUMBER""#)
@@ -4739,6 +5002,25 @@ mod tests {
         startup: Option<InitialView<'_>>,
         loading_input: Option<(&str, Vec<Event>)>,
     ) -> (io::Result<Navigation>, String, Vec<(String, Duration)>) {
+        record_navigation_with_delayed_loading_response(
+            responses,
+            input,
+            filter_from_class,
+            startup,
+            loading_input,
+            false,
+        )
+        .await
+    }
+
+    async fn record_navigation_with_delayed_loading_response<'a>(
+        responses: impl IntoIterator<Item = &'a str>,
+        input: impl IntoIterator<Item = Event>,
+        filter_from_class: bool,
+        startup: Option<InitialView<'_>>,
+        loading_input: Option<(&str, Vec<Event>)>,
+        delay_response: bool,
+    ) -> (io::Result<Navigation>, String, Vec<(String, Duration)>) {
         use std::{
             io::{BufRead, BufReader, Read},
             net::{TcpListener, TcpStream},
@@ -4752,6 +5034,7 @@ mod tests {
             None => (None, Vec::new().into_iter()),
         };
         let (loading_ready, ready) = mpsc::channel();
+        let (keys_sent, sent) = mpsc::channel();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let client = Client::new(format!("http://{address}/")).unwrap();
@@ -4787,6 +5070,9 @@ mod tests {
                 let request = String::from_utf8(request).unwrap();
                 if trigger.as_ref().is_some_and(|tag| request.contains(tag)) {
                     let _ = loading_ready.send(());
+                    if delay_response {
+                        sent.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
                 }
                 requests.push((request, response_started.elapsed()));
                 response_started = Instant::now();
@@ -4817,7 +5103,11 @@ mod tests {
         let mut read_event = |timeout| {
             if timeout == Some(Duration::ZERO) {
                 loading_started |= ready.try_recv().is_ok();
-                return Ok(loading_started.then(|| loading_keys.next()).flatten());
+                let event = loading_started.then(|| loading_keys.next()).flatten();
+                if delay_response && event.is_some() && loading_keys.len() == 0 {
+                    let _ = keys_sent.send(());
+                }
+                return Ok(event);
             }
             input
                 .next()

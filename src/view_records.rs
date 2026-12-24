@@ -10,14 +10,19 @@ use as2mca_api::{
     requests::{
         ClassFilter, ClassInfo, CollectionFilter, GroupColumn, GroupColumns, ObjectFilter,
         SumColumn, SumColumns, ViewDataCountGetCancelable, ViewDataFilter, ViewDataGetCancelable,
-        ViewDataSumColumnsGetCancelable,
+        ViewDataStatisticsOnColumnGetCancelable, ViewDataSumColumnsGetCancelable,
         owned::{ReferencingColumn, ReferencingFilter, UserFilter},
     },
-    responses::{Column, ColumnBase, Invisible, Row, RowItem, View, ViewData},
+    responses::{Column, ColumnBase, Invisible, Row, RowItem, StatisticsOnColumn, View, ViewData},
 };
+use bigdecimal::{BigDecimal, RoundingMode, num_bigint::BigInt};
 use thiserror::Error;
 
-use crate::{filter_args::FilterArgs, time_request, view_filter::ViewFilterDraft};
+use crate::{
+    filter_args::FilterArgs,
+    time_request,
+    view_filter::{ViewFilterDraft, decimal},
+};
 
 pub(crate) const SYSTEM_COLUMNS: [&str; 2] = ["ID", "CLASS_ID"];
 
@@ -162,6 +167,14 @@ pub(crate) enum Error {
     SumColumns(#[source] ApiError),
     #[error("Не удалось подсчитать сумму по колонкам: {error} · {cleanup}")]
     SumJobCleanup {
+        #[source]
+        error: ApiError,
+        cleanup: Box<Error>,
+    },
+    #[error("Не удалось получить статистику по колонке: {0}")]
+    ColumnStatistics(#[source] ApiError),
+    #[error("Не удалось получить статистику по колонке: {error} · {cleanup}")]
+    StatisticsJobCleanup {
         #[source]
         error: ApiError,
         cleanup: Box<Error>,
@@ -383,6 +396,130 @@ pub(crate) async fn count(
 pub(crate) struct ColumnSums {
     pub(crate) headers: Vec<String>,
     pub(crate) rows: Vec<Vec<String>>,
+}
+
+const STATISTICS_PRECISION: u8 = 2;
+
+pub(crate) async fn column_statistics(
+    session: RequestSession<'_>,
+    class_id: &str,
+    view: &View,
+    reference: Option<ReferenceFilter<'_>>,
+    filters: Option<&RequestFilters>,
+    columns: &[Column],
+    selection: (&str, usize),
+) -> Result<StatisticsOnColumn, Error> {
+    let (row_class_id, column) = selection;
+    let column_name = format!("C_{}", column + 1);
+    let precision = STATISTICS_PRECISION.to_string();
+    let (object_filter, collection_filter, _) = request_filters(reference, filters);
+    let referencing = referencing_filter(reference, columns)?;
+    let request = ViewDataStatisticsOnColumnGetCancelable {
+        session_id: Some(session.id),
+        class_id: Some(class_id),
+        view_short_name: Some(&view.short_name),
+        column_name: Some(&column_name),
+        precision: Some(&precision),
+        object_filter,
+        collection_filter,
+        class_filter: Some(ClassFilter {
+            class_info: vec![ClassInfo {
+                class_id: row_class_id,
+            }],
+        }),
+        referencing_filter: referencing.as_ref().map(ReferencingFilter::as_borrowed),
+        user_filter: filters
+            .and_then(|filters| filters.user_filter.as_ref())
+            .map(UserFilter::as_borrowed),
+        ..Default::default()
+    };
+    let mut data = session
+        .client
+        .view_data_statistics_on_column_get_cancelable(&request)
+        .await
+        .map_err(Error::ColumnStatistics)?;
+    loop {
+        if let Some(active_job) = session.job {
+            active_job.set(data.job);
+        }
+        let Some(job) = data.job else {
+            return Ok(StatisticsOnColumn {
+                average: data.average,
+                minimum: data.minimum,
+                maximum: data.maximum,
+                sum: data.sum,
+                count: data.count,
+            });
+        };
+        let next = async {
+            wait_for_view_job(job, data.next_ping_timeout).await?;
+            session
+                .client
+                .view_data_statistics_on_column_job_ping(session.id, job)
+                .await
+        }
+        .await;
+        data = match next {
+            Ok(data) => data,
+            Err(error) => {
+                return Err(match session.delete_active_job().await {
+                    Ok(()) => Error::ColumnStatistics(error),
+                    Err(cleanup) => Error::StatisticsJobCleanup {
+                        error,
+                        cleanup: Box::new(cleanup),
+                    },
+                });
+            }
+        };
+    }
+}
+
+pub(crate) fn local_column_statistics<'a>(
+    cells: impl Iterator<Item = &'a str>,
+) -> StatisticsOnColumn {
+    let mut numbers = cells.filter_map(|cell| {
+        let value = decimal(cell.trim())?.parse::<BigDecimal>().ok()?;
+        // Bound scientific-notation expansion well beyond the database's numeric range.
+        (value.fractional_digit_count().unsigned_abs() <= 1024).then_some(value)
+    });
+    let Some(first) = numbers.next() else {
+        return StatisticsOnColumn {
+            average: None,
+            minimum: None,
+            maximum: None,
+            sum: None,
+            count: Some("0".into()),
+        };
+    };
+    let mut sum = first.clone();
+    let mut minimum = first.clone();
+    let mut maximum = first;
+    let mut count = 1usize;
+    for value in numbers {
+        sum += &value;
+        count += 1;
+        if value < minimum {
+            minimum = value;
+        } else if value > maximum {
+            maximum = value;
+        }
+    }
+    let scale = i64::from(STATISTICS_PRECISION);
+    let format = |value: &BigDecimal| {
+        value
+            .with_scale_round(scale, RoundingMode::HalfUp)
+            .to_plain_string()
+    };
+    // One extra decimal place is enough to decide which way to round the average.
+    let (sum_units, _) = sum.with_scale(scale + 1).into_bigint_and_scale();
+    let average = BigDecimal::new(sum_units / BigInt::from(count), scale + 1);
+    StatisticsOnColumn {
+        average: Some(format(&average)),
+        minimum: Some(format(&minimum)),
+        maximum: Some(format(&maximum)),
+        sum: Some(format(&sum)),
+        count: Some(count.to_string()),
+    }
 }
 
 pub(crate) struct SumSelection<'a> {
