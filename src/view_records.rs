@@ -1,14 +1,15 @@
-use std::{cell::Cell, time::Duration};
+use std::{cell::Cell, collections::HashMap, time::Duration};
 
 use as2mca_api::{
     client::Client,
     error::Error as ApiError,
     requests::{
-        ClassFilter, ClassInfo, CollectionFilter, ObjectFilter, ViewDataCountGetCancelable,
-        ViewDataGetCancelable,
+        ClassFilter, ClassInfo, CollectionFilter, GroupColumn, GroupColumns, ObjectFilter,
+        SumColumn, SumColumns, ViewDataCountGetCancelable, ViewDataFilter, ViewDataGetCancelable,
+        ViewDataSumColumnsGetCancelable,
         owned::{ReferencingColumn, ReferencingFilter, UserFilter},
     },
-    responses::{Column, ColumnBase, Invisible, Row, RowItem, View},
+    responses::{Column, ColumnBase, Invisible, Row, RowItem, View, ViewData},
 };
 use thiserror::Error;
 
@@ -153,6 +154,8 @@ pub(crate) enum Error {
     Rows(#[source] ApiError),
     #[error("Не удалось подсчитать записи представления: {0}")]
     Count(#[source] ApiError),
+    #[error("Не удалось подсчитать сумму по колонкам: {0}")]
+    SumColumns(#[source] ApiError),
     #[error("Некорректный фильтр: {0}")]
     Filter(#[from] crate::filter_args::Error),
     #[error("В представлении нет видимой колонки ссылки с Qual {0}")]
@@ -180,6 +183,34 @@ pub(crate) struct RequestSession<'a> {
     pub(crate) id: &'a str,
     pub(crate) job: Option<&'a Cell<Option<i32>>>,
     pub(crate) default_hint: &'a str,
+}
+
+impl RequestSession<'_> {
+    async fn wait_for_rows(self, mut data: ViewData) -> Result<Vec<Row>, ApiError> {
+        loop {
+            if let Some(active_job) = self.job {
+                active_job.set(data.job);
+            }
+            let Some(job) = data.job else {
+                return Ok(data.row);
+            };
+            wait_for_view_job(job, data.next_ping_timeout).await?;
+            data = self.client.view_data_job_ping(self.id, job).await?;
+        }
+    }
+
+    async fn delete_active_job(self) -> Result<(), Error> {
+        if let Some(job_cell) = self.job
+            && let Some(job) = job_cell.get()
+        {
+            self.client
+                .view_data_job_delete(self.id, job)
+                .await
+                .map_err(|error| Error::JobDelete(job, error))?;
+            job_cell.set(None);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn default_hint<'a>(view: &'a View, global: &'a str) -> &'a str {
@@ -278,30 +309,12 @@ pub(crate) async fn load_rows(
         ..Default::default()
     };
     let (rows, elapsed) = time_request(async {
-        let mut data = session.client.view_data_get_cancelable(&request).await?;
-        loop {
-            if let Some(active_job) = session.job {
-                active_job.set(data.job);
-            }
-            let Some(job) = data.job else {
-                break Ok(data.row);
-            };
-            wait_for_view_job(job, data.next_ping_timeout).await?;
-            data = session.client.view_data_job_ping(session.id, job).await?;
-        }
+        let data = session.client.view_data_get_cancelable(&request).await?;
+        session.wait_for_rows(data).await
     })
     .await;
-    if rows.is_err()
-        && referencing.is_some()
-        && let Some(job_cell) = session.job
-        && let Some(job) = job_cell.get()
-    {
-        session
-            .client
-            .view_data_job_delete(session.id, job)
-            .await
-            .map_err(|error| Error::JobDelete(job, error))?;
-        job_cell.set(None);
+    if rows.is_err() && referencing.is_some() {
+        session.delete_active_job().await?;
     }
     Ok((rows.map_err(Error::Rows)?, elapsed))
 }
@@ -354,6 +367,108 @@ pub(crate) async fn count(
             expected: "CountCancelable with Value".into(),
             actual: "CountCancelable without Value or Job".into(),
         })
+    })
+}
+
+pub(crate) struct ColumnSums<'a> {
+    pub(crate) headers: Vec<&'a str>,
+    pub(crate) rows: Vec<Vec<String>>,
+}
+
+pub(crate) async fn sum_columns<'a>(
+    session: RequestSession<'_>,
+    class_id: &str,
+    view: &View,
+    reference: Option<ReferenceFilter<'_>>,
+    filters: Option<&RequestFilters>,
+    columns: &'a [Column],
+    selected: &[usize],
+) -> Result<ColumnSums<'a>, Error> {
+    let visible: Vec<_> = visible_columns(columns).collect();
+    let selected: Vec<_> = selected
+        .iter()
+        .filter_map(|&index| {
+            let column = visible.get(index)?;
+            // The view data identifiers follow visible column order, independent of Position.
+            Some((format!("C_{}", index + 1), *column))
+        })
+        .collect();
+    let mut sums = Vec::new();
+    let mut groups = Vec::new();
+    for (name, column) in &selected {
+        if column.base == ColumnBase::Number {
+            sums.push(SumColumn {
+                name_in_view: Some(name),
+                name_in_select: Some(name),
+                precision: None,
+            });
+        } else {
+            groups.push(GroupColumn {
+                name_in_view: Some(name),
+                name_in_select: Some(name),
+            });
+        }
+    }
+    let (object_filter, collection_filter, class_filter) = request_filters(reference, filters);
+    let referencing = referencing_filter(reference, columns)?;
+    let referencing_filter = referencing.as_ref().map(ReferencingFilter::as_borrowed);
+    let user_filter = filters
+        .and_then(|filters| filters.user_filter.as_ref())
+        .map(UserFilter::as_borrowed);
+    let has_filter = object_filter.is_some()
+        || collection_filter.is_some()
+        || class_filter.is_some()
+        || referencing_filter.is_some()
+        || user_filter.is_some();
+    let request = ViewDataSumColumnsGetCancelable {
+        session_id: Some(session.id),
+        class_id: Some(class_id),
+        view_short_name: Some(&view.short_name),
+        filter: has_filter.then_some(ViewDataFilter {
+            object_filter,
+            collection_filter,
+            class_filter,
+            referencing_filter,
+            user_filter,
+            ..Default::default()
+        }),
+        sum_columns: (!sums.is_empty()).then_some(SumColumns { columns: sums }),
+        group_columns: (!groups.is_empty()).then_some(GroupColumns { columns: groups }),
+        ..Default::default()
+    };
+    let data = session
+        .client
+        .view_data_sum_columns_get_cancelable(&request)
+        .await
+        .map_err(Error::SumColumns)?;
+    let rows = session.wait_for_rows(data).await;
+    if rows.is_err() {
+        session.delete_active_job().await?;
+    }
+    let rows = rows.map_err(Error::SumColumns)?;
+
+    let indices: HashMap<_, _> = selected
+        .iter()
+        .enumerate()
+        .map(|(index, (name, _))| (name.as_str(), index))
+        .collect();
+    Ok(ColumnSums {
+        headers: selected
+            .iter()
+            .map(|(_, column)| column.name.as_str())
+            .collect(),
+        rows: rows
+            .into_iter()
+            .map(|row| {
+                let mut cells = vec![String::new(); selected.len()];
+                for item in row.row_item {
+                    if let Some(&index) = indices.get(item.column_name.as_str()) {
+                        cells[index] = item.value;
+                    }
+                }
+                cells
+            })
+            .collect(),
     })
 }
 

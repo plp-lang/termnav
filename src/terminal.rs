@@ -59,6 +59,7 @@ mod palette;
 pub(crate) mod pipe;
 mod records;
 mod save_path;
+mod sums;
 
 pub(crate) fn is_interactive() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
@@ -962,6 +963,53 @@ where
                         Outcome::Cancelled => continue,
                     };
                     count_message = Some(message);
+                }
+                records::Action::SumColumns(selected) => {
+                    if changed_columns.is_some() {
+                        action_error =
+                            Some("Колонки изменились · сначала задайте фильтр заново".into());
+                        continue;
+                    }
+                    let Some(records) = data.as_ref() else {
+                        continue;
+                    };
+                    match loading::run(
+                        terminal,
+                        session,
+                        sums::TITLE,
+                        read_event,
+                        view_records::sum_columns(
+                            session.records_request(),
+                            class_id,
+                            view,
+                            reference,
+                            request.as_ref(),
+                            &records.columns,
+                            &selected,
+                        ),
+                    )
+                    .await?
+                    {
+                        Outcome::Completed(Ok(result)) => {
+                            if matches!(
+                                sums::show(
+                                    terminal,
+                                    session,
+                                    [&view_short_name, &view_name],
+                                    result,
+                                    read_event,
+                                )?,
+                                Navigation::Quit
+                            ) {
+                                return Ok(Navigation::Quit);
+                            }
+                        }
+                        Outcome::Completed(Err(error)) => {
+                            action_error =
+                                Some(names::single_line(&error.to_string()).into_owned());
+                        }
+                        Outcome::Cancelled => {}
+                    }
                 }
                 records::Action::LoadHistory(request) => {
                     match loading::run(
@@ -3639,6 +3687,148 @@ mod tests {
             output.contains("Не удалось удалить серверное задание 23"),
             "{output}"
         );
+    }
+
+    #[tokio::test]
+    async fn column_sums_send_visible_columns_in_mark_order_and_poll_the_job() {
+        let columns = concat!(
+            "<Response><Columns>",
+            r#"<Column Name="Link" Position="9" IsInvisible="0" Width="12" Align="1" Qual="" Alias="" Base="STRING" IsSizeable="1" AbilityPerformOperation="false"/>"#,
+            r#"<Column Name="Hidden" Position="1" IsInvisible="2" Width="12" Align="1" Qual="" Alias="" Base="STRING" IsSizeable="1" AbilityPerformOperation="false"/>"#,
+            r#"<Column Name="Amount" Position="3" IsInvisible="0" Width="12" Align="1" Qual="" Alias="" Base="NUMBER" IsSizeable="1" AbilityPerformOperation="false"/>"#,
+            r#"<Column Name="Group" Position="15" IsInvisible="0" Width="12" Align="1" Qual="" Alias="" Base="STRING" IsSizeable="1" AbilityPerformOperation="false"/>"#,
+            "</Columns></Response>",
+        );
+        let (_, output, requests) = open_views_recording_requests(
+            [
+                REFERENCE_SOURCE[0],
+                columns,
+                "<Response><ViewData/></Response>",
+                r#"<Response><ViewData Job="17" NextPingTimeout="1"/></Response>"#,
+                r#"<Response><ViewData><Row><RowItem ColumnName="C_1" Value="123.45"/><RowItem ColumnName="C_2" Value="Region"/><RowItem ColumnName="C_3" Value="City"/></Row></ViewData></Response>"#,
+            ],
+            [
+                KeyCode::Tab,
+                KeyCode::Right,
+                KeyCode::Right,
+                KeyCode::Char(' '),
+                KeyCode::Left,
+                KeyCode::Left,
+                KeyCode::Char(' '),
+                KeyCode::Char('П'),
+            ]
+            .map(key_event),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 5, "{output}");
+        let request = &requests[3];
+        assert!(
+            request.contains("<ViewDataSumColumnsGetCancelable"),
+            "{request}"
+        );
+        assert!(
+            request.contains(
+                r#"<SumColumns><SumColumn NameInView="C_1" NameInSelect="C_1"/></SumColumns>"#
+            ),
+            "{request}"
+        );
+        assert!(request.contains(r#"<GroupColumns><GroupColumn NameInView="C_3" NameInSelect="C_3"/><GroupColumn NameInView="C_2" NameInSelect="C_2"/></GroupColumns>"#), "{request}");
+        assert!(requests[4].contains(r#"<ViewDataJobPing SessionID="sess" Job="17""#));
+        assert!(
+            output.starts_with("┏ Подсчёт суммы по колонкам ┃ SOURCE ┃ Источник "),
+            "{output}"
+        );
+        assert!(output.contains("City  Region 123.45"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn column_sums_palette_uses_focused_column_with_applied_filters_and_local_search() {
+        let args = <crate::Args as clap::Parser>::try_parse_from([
+            "termnav",
+            "tui",
+            "ACCOUNT",
+            "LINK",
+            "--id",
+            "42",
+            "--collection-id",
+            "items-01",
+            "-f",
+            "C_1 LIKE Obj%",
+        ])
+        .unwrap();
+        let Some(crate::Mode::Tui {
+            filters, reference, ..
+        }) = args.mode
+        else {
+            panic!("expected TUI mode");
+        };
+        let startup = InitialView {
+            name: "LINK",
+            filters: &filters,
+            reference: reference.filter(),
+        };
+        let views = reference_views_with_default();
+        let (_, output, requests) = record_navigation_requests(
+            [
+                views.as_str(),
+                REFERENCE_TARGET_COLUMNS,
+                REFERENCE_TARGET_ROWS,
+                concat!(
+                    "<Response><ViewData>",
+                    r#"<Row><RowItem ColumnName="C_1" Value="First result"/></Row>"#,
+                    r#"<Row><RowItem ColumnName="C_1" Value="A long description with Other result"/></Row>"#,
+                    "</ViewData></Response>",
+                ),
+            ],
+            [
+                key_event(KeyCode::Char('p')),
+                Event::Paste("суммы".into()),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Char('/')),
+                key_event(KeyCode::Char('o')),
+                key_event(KeyCode::Char('t')),
+                key_event(KeyCode::Enter),
+                key_event(KeyCode::Enter),
+            ],
+            false,
+            Some(startup),
+        )
+        .await;
+
+        assert_eq!(requests.len(), 4, "{output}");
+        let request = &requests[3];
+        assert!(
+            request.contains("<ViewDataSumColumnsGetCancelable"),
+            "{request}"
+        );
+        assert!(
+            request.contains(
+                r#"<GroupColumns><GroupColumn NameInView="C_1" NameInSelect="C_1"/></GroupColumns>"#
+            ),
+            "{request}"
+        );
+        assert!(!request.contains("<SumColumns"), "{request}");
+        assert!(
+            request.contains(r#"<ObjectFilter ObjectID="42"/>"#),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#"<CollectionFilter CollectionID="items-01"/>"#),
+            "{request}"
+        );
+        assert!(
+            request.contains(
+                r#"<CaseInsensitiveFilter ColumnName="C_1" Operator="LIKE" Value="OBJ%""#
+            ),
+            "{request}"
+        );
+        assert!(
+            output.contains("A long description with Other result"),
+            "{output}"
+        );
+        assert!(!output.contains("First result"), "{output}");
+        assert!(output.contains("┏ Value "), "{output}");
     }
 
     #[tokio::test]
