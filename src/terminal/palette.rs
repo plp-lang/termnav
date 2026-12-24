@@ -261,6 +261,20 @@ fn add_section_commands(section: Section, commands: &mut Vec<Command>) {
 
     let key = Command::key;
     let letter = Command::letter;
+    if matches!(
+        section,
+        Classes
+            | Views
+            | Records
+            | RecordInfo
+            | ColumnSums
+            | ColumnStatistics
+            | BackwardReferences
+            | History
+            | Filter
+    ) {
+        commands.push(letter("Копирование значения", "y", 'y'));
+    }
     match section {
         History | RecordInfo | Value | Count | Commands | Help => {
             commands.extend([
@@ -331,6 +345,32 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
+
+    #[test]
+    fn palette_routes_copy_for_an_inspected_record() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let mut palette = Palette::default();
+        let section = Some(Section::RecordInfo);
+        palette.route(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            section,
+            false,
+            |_| {},
+        );
+        palette.paste("копирование значения");
+        terminal
+            .draw(|frame| palette.render(frame, frame.area()))
+            .unwrap();
+        assert!(matches!(
+            palette.route(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                section,
+                false,
+                |_| {},
+            ),
+            Some(Action::Key(key)) if key.code == KeyCode::Char('y')
+        ));
+    }
 
     #[test]
     fn palette_starts_on_the_second_row() {

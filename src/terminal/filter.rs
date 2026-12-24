@@ -21,7 +21,7 @@ use ratatui::{
 };
 
 use super::{
-    NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTION_STYLE, back_key, data_block,
+    NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTION_STYLE, back_key, clipboard, data_block,
     exit_confirmation::{ExitConfirmation, KeyAction},
     filter_command, help, interrupted, menu_border_type, palette, pipe, popup_block,
     records::{Grid, Position, ScrollTarget},
@@ -254,6 +254,22 @@ where
         }
         let navigating =
             matches!(editor.panel, Panel::Columns) && matches!(editor.mode, Mode::Navigate);
+        if navigating && clipboard::opens(key) {
+            editor.copy_status = clipboard::copy(
+                editor
+                    .columns
+                    .get(editor.row)
+                    .and_then(|(name, base)| {
+                        editor
+                            .row_cells(editor.row, name, base)
+                            .into_iter()
+                            .nth(editor.cell)
+                    })
+                    .as_deref(),
+            );
+            continue;
+        }
+        editor.copy_status = None;
         if navigating && (opens(key) || commands_key(key)) {
             if commands_key(key) && source.target.ambiguous {
                 editor.error = Some("Короткое имя представления неоднозначно");
@@ -416,6 +432,7 @@ struct Editor<'a> {
     hint: SqlText,
     default_hint: &'a str,
     error: Option<&'a str>,
+    copy_status: Option<String>,
     system: Option<SystemRows>,
 }
 
@@ -456,6 +473,7 @@ impl<'a> Editor<'a> {
             hint: SqlText::default(),
             default_hint: "",
             error: None,
+            copy_status: None,
             system: None,
         };
         if !columns.is_empty() {
@@ -880,7 +898,9 @@ impl<'a> Editor<'a> {
             frame,
             footer,
             source.connection,
-            self.error.filter(|_| status.is_empty()),
+            self.copy_status
+                .as_deref()
+                .or(self.error.filter(|_| status.is_empty())),
         );
         let target = if self.columns.is_empty() {
             frame.render_widget(Paragraph::new("Нет отображаемых колонок"), body);
@@ -936,39 +956,7 @@ impl<'a> Editor<'a> {
             .iter()
             .enumerate()
             .map(|(row, (name, base))| {
-                let operator = self.operator(row);
-                let filter = &self.draft.0[row];
-                let checkbox = if self.is_system_row(row) || !supports_case_sensitivity(base) {
-                    ""
-                } else if filter.case_sensitive {
-                    "[✓]"
-                } else {
-                    "[ ]"
-                };
-                let mut cells = vec![
-                    if self.is_system_row(row) {
-                        String::new()
-                    } else {
-                        format!("C_{}", row + 1)
-                    },
-                    name.clone(),
-                    base.as_str().into(),
-                    checkbox.into(),
-                    operator.label().into(),
-                ];
-                if operator.needs_value() {
-                    for condition in &filter.conditions {
-                        let value = if *base == ColumnBase::Boolean {
-                            boolean_label(&condition.value)
-                        } else {
-                            &condition.value
-                        };
-                        cells.push(value.into());
-                    }
-                    if !self.is_id_row(row) {
-                        cells.push("+".into());
-                    }
-                }
+                let mut cells = self.row_cells(row, name, base);
                 cells.resize_with(headers.len(), String::new);
                 cells
             })
@@ -984,6 +972,43 @@ impl<'a> Editor<'a> {
         let target = grid.render(frame, area, &headers, &rows, scroll_target, scroll_step);
         self.position = grid.position();
         target.filter(|_| self.cell == NAME)
+    }
+
+    fn row_cells(&self, row: usize, name: &str, base: &ColumnBase) -> Vec<String> {
+        let operator = self.operator(row);
+        let filter = &self.draft.0[row];
+        let checkbox = if self.is_system_row(row) || !supports_case_sensitivity(base) {
+            ""
+        } else if filter.case_sensitive {
+            "[✓]"
+        } else {
+            "[ ]"
+        };
+        let mut cells = vec![
+            if self.is_system_row(row) {
+                String::new()
+            } else {
+                format!("C_{}", row + 1)
+            },
+            name.into(),
+            base.as_str().into(),
+            checkbox.into(),
+            operator.label().into(),
+        ];
+        if operator.needs_value() {
+            for condition in &filter.conditions {
+                let value = if *base == ColumnBase::Boolean {
+                    boolean_label(&condition.value)
+                } else {
+                    &condition.value
+                };
+                cells.push(value.into());
+            }
+            if !self.is_id_row(row) {
+                cells.push("+".into());
+            }
+        }
+        cells
     }
 }
 

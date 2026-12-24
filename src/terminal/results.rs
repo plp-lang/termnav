@@ -13,7 +13,7 @@ use ratatui::{
 
 use super::{
     NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, Navigation, Session, back_key, backward_references,
-    data_block, data_title,
+    clipboard, data_block, data_title,
     exit_confirmation::{ExitConfirmation, KeyAction},
     filter, help, interrupted, menu_border_type, palette, pipe,
     records::{Grid, Position},
@@ -52,6 +52,7 @@ impl Screen<'_> {
             references,
         } = self;
         let mut status = references.and_then(|_| session.notice.take());
+        let mut copy_status = None;
         let mut grid = Grid::new(&headers, &rows, &Position::default());
         let mut query = String::new();
         let mut editing = false;
@@ -117,7 +118,10 @@ impl Screen<'_> {
                         frame,
                         footer,
                         session.connection,
-                        status.as_deref().or(footer_status.as_deref()),
+                        copy_status
+                            .as_deref()
+                            .or(status.as_deref())
+                            .or(footer_status.as_deref()),
                     );
                     let overlay = Rect {
                         height: height.saturating_sub(footer.height),
@@ -220,6 +224,11 @@ impl Screen<'_> {
                 }
                 continue;
             }
+            if !editing && clipboard::opens(key) {
+                copy_status = clipboard::copy(grid.selected_value(&rows));
+                continue;
+            }
+            copy_status = None;
             let enter = key.code == KeyCode::Enter
                 && key.modifiers == KeyModifiers::NONE
                 && key.kind == KeyEventKind::Press;

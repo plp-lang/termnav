@@ -17,7 +17,7 @@ use ratatui::{
 
 use super::{
     COLUMN_SPACING, NAME_SCROLL_DELAY, NAME_SCROLL_INTERVAL, SELECTION_STYLE, back_key,
-    backward_references, count_key, data_block, data_title,
+    backward_references, clipboard, count_key, data_block, data_title,
     exit_confirmation::{ExitConfirmation, KeyAction},
     export_dialog, filter, help, history, info, interrupted, lob_dialog, menu_border_type,
     move_selection, palette, pipe, refresh_key, render_footer, render_list_search,
@@ -160,6 +160,13 @@ impl Selection {
         match self.focus {
             Focus::Rows => grid.selected_source_row(),
             Focus::Headers => Some(grid.column),
+        }
+    }
+
+    fn copy_value<'a>(&self, records: &'a ViewRecords, grid: &Grid) -> Option<&'a str> {
+        match self.focus {
+            Focus::Rows => grid.selected_value(&records.rows),
+            Focus::Headers => records.headers.get(grid.column).map(String::as_str),
         }
     }
 
@@ -317,6 +324,7 @@ where
     let mut exit = ExitConfirmation::default();
     let mut marking = None;
     let mut save_status = position.save_status.take();
+    let mut copy_status = None;
     let mut scroll_target = None;
     let mut scroll_step = 0;
     let mut scroll_deadline = Instant::now();
@@ -437,7 +445,12 @@ where
                 } else {
                     None
                 };
-                render_footer(frame, footer, connection, footer_status);
+                render_footer(
+                    frame,
+                    footer,
+                    connection,
+                    copy_status.as_deref().or(footer_status),
+                );
                 let mut popup_area = frame.area();
                 popup_area.height = popup_area.height.saturating_sub(footer.height);
                 if let Some(popup) = &mut popup {
@@ -595,6 +608,23 @@ where
             }
             continue;
         }
+        if clipboard::opens(key)
+            && matches!(
+                section,
+                Some(help::Section::Records | help::Section::RecordInfo)
+            )
+        {
+            let value = if let Some(table) = &details {
+                table.selected_value()
+            } else {
+                grid.as_ref()
+                    .ok()
+                    .and_then(|(records, grid)| position.selection.copy_value(records, grid))
+            };
+            copy_status = clipboard::copy(value);
+            continue;
+        }
+        copy_status = None;
         if let Some(current) = &mut details {
             if back_key(key) || info::opens(key) {
                 details = None;
@@ -929,6 +959,11 @@ impl Grid {
         self.state.selected().map(|index| self.source_row(index))
     }
 
+    pub(super) fn selected_value<'a>(&self, rows: &'a [impl AsRef<[String]>]) -> Option<&'a str> {
+        let row = rows.get(self.selected_source_row()?)?;
+        row.as_ref().get(self.column).map(String::as_str)
+    }
+
     pub(super) fn position(&self) -> Position {
         let mut position = Position::default();
         self.save_position(&mut position);
@@ -1130,4 +1165,24 @@ fn column_width(value: &str) -> u16 {
     Span::raw(single_line(value))
         .width()
         .clamp(1, MAX_COLUMN_WIDTH) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_uses_the_focused_header_when_no_rows_are_selected() {
+        let records = ViewRecords {
+            headers: vec!["Code".into(), "Description".into()],
+            rows: Vec::new(),
+            columns: Vec::new(),
+        };
+        let mut grid = Grid::new(&records.headers, &records.rows, &Position::default());
+        grid.move_selection(KeyCode::Right, 0);
+        let mut selection = Selection::default();
+        assert_eq!(selection.copy_value(&records, &grid), None);
+        selection.switch_focus();
+        assert_eq!(selection.copy_value(&records, &grid), Some("Description"));
+    }
 }

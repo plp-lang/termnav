@@ -46,6 +46,7 @@ use self::exit_confirmation::{ExitConfirmation, KeyAction};
 use self::loading::Outcome;
 
 mod backward_references;
+mod clipboard;
 mod exit_confirmation;
 mod export_dialog;
 mod filter;
@@ -1777,6 +1778,13 @@ impl<'a, T: Named> List<'a, T> {
         &self.all
     }
 
+    fn copy_value<'b>(&'b self, inspector: Option<&'b info::Table>) -> Option<&'b str> {
+        if let Some(table) = inspector {
+            return table.selected_value();
+        }
+        Some(self.visible.get(self.state.selected()?)?.names()[0])
+    }
+
     fn refresh(&mut self) {
         self.visible = names::matching(self.active_rows().iter().copied(), &self.query).collect();
         self.state = TableState::new().with_selected((!self.visible.is_empty()).then_some(0));
@@ -1876,6 +1884,7 @@ where
     let mut menu_layout: Option<MenuLayout> = None;
     let mut table = None;
     let mut expanded_table = None;
+    let mut copy_status = None;
     let mut table_width = 0;
     let mut scroll_target = None;
     let mut scroll_step = 0;
@@ -2021,7 +2030,12 @@ where
                     frame.render_widget(Paragraph::new(status), status_area);
                 }
             }
-            render_footer(frame, footer, connection, footer_status);
+            render_footer(
+                frame,
+                footer,
+                connection,
+                copy_status.as_deref().or(footer_status),
+            );
             frame.buffer_mut().set_style(footer, MENU_CHROME_STYLE);
             let mut popup_area = area;
             if !footer.is_empty() {
@@ -2137,6 +2151,11 @@ where
             }
             KeyAction::Pass => {}
         }
+        if !list.editing && clipboard::opens(key) {
+            copy_status = clipboard::copy(list.copy_value(expanded_table.as_ref()));
+            continue;
+        }
+        copy_status = None;
         if !list.editing && refresh_key(key) {
             return Ok(ListAction::Refresh);
         }
@@ -2350,6 +2369,34 @@ mod tests {
             properties: None,
             group_id: None,
         }
+    }
+
+    #[test]
+    fn copy_from_a_filtered_grid_preserves_the_focused_cells_full_value() {
+        let headers = ["Name", "Value"];
+        let rows = [
+            ["Other".to_owned(), "Wrong value".to_owned()],
+            ["Match".to_owned(), " Первая\nВторая ".to_owned()],
+        ];
+        let mut grid = records::Grid::new(&headers, &rows, &records::Position::default());
+        grid.apply_search(&rows, "match", 0, 0);
+        grid.move_selection(KeyCode::Right, 1);
+        assert_eq!(grid.selected_value(&rows), Some(" Первая\nВторая "));
+
+        grid.apply_search(&rows, "no matches", 0, 0);
+        assert_eq!(grid.selected_value(&rows), None);
+    }
+
+    #[test]
+    fn copy_from_an_expanded_list_uses_the_focused_cell() {
+        let row = class("ACCOUNT", "Счета");
+        let mut list = List::new(vec![&row]);
+        list.state.select(Some(0));
+        assert_eq!(list.copy_value(None), Some("ACCOUNT"));
+
+        let mut table = info::Table::list(&[&row], &list.state).unwrap();
+        table.move_selection(KeyCode::Right);
+        assert_eq!(list.copy_value(Some(&table)), Some("Счета"));
     }
 
     const HISTORY_SOURCE: [&str; 3] = [

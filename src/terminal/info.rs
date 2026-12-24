@@ -134,6 +134,10 @@ impl Table {
         &self.grid.state
     }
 
+    pub(super) fn selected_value(&self) -> Option<&str> {
+        self.grid.selected_value(&self.rows)
+    }
+
     pub(super) fn render(
         &mut self,
         frame: &mut Frame<'_>,
