@@ -106,23 +106,25 @@ fn referencing_filter(
         return Ok(None);
     };
 
-    let name = if let Some(index) = visible_columns(columns)
-        .position(|column| column.qual.trim().starts_with(referencing.requisite_qual)) 
-    {
+    let matches_qual = |column: &Column| {
+        column
+            .qual
+            .as_deref()
+            .is_some_and(|qual| qual.trim().starts_with(referencing.requisite_qual))
+    };
+    let name = if let Some(index) = visible_columns(columns).position(matches_qual) {
         format!("REF{}", index + 1)
-    } else if let Some(index) = invisible_columns(columns)
-        .position(|column| column.qual.trim().starts_with(referencing.requisite_qual)) 
-    {
+    } else if let Some(index) = invisible_columns(columns).position(matches_qual) {
         format!("U_{}", index + 1)
     } else {
-        return Err(Error::MissingReferencingColumn(referencing.requisite_qual.to_owned()));
+        return Err(Error::MissingReferencingColumn(
+            referencing.requisite_qual.to_owned(),
+        ));
     };
-    
+
     Ok(Some(ReferencingFilter {
         referencing_object_id: Some(referencing.object_id),
-        columns: vec![ReferencingColumn {
-            name: Some(name)
-        }],
+        columns: vec![ReferencingColumn { name: Some(name) }],
     }))
 }
 
@@ -318,9 +320,11 @@ pub(crate) async fn load_rows(
         session_id: session.id,
         class_id,
         view_short_name: &view.short_name,
-        hint: filters
-            .and_then(|filters| filters.hint.as_deref())
-            .unwrap_or_else(|| default_hint(view, session.default_hint)),
+        hint: Some(
+            filters
+                .and_then(|filters| filters.hint.as_deref())
+                .unwrap_or_else(|| default_hint(view, session.default_hint)),
+        ),
         rows_limit: Some(rows_limit),
         object_filter,
         collection_filter,

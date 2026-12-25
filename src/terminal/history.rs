@@ -38,11 +38,16 @@ impl Kind {
             .ok_or("В записи отсутствует CLASS_ID объекта")?;
         let column = match self {
             Self::States => None,
-            Self::Values => Some(
-                column
-                    .filter(|column| !column.qual.trim().is_empty())
-                    .ok_or("В выбранной колонке отсутствует Qual")?,
-            ),
+            Self::Values => {
+                let column = column.ok_or("В выбранной колонке отсутствует Qual")?;
+                let qual = column
+                    .qual
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|qual| !qual.is_empty())
+                    .ok_or("В выбранной колонке отсутствует Qual")?;
+                Some((&column.name[..], qual))
+            }
         };
         Ok(Request {
             object_id,
@@ -55,7 +60,7 @@ impl Kind {
 pub(super) struct Request<'a> {
     object_id: i64,
     class_id: &'a str,
-    column: Option<&'a Column>,
+    column: Option<(&'a str, &'a str)>,
 }
 
 impl Request<'_> {
@@ -74,21 +79,16 @@ impl Request<'_> {
                     .collect();
                 ("История состояний", None, "Состояние", rows)
             }
-            Some(column) => {
+            Some((column_name, qual)) => {
                 let rows = client
-                    .object_values_history_get(
-                        session_id,
-                        self.object_id,
-                        self.class_id,
-                        column.qual.trim(),
-                    )
+                    .object_values_history_get(session_id, self.object_id, self.class_id, qual)
                     .await?
                     .into_iter()
                     .map(|item| vec![item.time, item.value, item.user_name, item.user_id])
                     .collect();
                 (
                     "История значений",
-                    Some(format!("Колонка: {}", single_line(&column.name))),
+                    Some(format!("Колонка: {}", single_line(column_name))),
                     "Значение",
                     rows,
                 )

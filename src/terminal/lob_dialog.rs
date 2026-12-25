@@ -84,10 +84,12 @@ impl Dialog {
         let class_id = row
             .system_field(class)
             .ok_or("В записи отсутствует CLASS_ID объекта")?;
-        let qual = column.qual.trim();
-        if qual.is_empty() {
-            return Err("В колонке отсутствует Qual");
-        }
+        let qual = column
+            .qual
+            .as_deref()
+            .map(str::trim)
+            .filter(|qual| !qual.is_empty())
+            .ok_or("В колонке отсутствует Qual")?;
         let stem = qual.replace(
             |ch: char| ch.is_control() || r#"<>:"/\|?*"#.contains(ch),
             "_",

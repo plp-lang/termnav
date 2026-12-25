@@ -6,7 +6,7 @@ license = "MIT"
 
 [dependencies]
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
-as2mca-api = "0.6.0"
+as2mca-api = "0.7.0"
 base64 = "0.23"
 bigdecimal = "0.4"
 caseless = "0.2.2"

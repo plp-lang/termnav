@@ -504,7 +504,7 @@ fn column_identity(column: &Column) -> (u32, &str, &str, &str, &ColumnBase) {
     (
         column.position,
         &column.name,
-        &column.qual,
+        column.qual.as_deref().unwrap_or_default(),
         &column.alias,
         &column.base,
     )
@@ -3023,10 +3023,11 @@ mod tests {
             panic!("expected TUI mode");
         };
         let views = reference_views_with_default();
+        let columns = REFERENCE_TARGET_COLUMNS.replace(r#" Qual="""#, "");
         let (_, output, requests) = record_navigation_requests(
             [
                 views.as_str(),
-                REFERENCE_TARGET_COLUMNS,
+                columns.as_str(),
                 REFERENCE_TARGET_ROWS,
                 r#"<Response><CountCancelable Value="1"/></Response>"#,
             ],
