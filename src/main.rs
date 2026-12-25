@@ -2,6 +2,7 @@ mod classes;
 mod config;
 mod export;
 mod filter_args;
+mod inspect;
 mod names;
 mod terminal;
 mod view_filter;
@@ -107,9 +108,8 @@ enum Mode {
     },
     /// Вывести список всех классов
     Classes {
-        /// Поиск по короткому и полному имени без учёта регистра
-        #[arg(short, long, value_name = "ТЕКСТ")]
-        search: Option<String>,
+        #[command(flatten)]
+        list: ListArgs,
     },
     /// Вывести колонки и записи представления
     View {
@@ -119,7 +119,10 @@ enum Mode {
         /// Короткое имя представления
         #[arg(value_name = "ПРЕДСТАВЛЕНИЕ")]
         view_short_name: String,
-        /// Формат выгрузки записей в stdout (без флага: TSV)
+        /// Вывести метаданные колонок, включая скрытые
+        #[arg(short, long, conflicts_with_all = ["filter", "case_sensitive", "extra_filter", "id", "collection_id"])]
+        inspect: bool,
+        /// Формат выгрузки в stdout (без флага: TSV)
         #[arg(short, long, value_enum)]
         output: Option<export::Format>,
         #[command(flatten)]
@@ -133,10 +136,39 @@ enum Mode {
         /// Короткое имя класса
         #[arg(value_name = "КЛАСС")]
         class_id: String,
-        /// Поиск по короткому и полному имени представления без учёта регистра
-        #[arg(short, long, value_name = "ТЕКСТ")]
-        search: Option<String>,
+        #[command(flatten)]
+        list: ListArgs,
     },
+}
+
+#[derive(clap::Args)]
+struct ListArgs {
+    /// Поиск по короткому и полному имени без учёта регистра
+    #[arg(short, long, value_name = "ТЕКСТ")]
+    search: Option<String>,
+
+    /// Вывести таблицу инспектора
+    #[arg(short, long)]
+    inspect: bool,
+
+    /// Формат выгрузки таблицы инспектора в stdout (без флага: TSV)
+    #[arg(short, long, value_enum, requires = "inspect")]
+    output: Option<export::Format>,
+}
+
+impl ListArgs {
+    fn write<'a, T: names::Named + inspect::Fields + 'a>(
+        &self,
+        rows: impl Iterator<Item = &'a T>,
+    ) -> io::Result<()> {
+        let matches = names::matching(rows, self.search.as_deref().unwrap_or_default());
+        let stdout = io::stdout().lock();
+        if self.inspect {
+            inspect::write(self.output.unwrap_or_default(), matches, stdout)
+        } else {
+            names::write_list(stdout, matches)
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -193,6 +225,8 @@ enum Error {
     LoadViewRecords(#[from] view_records::Error),
     #[error("Не удалось вывести записи представления: {0}")]
     WriteViewRecords(#[source] io::Error),
+    #[error("Не удалось вывести метаданные колонок представления: {0}")]
+    WriteViewColumns(#[source] io::Error),
     #[error("Не удалось прочитать канал {name}: {source}")]
     ReadPipe { name: String, source: ApiError },
     #[error("Не удалось вывести текст канала: {0}")]
@@ -399,23 +433,22 @@ async fn run_mode(
             pipes.stop().await;
             result?;
         }
-        Some(Mode::Classes { search }) => {
+        Some(Mode::Classes { list }) => {
             let (types, guides, _) = load_classes(client, session_id).await?;
             let rows = classes::merge(&types, &guides);
-            let matches = names::matching(rows.into_iter(), search.as_deref().unwrap_or_default());
-            names::write_list(io::stdout().lock(), matches).map_err(Error::WriteClasses)?;
+            list.write(rows.into_iter()).map_err(Error::WriteClasses)?;
         }
-        Some(Mode::Class { class_id, search }) => {
+        Some(Mode::Class { class_id, list }) => {
             let views = client
                 .class_views_get(session_id, &class_id)
                 .await
                 .map_err(Error::LoadViews)?;
-            let matches = names::matching(views.iter(), search.as_deref().unwrap_or_default());
-            names::write_list(io::stdout().lock(), matches).map_err(Error::WriteViews)?;
+            list.write(views.iter()).map_err(Error::WriteViews)?;
         }
         Some(Mode::View {
             class_id,
             view_short_name,
+            inspect,
             output,
             filters,
             reference,
@@ -433,13 +466,19 @@ async fn run_mode(
                     view: view_short_name,
                 });
             };
-            if (!filters.is_empty() || reference.filter().is_some())
+            if (inspect || !filters.is_empty() || reference.filter().is_some())
                 && matching_views.next().is_some()
             {
                 return Err(Error::AmbiguousView {
                     class: class_id,
                     view: view_short_name,
                 });
+            }
+            let format = output.unwrap_or_default();
+            if inspect {
+                let (columns, _) = view_records::load_columns(client, session_id, view).await?;
+                return inspect::write(format, &columns, io::stdout().lock())
+                    .map_err(Error::WriteViewColumns);
             }
             let records = view_records::load(
                 view_records::RequestSession {
@@ -456,8 +495,7 @@ async fn run_mode(
             )
             .await?
             .records;
-            output
-                .unwrap_or_default()
+            format
                 .write(&records, io::stdout().lock())
                 .map_err(Error::WriteViewRecords)?;
         }

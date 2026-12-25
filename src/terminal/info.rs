@@ -1,12 +1,11 @@
 use std::{collections::BTreeMap, io};
 
-use as2mca_api::responses::{Class, Column, Invisible, RowItem, View};
+use as2mca_api::responses::{Column, Invisible, RowItem};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{Frame, layout::Rect, widgets::TableState};
-use serde::Serialize;
-use serde_json::Value;
 
 use super::records::{Grid, Position, ScrollTarget};
+use crate::inspect::Fields;
 
 pub(super) fn opens(key: KeyEvent) -> bool {
     key.kind == KeyEventKind::Press
@@ -18,86 +17,6 @@ pub(super) fn opens(key: KeyEvent) -> bool {
                     KeyModifiers::NONE | KeyModifiers::SHIFT
                 )
         )
-}
-
-pub(super) trait Fields: Serialize {
-    const HEADERS: &'static [&'static str];
-
-    fn cells(&self) -> io::Result<impl Iterator<Item = String>> {
-        let value = serde_json::to_value(self).map_err(io::Error::other)?;
-        let mut attributes = match value {
-            Value::Object(attributes) => attributes,
-            _ => return Err(io::Error::other("Ожидались поля структуры")),
-        };
-        Ok(Self::HEADERS
-            .iter()
-            .map(move |field| match attributes.remove(&format!("@{field}")) {
-                None | Some(Value::Null) => String::new(),
-                Some(Value::String(value)) => value,
-                Some(value) => value.to_string(),
-            }))
-    }
-}
-
-impl Fields for Class {
-    const HEADERS: &'static [&'static str] = &[
-        "ID",
-        "Name",
-        "BaseClassID",
-        "EntityID",
-        "IsKernelType",
-        "ClassInterface",
-        "Flags",
-        "MenuCaption",
-        "IsAccessible",
-        "PadLength",
-        "DataSize",
-        "DataPrecision",
-        "Properties",
-        "GroupID",
-    ];
-}
-
-impl Fields for View {
-    const HEADERS: &'static [&'static str] = &[
-        "ID",
-        "Name",
-        "ShortName",
-        "IsDefault",
-        "Properties",
-        "Distance",
-        "ObjectRights",
-        "ToPrinter",
-        "ToFile",
-        "OrderBy",
-        "Hints",
-        "CellStyleScript",
-        "SourceID",
-        "ExtensionID",
-        "FilterMethodShortName",
-        "FilterMethodProperties",
-    ];
-}
-
-impl Fields for Column {
-    const HEADERS: &'static [&'static str] = &[
-        "Name",
-        "Width",
-        "Align",
-        "Position",
-        "Qual",
-        "Alias",
-        "Base",
-        "IsSizeable",
-        "IsInvisible",
-        "AbilityPerformOperation",
-        "IsCellStyle",
-        "IsEditable",
-        "ReferenceID",
-        "TargetClassID",
-        "ReferenceType",
-        "Logging",
-    ];
 }
 
 pub(super) struct Table {

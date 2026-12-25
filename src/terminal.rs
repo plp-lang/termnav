@@ -1868,7 +1868,7 @@ impl<'a, T: Named> List<'a, T> {
     }
 }
 
-fn browse<'a, T: Named + info::Fields, B: Backend>(
+fn browse<'a, T: Named + crate::inspect::Fields, B: Backend>(
     terminal: &mut Terminal<B>,
     list: &mut List<'a, T>,
     page: ListPage<'_>,

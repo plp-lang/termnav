@@ -1,4 +1,4 @@
-//! Export formats for the ordered columns and rows of a view.
+//! Export formats for tables.
 
 use std::{
     collections::HashSet,
@@ -38,6 +38,9 @@ impl Format {
         } else {
             columns
         };
+        if self == Self::Tsv && columns.is_empty() {
+            return output.flush();
+        }
         let headers = (!columns.is_empty()).then_some(records.headers.as_slice());
         let selected_rows = records
             .rows
@@ -49,12 +52,18 @@ impl Format {
             .into_iter()
             .chain(selected_rows)
             .map(|cells| columns.iter().map(move |&index| cells[index].as_str()));
+        self.write_lines(lines, output)
+    }
 
+    pub(crate) fn write_lines<'a>(
+        self,
+        lines: impl IntoIterator<Item = impl IntoIterator<Item = &'a str>>,
+        mut output: impl Write,
+    ) -> io::Result<()> {
         match self {
-            Self::Tsv if columns.is_empty() => {}
             Self::Tsv => {
                 for line in lines {
-                    for (index, cell) in line.enumerate() {
+                    for (index, cell) in line.into_iter().enumerate() {
                         if index > 0 {
                             output.write_all(b"\t")?;
                         }
@@ -75,9 +84,9 @@ impl Format {
                 let sheet = workbook.add_worksheet();
                 // A format keeps empty cells in the worksheet's used range.
                 let cell_format = CellFormat::new();
-                for (row, line) in lines.enumerate() {
+                for (row, line) in lines.into_iter().enumerate() {
                     let row = u32::try_from(row).map_err(io::Error::other)?;
-                    for (column, value) in line.enumerate() {
+                    for (column, value) in line.into_iter().enumerate() {
                         let column = u16::try_from(column).map_err(io::Error::other)?;
                         sheet
                             .write_string_with_format(row, column, value, &cell_format)

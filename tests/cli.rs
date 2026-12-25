@@ -423,6 +423,138 @@ const VIEW_LOOKUP: (&str, &str) = (
 );
 
 #[test]
+fn classes_inspect_exports_matching_class_metadata_as_csv() {
+    let mut command = termnav();
+    command.args(["classes", "-i", "-o", "csv", "-s", "валют"]);
+    let output = run_with_api(
+        command,
+        vec![
+            (
+                r#"<TypesGet SessionID="sess""#,
+                r#"<Response><Types>
+                <Class ID="NUMBER" Name="Число" BaseClassID="" EntityID="" IsKernelType="1" ClassInterface="" Flags="0000000000000000000000000"/>
+                </Types></Response>"#,
+            ),
+            (
+                r#"<GuidesGet SessionID="sess""#,
+                r#"<Response><Guides>
+                <Class ID="CURRENCY" Name="Валюты" BaseClassID="" EntityID="CURRENCY" IsKernelType="0" ClassInterface="" Flags="0000000000000000000000000" GroupID="FINANCE"/>
+                </Guides></Response>"#,
+            ),
+        ],
+        true,
+    );
+    let mut csv = csv::Reader::from_reader(output.stdout.as_slice());
+    assert_eq!(csv.headers().unwrap().get(13), Some("GroupID"));
+    let rows = csv.records().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| (&row[0], &row[1], &row[13]))
+            .collect::<Vec<_>>(),
+        [("CURRENCY", "Валюты", "FINANCE")]
+    );
+}
+
+#[test]
+fn views_alias_inspect_exports_view_metadata() {
+    let mut command = termnav();
+    command.args(["views", "ACCOUNT", "--inspect", "--search", "детали"]);
+    let output = run_with_api(command, vec![VIEW_LOOKUP], true);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<_> = stdout.lines().collect();
+    assert_eq!(rows.len(), 2, "{stdout}");
+    assert!(
+        rows[0].starts_with("ID\tName\tShortName\tIsDefault\t"),
+        "{stdout}"
+    );
+    assert!(rows[1].starts_with("42\tДетали\tDETAIL\t"), "{stdout}");
+}
+
+#[test]
+fn view_inspect_exports_only_column_metadata_in_position_order() {
+    let mut command = termnav();
+    command.args(["view", "ACCOUNT", "DETAIL", "-i"]);
+    let output = run_with_api(
+        command,
+        vec![
+            VIEW_LOOKUP,
+            (
+                r#"<ViewColumnsGet SessionID="sess" ViewID="42""#,
+                r#"<Response><Columns>
+                <Column Name="Скрытая" Width="12" Align="0" Position="2" Qual="HIDDEN" Alias="U_NOTE" Base="STRING" IsSizeable="1" IsInvisible="1" AbilityPerformOperation="false"/>
+                <Column Name="Имя" Width="12" Align="0" Position="1" Qual="NAME" Alias="C_NAME" Base="STRING" IsSizeable="1" IsInvisible="0" AbilityPerformOperation="false"/>
+                </Columns></Response>"#,
+            ),
+        ],
+        true,
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout
+            .lines()
+            .map(|row| row.split('\t').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["Name", "Имя", "Скрытая"]
+    );
+    assert!(
+        !stdout
+            .lines()
+            .next()
+            .unwrap()
+            .split('\t')
+            .any(|field| { matches!(field, "Record" | "Value" | "Reference") })
+    );
+}
+
+#[test]
+fn view_inspect_exports_an_xlsx_even_when_there_are_no_columns() {
+    let mut command = termnav();
+    command.args(["view", "ACCOUNT", "DETAIL", "--inspect", "--output", "xlsx"]);
+    let output = run_with_api(
+        command,
+        vec![
+            VIEW_LOOKUP,
+            (
+                r#"<ViewColumnsGet SessionID="sess" ViewID="42""#,
+                r#"<Response><Columns/></Response>"#,
+            ),
+        ],
+        true,
+    );
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(output.stdout)).unwrap();
+    let mut xml = String::new();
+    archive
+        .by_name("xl/worksheets/sheet1.xml")
+        .unwrap()
+        .read_to_string(&mut xml)
+        .unwrap();
+    assert!(xml.contains(r#"<dimension ref="A1:P1"/>"#), "{xml}");
+}
+
+#[test]
+fn view_inspect_rejects_record_filters_before_connecting() {
+    for args in [
+        ["--filter", "C_1=1"],
+        ["--extra-filter", "C_1 = 1"],
+        ["--id", "42"],
+        ["--collection-id", "42"],
+    ] {
+        let output = termnav()
+            .args(["view", "ACCOUNT", "DETAIL", "--inspect"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--inspect") && stderr.contains(args[0]),
+            "{stderr}"
+        );
+        assert!(stderr.contains("cannot be used with"), "{stderr}");
+    }
+}
+
+#[test]
 fn view_exports_loaded_records_to_stdout() {
     for (flag, format, expected) in [
         (
