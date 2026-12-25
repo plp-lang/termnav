@@ -5,29 +5,29 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
 as2mca-api = "0.7.0"
-base64 = "0.23"
-bigdecimal = "0.4"
+base64 = "0.23.1"
+bigdecimal = "0.4.11"
 caseless = "0.2.2"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-clap = { version = "4", features = ["derive", "env"] }
-crossterm = "0.29"
-csv = "1"
-ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
-rpassword = "7"
-rust_xlsxwriter = "0.107"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-shadow-rs = { version = "2", default-features = false }
-tempfile = "3"
-thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
-toml = "1"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+crossterm = "0.29.0"
+csv = "1.4.0"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
+rpassword = "8.0.0"
+rust_xlsxwriter = "0.107.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+shadow-rs = { version = "2.0.0", default-features = false }
+tempfile = "3.27.0"
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "signal", "time"] }
+toml = "1.2.3"
 
 [build-dependencies]
-shadow-rs = { version = "2", default-features = false, features = ["build"] }
+shadow-rs = { version = "2.0.0", default-features = false, features = ["build"] }
 
 [dev-dependencies]
-quick-xml = { version = "0.43", features = ["serialize"] }
-zip = { version = "9", default-features = false }
+quick-xml = { version = "0.43.0", features = ["serialize"] }
+zip = { version = "9.10.1", default-features = false }
