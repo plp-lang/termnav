@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <title>Termnav - Logo</title>
+  <rect width="128" height="128" fill="#101822"/>
+  <path d="M21 33L52 64 21 95" fill="none" stroke="#F1F6FA" stroke-width="20" stroke-linejoin="round"/>
+  <path fill="#9CC549" d="M83 42h16v14h14v16H99v14H83V72H69V56h14Z"/>
+</svg>
