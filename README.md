@@ -70,6 +70,48 @@
 
 ## Установка
 
+Готовые бинарники для Windows x64 и Linux x86_64 (glibc 2.35 или новее) доступны в [GitHub Releases](https://github.com/plp-lang/termnav/releases).
+
+### Windows
+
+В Windows PowerShell 5.1 или PowerShell 7, установка последнего стабильного релиза:
+
+```powershell
+$installer = [scriptblock]::Create((Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/plp-lang/termnav/main/scripts/install.ps1').Content)
+& $installer
+termnav --version
+```
+
+Для установки конкретной версии:
+
+```powershell
+$installer = [scriptblock]::Create((Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/plp-lang/termnav/main/scripts/install.ps1').Content)
+& $installer -Version '0.1.0'
+termnav --version
+```
+
+> Бинарник хранится в `%LOCALAPPDATA%\Termnav\bin`.
+
+### Linux
+
+В Linux установика последнего стабильного релиза. Понадобятся `curl` и `bash`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/plp-lang/termnav/main/scripts/install.sh | bash
+```
+
+Для установки конкретной версии:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/plp-lang/termnav/main/scripts/install.sh | bash -s -- --version 0.1.0
+```
+
+> Скрипт настраивает `PATH` для Bash, Zsh и Fish.
+
+> Бинарник хранится в `~/.local/bin`. 
+
+### Сборка из исходников
+
 Для сборки из исходников понадобятся Git и актуальная стабильная версия [Rust и Cargo](https://rustup.rs/).
 
 ```sh
@@ -420,6 +462,17 @@ termnav --config-path ./config.toml --profile test --rows-limit 20 tui
 - [as2mca-api-rs](https://github.com/plp-lang/as2mca-api-rs) — Rust-клиент API сервера приложений Платформы 2 MCA, который использует Termnav.
 - [as2mca-mock](https://github.com/plp-lang/as2mca-mock) — сервер с демонстрационными данными для разработки и тестирования без подключения к АБС.
 - [as2mca-api-ts](https://github.com/plp-lang/as2mca-api-ts) — клиент того же API для TypeScript.
+
+## Публикация релиза
+
+Укажите версию `X.Y.Z` в `Cargo.toml`, обновите `Cargo.lock` и закоммитьте изменения. Затем отправьте тег `vX.Y.Z`. Например, для версии `0.1.0`:
+
+```sh
+git tag vX.Y.Z
+git push origin vX.Y.Z
+```
+
+Workflow **Release** проверит совпадение тега с `termnav --version` и опубликует GitHub Release после сборки обеих платформ.
 
 ## Лицензия
 
